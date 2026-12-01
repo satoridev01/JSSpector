@@ -14,6 +14,6 @@
   "before": "let u = decodeURIComponent(urlObj.pathname);",
   "after": "let u;\ntry {\n  u = decodeURIComponent(urlObj.pathname);\n} catch {\n  u = \"\\0\";\n}\nconst rootResolved = path.resolve(ROOT);\nif (u.includes(\"\\0\") || !path.resolve(f).startsWith(rootResolved + path.sep)) {\n  res.writeHead(404, { \"Content-Type\": \"text/plain; charset=utf-8\" });\n  res.end(\"404 Not Found\");\n  return;\n}",
   "proven": 4,
-  "offered": 10,
-  "first_try": 10
+  "offered": 27,
+  "first_try": 27
 }

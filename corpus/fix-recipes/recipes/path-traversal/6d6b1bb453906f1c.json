@@ -1,0 +1,16 @@
+{
+  "id": "6d6b1bb453906f1c",
+  "class": "path-traversal",
+  "sink": "readFileSync",
+  "introduces": [
+    "includes",
+    "resolve",
+    "sep",
+    "startsWith"
+  ],
+  "before": "if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {\n  const content = fs.readFileSync(filePath)",
+  "after": "const distRoot = path.resolve(DIST_CLIENT)\nconst resolvedFile = path.resolve(filePath)\nif (\n  !pathname.includes('\\0') &&\n  resolvedFile.startsWith(distRoot + path.sep) &&\n  fs.existsSync(filePath) &&\n  fs.statSync(filePath).isFile()\n) {\n  const content = fs.readFileSync(resolvedFile)",
+  "proven": 1,
+  "offered": 8,
+  "first_try": 8
+}

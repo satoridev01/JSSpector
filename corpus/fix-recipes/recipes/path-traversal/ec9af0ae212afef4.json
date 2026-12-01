@@ -1,0 +1,18 @@
+{
+  "id": "ec9af0ae212afef4",
+  "class": "path-traversal",
+  "sink": "readFile",
+  "introduces": [
+    "end",
+    "includes",
+    "resolve",
+    "return",
+    "sep",
+    "writeHead"
+  ],
+  "before": "const u = decodeURIComponent(new URL(req.url, 'http://x').pathname);\nconst file = u.startsWith('/three/') ? path.join(threeRoot, u.slice(7)) : path.join(root, u);",
+  "after": "let u;\ntry { u = decodeURIComponent(new URL(req.url, 'http://x').pathname); } catch { u = '\\0'; }\nconst base = path.resolve(u.startsWith('/three/') ? threeRoot : root);\nconst file = path.resolve(u.startsWith('/three/') ? path.join(threeRoot, u.slice(7)) : path.join(root, u));\nif (u.includes('\\0') || !file.startsWith(base + path.sep)) { res.writeHead(404); res.end('not found'); return; }",
+  "proven": 1,
+  "offered": 17,
+  "first_try": 17
+}

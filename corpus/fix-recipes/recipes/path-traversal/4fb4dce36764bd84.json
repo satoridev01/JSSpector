@@ -1,0 +1,19 @@
+{
+  "id": "4fb4dce36764bd84",
+  "class": "path-traversal",
+  "sink": "readFile",
+  "introduces": [
+    "Error",
+    "String",
+    "indexOf",
+    "new",
+    "sep",
+    "startsWith",
+    "throw"
+  ],
+  "before": "const fileList = files.split(\",\");",
+  "after": "const fileList = String(files).split(\",\");\n      if (\n        file.indexOf(\"\\0\") !== -1 ||\n        (filePath !== WORKING_DIR &&\n          !filePath.startsWith(WORKING_DIR + path.sep))\n      ) {\n        throw new Error(\"Invalid file path\");\n      }",
+  "proven": 1,
+  "offered": 1,
+  "first_try": 1
+}

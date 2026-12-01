@@ -14,6 +14,6 @@
   "before": "const file = path.join(root, req.path);\nif (fs.existsSync(file)) return res.sendFile(file);",
   "after": "const root = path.resolve(__dirname, '../../frontend');\nconst file = path.resolve(root, `.${req.path}`);\nif (file !== root && !file.startsWith(root + path.sep)) {\n  return res.status(400).json({ error: 'Invalid path.' });\n}\nif (fs.existsSync(file)) return res.sendFile(file);",
   "proven": 1,
-  "offered": 0,
-  "first_try": 0
+  "offered": 4,
+  "first_try": 4
 }

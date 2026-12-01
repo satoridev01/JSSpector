@@ -8,6 +8,6 @@
   "before": "var nameQ = JSON.stringify(String(connName));",
   "after": "var nameQ = \"'\" + String(connName).replace(/'/g, \"'\\\\''\") + \"'\";",
   "proven": 1,
-  "offered": 5,
-  "first_try": 2
+  "offered": 6,
+  "first_try": 3
 }

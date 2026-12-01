@@ -9,6 +9,6 @@
   "before": "const docs = await Item.find(req.query);",
   "after": "const docs = await Item.find(mongoose.sanitizeFilter(req.query));",
   "proven": 0,
-  "offered": 22,
-  "first_try": 17
+  "offered": 38,
+  "first_try": 33
 }

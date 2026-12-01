@@ -12,6 +12,6 @@
   "before": "if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {",
   "after": "reqPath = path.join('/', reqPath.replace(/\\\\/g, '/').replace(/\\0/g, ''));\nif (!path.resolve(filePath).startsWith(ROOT_DIR + path.sep) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {",
   "proven": 1,
-  "offered": 0,
-  "first_try": 0
+  "offered": 12,
+  "first_try": 12
 }

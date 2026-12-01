@@ -10,6 +10,6 @@
   "before": "if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {",
   "after": "if (!path.resolve(filePath).startsWith(path.resolve(DIST) + path.sep) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {",
   "proven": 1,
-  "offered": 5,
-  "first_try": 3
+  "offered": 17,
+  "first_try": 15
 }

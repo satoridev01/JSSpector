@@ -15,6 +15,6 @@
   "before": "",
   "after": "let rootResolved = path.resolve(rootDirectory);\nlet fileResolved = path.resolve(filePath);\nif (filePath.indexOf('\\0') !== -1 || (fileResolved !== rootResolved && !fileResolved.startsWith(rootResolved + path.sep))) {\n    statusCode = 404;\n    response.writeHead(statusCode);\n    response.end();\n    serverLogger(clientAddress, statusCode, originPathname);\n    return;\n}",
   "proven": 1,
-  "offered": 7,
-  "first_try": 7
+  "offered": 6,
+  "first_try": 6
 }

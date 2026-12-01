@@ -1,0 +1,13 @@
+{
+  "id": "621c943342c7de56",
+  "class": "nosql-injection",
+  "sink": "findOneAndUpdate",
+  "introduces": [
+    "String"
+  ],
+  "before": "",
+  "after": "email = String(email);",
+  "proven": 8,
+  "offered": 9,
+  "first_try": 9
+}

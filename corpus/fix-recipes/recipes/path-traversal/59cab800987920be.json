@@ -1,0 +1,18 @@
+{
+  "id": "59cab800987920be",
+  "class": "path-traversal",
+  "sink": "sendFile",
+  "introduces": [
+    "String",
+    "next",
+    "resolve",
+    "return",
+    "sep",
+    "startsWith"
+  ],
+  "before": "const filePath = path.join(__dirname, 'public', 'css', req.params.filename);\nconst filePath = path.join(__dirname, 'public', 'js', req.params.filename);",
+  "after": "const cssRoot = path.resolve(__dirname, 'public', 'css');\nconst filePath = path.resolve(cssRoot, String(req.params.filename));\nif (!filePath.startsWith(cssRoot + path.sep)) return next();\nconst jsRoot = path.resolve(__dirname, 'public', 'js');\nconst filePath = path.resolve(jsRoot, String(req.params.filename));\nif (!filePath.startsWith(jsRoot + path.sep)) return next();",
+  "proven": 1,
+  "offered": 3,
+  "first_try": 3
+}

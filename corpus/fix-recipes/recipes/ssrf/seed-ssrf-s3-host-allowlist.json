@@ -13,6 +13,6 @@
   "before": "const response = await fetch(req.query.url);",
   "after": "function isAllowedS3Url(raw) {\n  try {\n    const parsed = new URL(String(raw));\n    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;\n    return /^[a-z0-9][a-z0-9.-]*\\.s3\\.[a-z0-9-]+\\.amazonaws\\.com$/.test(parsed.hostname.toLowerCase());\n  } catch {\n    return false;\n  }\n}\nif (!isAllowedS3Url(req.query.url)) return res.status(400).json({ error: 'invalid S3 URL' });\nconst response = await fetch(req.query.url, { redirect: 'error' });",
   "proven": 0,
-  "offered": 2,
-  "first_try": 2
+  "offered": 8,
+  "first_try": 8
 }

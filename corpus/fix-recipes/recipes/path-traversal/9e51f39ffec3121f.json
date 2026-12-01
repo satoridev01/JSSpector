@@ -11,9 +11,9 @@
     "startsWith",
     "writeHead"
   ],
-  "before": "",
-  "after": "const rootResolved = path.resolve('.');\nconst fileResolved = path.resolve(filePath);\nif (filePath.indexOf('\\0') !== -1 || (fileResolved !== rootResolved && !fileResolved.startsWith(rootResolved + path.sep))) {\n    res.writeHead(404);\n    res.end('File not found');\n    return;\n}",
-  "proven": 1,
-  "offered": 0,
-  "first_try": 0
+  "before": "fs.readFile(filePath, (err, content) => {",
+  "after": "const resolvedRoot = path.resolve('.');\nconst resolvedFile = path.resolve(resolvedRoot, filePath);\nif (filePath.indexOf('\\0') !== -1 || (resolvedFile !== resolvedRoot && !resolvedFile.startsWith(resolvedRoot + path.sep))) {\n    res.writeHead(404, { 'Content-Type': 'text/plain' });\n    res.end('404 Not Found');\n    return;\n}\nfs.readFile(resolvedFile, (err, content) => {",
+  "proven": 10,
+  "offered": 21,
+  "first_try": 21
 }

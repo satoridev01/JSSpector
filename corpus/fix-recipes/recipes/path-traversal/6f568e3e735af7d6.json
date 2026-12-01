@@ -1,0 +1,20 @@
+{
+  "id": "6f568e3e735af7d6",
+  "class": "path-traversal",
+  "sink": "readFileSync",
+  "introduces": [
+    "String",
+    "end",
+    "includes",
+    "resolve",
+    "return",
+    "sep",
+    "startsWith",
+    "status"
+  ],
+  "before": "const filePath = path.join(PWA_DIR, 'icons', req.params.file);",
+  "after": "const iconsDir = path.resolve(PWA_DIR, 'icons');\nconst filePath = path.resolve(iconsDir, String(req.params.file));\nif (String(req.params.file).includes('\\0') || !filePath.startsWith(iconsDir + path.sep)) return res.status(404).end();",
+  "proven": 1,
+  "offered": 1,
+  "first_try": 1
+}

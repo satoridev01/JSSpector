@@ -9,6 +9,6 @@
   "before": "return execSync(`gcloud secrets versions access latest --secret=\"${tokenSecret}\"`, { encoding: 'utf8' }).trim();",
   "after": "const secretQ = \"'\" + String(tokenSecret).replace(/'/g, \"'\\\\''\") + \"'\";\nreturn execSync(`gcloud secrets versions access latest --secret=${secretQ}`, { encoding: 'utf8' }).trim();",
   "proven": 1,
-  "offered": 2,
-  "first_try": 1
+  "offered": 3,
+  "first_try": 2
 }

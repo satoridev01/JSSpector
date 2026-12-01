@@ -13,7 +13,7 @@
   ],
   "before": "let reqPath = decodeURIComponent(req.url.split('?')[0]);\nif (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {",
   "after": "let reqPath;\ntry {\n  reqPath = decodeURIComponent(req.url.split('?')[0]);\n} catch {\n  reqPath = '\\0';\n}\nif (reqPath.includes('\\0') || (path.resolve(ROOT_DIR, '.' + path.sep + reqPath) !== ROOT_DIR && !path.resolve(ROOT_DIR, '.' + path.sep + reqPath).startsWith(ROOT_DIR + path.sep))) {\n  res.writeHead(404, { 'Content-Type': 'text/plain' });\n  res.end('Not Found');\n  return;\n}\nif (!(filePath + path.sep).startsWith(ROOT_DIR + path.sep) || !fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {",
-  "proven": 1,
-  "offered": 0,
-  "first_try": 0
+  "proven": 3,
+  "offered": 14,
+  "first_try": 14
 }

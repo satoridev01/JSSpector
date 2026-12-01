@@ -7,7 +7,7 @@
   ],
   "before": "const user = await User.findOne({ username, password });",
   "after": "const user = await User.findOne({ username: String(username), password: String(password) });",
-  "proven": 11,
-  "offered": 19,
-  "first_try": 14
+  "proven": 16,
+  "offered": 36,
+  "first_try": 31
 }

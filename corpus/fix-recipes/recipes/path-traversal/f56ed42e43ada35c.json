@@ -15,6 +15,6 @@
   "before": "",
   "after": "        if (unsafePathValue(req.body?.id) || unsafePathValue(req.body?.name)) {\n            return res.status(400).json({ ok: false, error: \"Invalid serial number or name\" });\n        }\n}\nfunction unsafePathValue(value) {\n    if (value === undefined || value === null) return false;\n    const text = String(value);\n    return /[\\/\\\\\\0]/.test(text) || text.includes(\"..\");",
   "proven": 1,
-  "offered": 0,
-  "first_try": 0
+  "offered": 1,
+  "first_try": 1
 }

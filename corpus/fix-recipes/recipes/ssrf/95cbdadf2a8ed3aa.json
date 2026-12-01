@@ -10,7 +10,7 @@
   ],
   "before": "const githubUrl = new URL(url.pathname, githubBaseUrl);",
   "after": "const githubUrl = new URL(url.pathname.replace(/^[\\/\\\\]+/, '/'), githubBaseUrl);\nif (githubUrl.origin !== new URL(githubBaseUrl).origin) {\n  return new Response('Error', { status: 400 });\n}",
-  "proven": 1,
-  "offered": 0,
-  "first_try": 0
+  "proven": 2,
+  "offered": 3,
+  "first_try": 3
 }

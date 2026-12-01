@@ -12,6 +12,6 @@
   "before": "const { email } = req.body;\nconst user = await User.findOne({ email });",
   "after": "const { email } = req.body;\nif (typeof email !== 'string') {\n  return res.status(400).json({ message: 'A valid email is required' });\n}\nconst user = await User.findOne({ email });",
   "proven": 1,
-  "offered": 0,
-  "first_try": 0
+  "offered": 17,
+  "first_try": 17
 }

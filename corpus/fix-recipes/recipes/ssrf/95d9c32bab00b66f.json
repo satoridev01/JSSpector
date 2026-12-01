@@ -14,7 +14,7 @@
   ],
   "before": "",
   "after": "if (typeof pathWithQuery !== 'string' || pathWithQuery.charAt(0) !== '/' || target.origin !== new URL(targetBase).origin) {\n  res.writeHead(400, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, CORS));\n  return res.end('不允许的目标地址');\n}",
-  "proven": 1,
-  "offered": 0,
-  "first_try": 0
+  "proven": 2,
+  "offered": 2,
+  "first_try": 2
 }

@@ -1,0 +1,13 @@
+{
+  "id": "0e2c972ca05363c8",
+  "class": "nosql-injection",
+  "sink": "deleteOne",
+  "introduces": [
+    "String"
+  ],
+  "before": "await PushSubscription.deleteOne({ endpoint });",
+  "after": "await PushSubscription.deleteOne({ endpoint: String(endpoint) });",
+  "proven": 1,
+  "offered": 10,
+  "first_try": 10
+}

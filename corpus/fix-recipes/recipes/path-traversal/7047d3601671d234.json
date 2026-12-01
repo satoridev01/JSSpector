@@ -11,6 +11,6 @@
   "before": "const relativePath = requestPath.replace(routePrefix, '');",
   "after": "const relativePath = path.posix.normalize('/' + String(requestPath).replace(routePrefix, '').replace(/\\\\/g, '/')).replace(/^\\/+/, '');",
   "proven": 1,
-  "offered": 0,
-  "first_try": 0
+  "offered": 3,
+  "first_try": 3
 }

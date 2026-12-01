@@ -1,0 +1,16 @@
+{
+  "id": "96e436bf44b22fdd",
+  "class": "path-traversal",
+  "sink": "createReadStream",
+  "introduces": [
+    "includes",
+    "resolve",
+    "sep",
+    "startsWith"
+  ],
+  "before": "if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {",
+  "after": "if (!filePath.includes('\\0') && path.resolve(filePath).startsWith(path.resolve(PUBLIC_DIR) + path.sep) && fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {",
+  "proven": 6,
+  "offered": 11,
+  "first_try": 11
+}

@@ -8,7 +8,7 @@
   ],
   "before": "const filePath = path.join(__dirname, \"users\", `${userId}.json`);",
   "after": "const filePath = path.join(__dirname, \"users\", `${path.basename(String(userId))}.json`);",
-  "proven": 3,
-  "offered": 29,
-  "first_try": 27
+  "proven": 5,
+  "offered": 47,
+  "first_try": 45
 }

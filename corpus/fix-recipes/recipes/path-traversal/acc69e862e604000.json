@@ -1,0 +1,19 @@
+{
+  "id": "acc69e862e604000",
+  "class": "path-traversal",
+  "sink": "readFileSync",
+  "introduces": [
+    "Error",
+    "includes",
+    "new",
+    "resolve",
+    "sep",
+    "startsWith",
+    "throw"
+  ],
+  "before": "const content = fs.readFileSync(path.join(config.FILES_DIR, name));",
+  "after": "const filesRoot = path.resolve(config.FILES_DIR);\nconst target = path.resolve(filesRoot, name);\nif (name.includes('\\0') || !target.startsWith(filesRoot + path.sep)) {\n  throw new Error('forbidden');\n}\nconst content = fs.readFileSync(target);",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

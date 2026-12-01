@@ -1,0 +1,18 @@
+{
+  "id": "90a7bd1b3a9e52ca",
+  "class": "path-traversal",
+  "sink": "readFile",
+  "introduces": [
+    "html",
+    "indexOf",
+    "join",
+    "resolve",
+    "sep",
+    "startsWith"
+  ],
+  "before": "",
+  "after": "const resolvedPublic = path.resolve(PUBLIC_DIR);\nconst resolvedFile = path.resolve(filePath);\nif (reqUrl.indexOf('\\0') !== -1 || !resolvedFile.startsWith(resolvedPublic + path.sep)) {\n  filePath = path.join(PUBLIC_DIR, 'index.html');\n}",
+  "proven": 2,
+  "offered": 1,
+  "first_try": 1
+}

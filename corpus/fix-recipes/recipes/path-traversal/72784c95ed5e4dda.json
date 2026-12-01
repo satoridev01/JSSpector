@@ -1,0 +1,18 @@
+{
+  "id": "72784c95ed5e4dda",
+  "class": "path-traversal",
+  "sink": "readFileSync",
+  "introduces": [
+    "end",
+    "includes",
+    "resolve",
+    "return",
+    "startsWith",
+    "writeHead"
+  ],
+  "before": "import { join, extname } from 'node:path';\n  let f = join(DIST, decodeURIComponent(u.pathname));",
+  "after": "import { join, extname, resolve, sep } from 'node:path';\n  let p; try { p = decodeURIComponent(u.pathname); } catch { p = '\\0'; }\n  let f = resolve(join(DIST, p));\n  if (p.includes('\\0') || (f !== resolve(DIST) && !f.startsWith(resolve(DIST) + sep))) { res.writeHead(404); res.end('not found'); return; }",
+  "proven": 1,
+  "offered": 2,
+  "first_try": 2
+}

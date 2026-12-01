@@ -10,6 +10,6 @@
   "before": "const { exec } = require('child_process');\nconst output = await new Promise((resolve, reject) => {\n  exec(`\"${tool}\" env list --json`, options, (err, stdout) => {\n    if (err) reject(err);\n    else resolve(stdout || '');\n  });\n});",
   "after": "const { exec, execFile } = require('child_process');\nconst allowedTool = tool === 'tool' ? tool : null;\nif (!allowedTool) throw new Error('unsupported executable');\nconst output = await new Promise((resolve, reject) => {\n  execFile(allowedTool, ['env', 'list', '--json'], { ...options, shell: false }, (err, stdout) => {\n    if (err) reject(err);\n    else resolve(stdout || '');\n  });\n});",
   "proven": 1,
-  "offered": 4,
-  "first_try": 1
+  "offered": 5,
+  "first_try": 2
 }

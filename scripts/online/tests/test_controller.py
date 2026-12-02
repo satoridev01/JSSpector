@@ -126,6 +126,7 @@ class ControllerTests(unittest.TestCase):
                         "entry": {"kind": "body", "name": "url"},
                         "route_guidance": False,
                         "sibling_names": [],
+                        "oracle_profile": "service-callback",
                         "deterministic": True,
                         "proven": 3,
                     }
@@ -138,6 +139,7 @@ class ControllerTests(unittest.TestCase):
                 guidance = controller.exploit_recipe_guidance([candidate])
         self.assertEqual(guidance[0]["method"], "POST")
         self.assertEqual(guidance[0]["entry"]["name"], "url")
+        self.assertEqual(guidance[0]["oracle_profile"], "service-callback")
         serialized = json.dumps(guidance)
         self.assertNotIn("owner/repo", serialized)
         self.assertNotIn("payload", serialized)

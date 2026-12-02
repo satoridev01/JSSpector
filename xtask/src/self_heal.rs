@@ -510,6 +510,8 @@ struct PublicExploitRecipe {
     route_guidance: bool,
     #[serde(default)]
     sibling_names: Vec<String>,
+    #[serde(default)]
+    oracle_profile: Option<String>,
     deterministic: bool,
     #[serde(default)]
     proven: u32,
@@ -652,6 +654,21 @@ fn validate_public_exploit_recipe_corpus(root: &Path) -> Result<()> {
                 .sibling_names
                 .iter()
                 .any(|name| !valid_public_recipe_name(name, 128))
+            || recipe.oracle_profile.as_deref().is_some_and(|profile| {
+                !matches!(
+                    profile,
+                    "command-output"
+                        | "computed-response"
+                        | "service-callback"
+                        | "file-effect"
+                        | "sensitive-file"
+                        | "response-canary"
+                        | "ssrf-direct"
+                        | "ssrf-dns"
+                        | "ssrf-public"
+                        | "ssrf-allowlist-bypass"
+                )
+            })
             || (recipe.deterministic && (recipe.route_guidance || !recipe.sibling_names.is_empty()))
         {
             bail!(
@@ -1284,6 +1301,33 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                 })
         })
         .count();
+    let exploit_strategy_count = |wanted: &str| {
+        records
+            .iter()
+            .filter(|record| {
+                record.exploit_proven && record.exploit_strategy.as_deref() == Some(wanted)
+            })
+            .count()
+    };
+    let native_exploits = exploit_strategy_count("native");
+    let recipe_exploits = exploit_strategy_count("recipe");
+    let ai_exploits = exploit_strategy_count("ai");
+    let fix_strategy_count = |wanted: &str| {
+        records
+            .iter()
+            .filter(|record| record.fix_strategy.as_deref() == Some(wanted))
+            .count()
+    };
+    let recipe_fixes = fix_strategy_count("replay");
+    let llm_fixes = fix_strategy_count("llm");
+    let exploit_recipes_staged = records
+        .iter()
+        .filter(|record| record.exploit_stage.is_some())
+        .count();
+    let fix_recipes_staged = records
+        .iter()
+        .filter(|record| record.fix_stage.is_some())
+        .count();
     let peer_reviewed = records
         .iter()
         .filter(|record| record.peer_review_decision.is_some())
@@ -1300,6 +1344,14 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
     let peer_review_failures = records
         .iter()
         .filter(|record| record.exploit_proven && record.peer_review_error.is_some())
+        .count();
+    let peer_publish_fixed = records
+        .iter()
+        .filter(|record| record.peer_review_decision.as_deref() == Some("publish_fixed"))
+        .count();
+    let peer_publish_unfixed = records
+        .iter()
+        .filter(|record| record.peer_review_decision.as_deref() == Some("publish_unfixed"))
         .count();
     let ratio = |numerator: usize, denominator: usize| {
         if denominator == 0 {
@@ -1345,11 +1397,22 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         "exploit_rate": ratio(verified, records.len()),
         "deterministic_exploits": deterministic_exploits,
         "deterministic_exploit_rate": ratio(deterministic_exploits, verified),
+        "native_exploits": native_exploits,
+        "recipe_exploits": recipe_exploits,
+        "recipe_exploit_rate": ratio(recipe_exploits, verified),
+        "ai_exploits": ai_exploits,
+        "ai_exploit_rate": ratio(ai_exploits, verified),
+        "exploit_recipes_staged": exploit_recipes_staged,
         "fix_attempted": fix_attempted,
         "fix_proven": fix_proven,
         "fix_rate": ratio(fix_proven, verified),
+        "recipe_fixes": recipe_fixes,
+        "llm_fixes": llm_fixes,
+        "fix_recipes_staged": fix_recipes_staged,
         "peer_reviewed": peer_reviewed,
         "peer_approved": peer_approved,
+        "peer_publish_fixed": peer_publish_fixed,
+        "peer_publish_unfixed": peer_publish_unfixed,
         "peer_review_failures": peer_review_failures,
         "by_class": by_class,
     });

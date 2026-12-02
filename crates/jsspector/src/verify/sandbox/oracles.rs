@@ -18,7 +18,11 @@ impl Session {
         payload::read_oracle(probe, &self.canary, self.nonce)
             .iter()
             .filter(|oracle| deferred.is_none_or(|wanted| oracle.deferred == wanted))
-            .find_map(|oracle| self.try_read_oracle(oracle, credential))
+            .find_map(|oracle| {
+                self.try_read_oracle(oracle, credential).inspect(|_| {
+                    *self.last_verified_read_oracle.borrow_mut() = Some(oracle.clone());
+                })
+            })
     }
 
     /// Runs one read-oracle candidate's three-request differential; see [`Self::verify_read_oracle`].

@@ -1,0 +1,14 @@
+{
+  "id": "6800ff27387ba247",
+  "class": "command-injection",
+  "sink": "exec",
+  "introduces": [
+    "String",
+    "execFile"
+  ],
+  "before": "const { exec } = require('child_process');\n    const condaCmd = req.query.condaPath || 'conda';\n            exec(`\"${condaCmd}\" env list --json`, { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024 }, (err, stdout) => {\n    const condaCmd = cp || 'conda';\n            exec(`\"${condaCmd}\" run --no-capture-output -n ${envName} pip show dbt-core`, {\n                encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 512",
+  "after": "const { exec, execFile } = require('child_process');\n    const condaCmd = String(req.query.condaPath || 'conda');\n            execFile(condaCmd, ['env', 'list', '--json'], { encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 1024, shell: false }, (err, stdout) => {\n    const condaCmd = String(cp || 'conda');\n            execFile(condaCmd, ['run', '--no-capture-output', '-n', String(envName), 'pip', 'show', 'dbt-core'], {\n                encoding: 'utf8', timeout: 10000, maxBuffer: 1024 * 512, shell: false",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

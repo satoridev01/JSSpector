@@ -1,0 +1,20 @@
+{
+  "id": "9a7d30e346141829",
+  "class": "ssrf",
+  "sink": "fetch",
+  "introduces": [
+    "$",
+    "Number",
+    "Response",
+    "endsWith",
+    "hostname",
+    "includes",
+    "internal",
+    "lan"
+  ],
+  "before": "",
+  "after": "function isBlockedHost(rawHost) {\n  const host = rawHost.toLowerCase().replace(/\\.$/, \"\");\n  if (!host) return true;\n  if (host.startsWith(\"[\")) {\n    const inner = host.slice(1, -1);\n    const first = parseInt(inner.split(\":\")[0] || \"0\", 16);\n    if (!(first >= 0x2000 && first <= 0x3fff)) return true;\n    if (first === 0x2002) return true;\n    return false;\n  }\n  const m = host.match(/^(\\d+)\\.(\\d+)\\.(\\d+)\\.(\\d+)$/);\n  if (m) {",
+  "proven": 1,
+  "offered": 1,
+  "first_try": 1
+}

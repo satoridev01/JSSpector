@@ -11,6 +11,6 @@
   "before": "compatibility_date = \"2024-01-01\"",
   "after": "compatibility_date = \"2024-01-01\"\ncompatibility_flags = [\"global_fetch_strictly_public\"]",
   "proven": 0,
-  "offered": 10,
-  "first_try": 8
+  "offered": 12,
+  "first_try": 10
 }

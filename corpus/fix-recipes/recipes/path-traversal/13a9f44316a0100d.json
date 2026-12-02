@@ -1,0 +1,19 @@
+{
+  "id": "13a9f44316a0100d",
+  "class": "path-traversal",
+  "sink": "readFile",
+  "introduces": [
+    "String",
+    "end",
+    "indexOf",
+    "resolve",
+    "return",
+    "sep",
+    "writeHead"
+  ],
+  "before": "let filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'local-admin.html' : pathname);\nif (!filePath.startsWith(PUBLIC_DIR) && !filePath.startsWith(path.join(ROOT, 'node_modules'))) {",
+  "after": "let filePath = path.join(PUBLIC_DIR, pathname === '/' ? 'local-admin.html' : String(pathname || ''));\nconst resolvedPublic = path.resolve(PUBLIC_DIR);\nconst resolvedFile = path.resolve(filePath);\nif (filePath.indexOf('\\0') !== -1 || (resolvedFile !== resolvedPublic && !resolvedFile.startsWith(resolvedPublic + path.sep))) {\n    res.writeHead(404);\n    res.end('File not found');\n    return;",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

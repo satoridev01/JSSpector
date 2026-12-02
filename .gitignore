@@ -1,0 +1,37 @@
+# Rust build output
+/target/
+**/*.rs.bk
+*.profraw
+
+# Bundled online controller bytecode
+__pycache__/
+*.py[cod]
+
+# Fuzzing artifacts
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/target/
+
+# Corpus harness: git cache and run outputs never live in the repo
+# (default cache is $JSSPECTOR_CORPUS_DIR, outside the project)
+/corpus/.cache/
+/corpus/runs/
+
+# HEAD findings on real apps may be undisclosed vulnerabilities: they belong in the
+# private companion repo, never here (see SECURITY.md)
+/corpus/findings/
+*.findings.json
+# Repository-neutral recipes under corpus/ are public evolution data and ship embedded in every
+# release. Exact learned examples live under the user's private data directory, never in this
+# public checkout. Private replay manifests and audit artifacts stay under ignored target/ paths.
+
+# Online research artifacts can contain undisclosed repositories, PoCs and callback tokens.
+/runs/
+
+# Local presentation exports are not project sources.
+/JSSpector-narration.*
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/

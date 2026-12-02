@@ -1,0 +1,210 @@
+# JSSpector
+
+**JSSpector** is an auto-evolving security analyzer for JavaScript and TypeScript. It combines
+deterministic static analysis with dynamic verification to find vulnerabilities that are not only
+plausible in code, but demonstrably exploitable.
+
+The scanner follows attacker-controlled data from an entry point, across functions and files, to a
+dangerous sink. With dynamic verification enabled, it starts the application in a disposable
+runtime, reproduces the effect with negative controls, proposes a minimal fix, and proves that the
+same exploit no longer works while benign behavior remains intact.
+
+AI may rank candidates and propose requests or patches, but it cannot declare a vulnerability real.
+Only deterministic runtime evidence can verify an exploit or fix.
+
+## Hack yourself. Fix yourself.
+
+We built JSSpector as an open-source security tool and tested it against real-world JavaScript
+repositories on GitHub, pushing forward what automated application security can do today.
+
+We found real vulnerabilities, proved they were exploitable, and reported them to developers. Some
+have already fixed them.
+
+But why wait until vulnerable code is published?
+
+Imagine bringing this entire process into your continuous integration pipeline. Every time you push
+code, JSSpector detects potential vulnerabilities, attempts to exploit them, generates patches,
+validates the fixes, and creates pull requests.
+
+Automatically.
+
+We believe automated exploitation and remediation is the future of software development.
+
+Now imagine every developer doing this. Every repository. Every piece of software. We could change
+the security of an entire interconnected world.
+
+Don't just scan your code.
+
+**Hack yourself. Fix yourself.**
+
+## Install
+
+```sh
+python3 -m pip install jsspector
+jsspector --version
+```
+
+For an isolated global installation, use `pipx install jsspector`. Upgrade either installation with:
+
+```sh
+jsspector update
+```
+
+Native wheels are published for macOS and Linux on arm64 and x86_64. Archives, checksums and the
+shell installer are available from [GitHub Releases](https://github.com/satoridev01/JSSpector/releases):
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf \
+  https://github.com/satoridev01/JSSpector/releases/latest/download/jsspector-installer.sh | sh
+```
+
+## Quick start
+
+Scan a local repository:
+
+```sh
+jsspector scan path/to/repo
+```
+
+Write JSON or SARIF and fail CI on high-severity findings:
+
+```sh
+jsspector scan . --format json --output jsspector.json
+jsspector scan . --format sarif --output jsspector.sarif --fail-on high
+```
+
+Verify selected findings dynamically and attempt proven fixes:
+
+```sh
+jsspector scan . --verify --format json --output verified.json
+```
+
+Dynamic verification executes the target project. Docker is the default isolation boundary.
+`--local` is intended only for an already disposable worker with no reusable credentials or host
+filesystem access.
+
+| Command | Purpose |
+|---|---|
+| `jsspector scan` | Find source-to-sink attack paths and optionally verify them |
+| `jsspector routes` | Inventory HTTP, socket, IPC, GraphQL, tRPC, MCP and queue entry points |
+| `jsspector explain` | Explain a rule or a finding by fingerprint |
+| `jsspector online` | Research recently pushed public repositories autonomously |
+| `jsspector evolve` | Repair scanner coverage against a pinned benchmark |
+| `jsspector update` | Upgrade a pip or pipx installation from PyPI |
+
+Run `jsspector <command> --help` for the complete, version-matched options.
+
+## Autonomous online research
+
+```sh
+jsspector online
+```
+
+`online` discovers public JavaScript repositories pushed during the last 24 hours, skips projects
+larger than 100 MiB or without a usable disclosure channel, scans them concurrently, and attempts
+strict exploitation and fixing in disposable Docker environments. By default it considers
+repositories with GitHub private vulnerability reporting disabled; use `--pvr any` to include both.
+
+Only peer-approved, dynamically verified exploits are synchronized to private Satori reports.
+JSSpector never opens a public GitHub issue. Contact metadata is collected only from repository-owned
+security policy and package metadata or the public GitHub owner profile; dependency, vendored and
+generated trees are excluded.
+
+Check the host and accounts before a production pass:
+
+```sh
+jsspector online --estimate
+jsspector online --preflight
+```
+
+Run a bounded production pass while leaving time for in-flight verification, fixing, review and
+synchronization to drain:
+
+```sh
+jsspector online --run-minutes 60 --run-drain-minutes 15
+```
+
+Without `--run-minutes`, the pass has no wall-clock deadline. The TUI shows live capacity and
+outcomes; `q` requests a bounded stop. Durable artifacts live under `runs/jsspector-online` by
+default, and completed repositories are skipped on the next pass.
+
+The online proof pipeline is deliberately ordered:
+
+1. deterministic static analysis and native exploit planning;
+2. replay of applicable anonymous exploit recipes;
+3. one bounded Sonnet alternative on the AI lane;
+4. an Opus rescue only after positive sink or canary evidence;
+5. deterministic exploit proof with negative controls;
+6. a separate fix attempt and exploit/control replay;
+7. restricted Opus peer review;
+8. private Satori synchronization and recipe promotion.
+
+Normal exploitation gets 15 minutes and may extend to 30 only after positive evidence. Building and
+starting the application has its own three-minute budget, and a verified exploit receives a separate
+twenty-minute fix budget. A real exploit can still be reported when no correct fix is found.
+
+See [docs/ONLINE.md](docs/ONLINE.md) for prerequisites, capacity controls, proof gates, contact
+resolution, artifact layout and experiment/calibration workflows.
+
+## Verified self-improvement
+
+JSSpector improves through two bounded mechanisms:
+
+- **Exploit recipes** retain anonymous request-shape knowledge from a proven exploit.
+- **Fix recipes** retain anonymous repair strategies from a proven fix.
+
+Public recipes cannot contain repository names, revisions, paths, concrete routes, payloads,
+credentials, responses, tokens or canaries. Exact replay evidence remains in the private local data
+store. Every reuse must reproduce the vulnerability and controls against the new checkout.
+
+Approved online recipes enter the local corpus immediately. At the end of a pass they are validated,
+committed, patch-versioned and pushed by default; the release workflow publishes the new version to
+PyPI. `--no-evolve` disables online fix learning.
+
+Scanner blind spots use the separate benchmark workflow:
+
+```sh
+jsspector evolve --repo owner/repository
+jsspector evolve --repo owner/repository --no-push
+```
+
+An evolution is accepted only after the pinned finding reproduces and the scanner tests and precision
+holdouts pass. The repair agent cannot modify the dynamic verifier or redefine the proof oracle.
+
+## Scanner behavior
+
+JSSpector understands common Node.js and browser entry points, module systems and frameworks,
+including Express, Fastify, Koa, Hono, Next.js, NestJS, Socket.IO, Electron, GraphQL, tRPC and MCP.
+Rules cover command and code injection, SQL and NoSQL injection, path traversal, SSRF, XSS and
+prototype pollution.
+
+Text, JSON and SARIF output include stable fingerprints, source-to-sink flow, route and authentication
+context, remediation, completeness and—when verified—the exact structured proof and fix result.
+Unparseable or truncated selected files make the scan incomplete rather than silently clean.
+
+Repository configuration is opt-in:
+
+```yaml
+# .jsspector.yml
+min_severity: high
+fail_on: high
+exclude: ["scripts/", "*.min.js"]
+include: [tests]
+disable: [prototype-pollution]
+```
+
+Use `--config FILE` or `--repo-config` to load it. A remote repository's configuration and inline
+ignore comments are not trusted by `scan --repo` unless explicitly requested.
+
+## From source
+
+```sh
+git clone https://github.com/satoridev01/JSSpector.git
+cd JSSpector
+cargo build --release --locked -p jsspector
+cargo test --workspace --locked
+```
+
+The public anonymous corpora live in [`corpus/`](corpus/), framework packs in [`packs/`](packs/),
+and evolution tooling in [`scripts/evolution/`](scripts/evolution/). Private findings, exact PoCs and
+replay examples must not be committed to the public repository.

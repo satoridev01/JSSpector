@@ -1,0 +1,16 @@
+{
+  "id": "95cbdadf2a8ed3aa",
+  "class": "ssrf",
+  "sink": "fetch",
+  "introduces": [
+    "Response",
+    "origin",
+    "replace",
+    "return"
+  ],
+  "before": "const githubUrl = new URL(url.pathname, githubBaseUrl);",
+  "after": "const githubUrl = new URL(url.pathname.replace(/^[\\/\\\\]+/, '/'), githubBaseUrl);\nif (githubUrl.origin !== new URL(githubBaseUrl).origin) {\n  return new Response('Error', { status: 400 });\n}",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

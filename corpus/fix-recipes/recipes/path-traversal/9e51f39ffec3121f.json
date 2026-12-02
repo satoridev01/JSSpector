@@ -1,0 +1,19 @@
+{
+  "id": "9e51f39ffec3121f",
+  "class": "path-traversal",
+  "sink": "readFile",
+  "introduces": [
+    "end",
+    "indexOf",
+    "resolve",
+    "return",
+    "sep",
+    "startsWith",
+    "writeHead"
+  ],
+  "before": "",
+  "after": "const rootResolved = path.resolve('.');\nconst fileResolved = path.resolve(filePath);\nif (filePath.indexOf('\\0') !== -1 || (fileResolved !== rootResolved && !fileResolved.startsWith(rootResolved + path.sep))) {\n    res.writeHead(404);\n    res.end('File not found');\n    return;\n}",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

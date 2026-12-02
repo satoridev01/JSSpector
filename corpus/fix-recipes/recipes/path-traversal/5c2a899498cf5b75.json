@@ -1,0 +1,17 @@
+{
+  "id": "5c2a899498cf5b75",
+  "class": "path-traversal",
+  "sink": "readFileSync",
+  "introduces": [
+    "end",
+    "return",
+    "sep",
+    "startsWith",
+    "writeHead"
+  ],
+  "before": "",
+  "after": "if (filePath !== BUILD && !filePath.startsWith(BUILD + path.sep)) {\n  res.writeHead(404);\n  res.end('Not found');\n  return;\n}",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

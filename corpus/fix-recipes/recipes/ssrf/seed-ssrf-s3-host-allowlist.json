@@ -1,0 +1,18 @@
+{
+  "id": "seed-ssrf-s3-host-allowlist",
+  "class": "ssrf",
+  "sink": "fetch",
+  "introduces": [
+    "URL",
+    "hostname",
+    "protocol",
+    "redirect",
+    "test"
+  ],
+  "note": "When a proxy exists only to retrieve Amazon S3 objects, parse the URL and allow HTTPS regional S3 object hosts only. Match the complete hostname, never a loose contains/endsWith check that accepts attacker suffixes, reject URL credentials, and disable automatic redirects so an allowed S3 response cannot redirect the client to an internal host.",
+  "before": "const response = await fetch(req.query.url);",
+  "after": "function isAllowedS3Url(raw) {\n  try {\n    const parsed = new URL(String(raw));\n    if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;\n    return /^[a-z0-9][a-z0-9.-]*\\.s3\\.[a-z0-9-]+\\.amazonaws\\.com$/.test(parsed.hostname.toLowerCase());\n  } catch {\n    return false;\n  }\n}\nif (!isAllowedS3Url(req.query.url)) return res.status(400).json({ error: 'invalid S3 URL' });\nconst response = await fetch(req.query.url, { redirect: 'error' });",
+  "proven": 0,
+  "offered": 2,
+  "first_try": 2
+}

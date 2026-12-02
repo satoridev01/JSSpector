@@ -291,6 +291,63 @@ class PeerReviewTests(unittest.TestCase):
         self.assertFalse(unfixed.promotes_recipe)
         self.assertTrue(fixed.promotes_recipe)
 
+    def test_inactive_recipe_does_not_require_an_available_stage_hash(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.prepare(Path(temporary), fixed=True)
+            value = self.verdict(bundle, decision="publish_unfixed", fix="rejected")
+            value["recipe"] = {
+                "action": "none",
+                "anonymous": True,
+                "safe_to_publish": False,
+                "stage_sha256": None,
+            }
+            verdict = peer_review.validate_verdict(
+                value, bundle, peer_review.PeerReviewConfig()
+            )
+        self.assertTrue(verdict.publishable)
+        self.assertFalse(verdict.promotes_recipe)
+
+    def test_controller_binds_only_requested_recipe_promotions(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.prepare(Path(temporary), fixed=True)
+            value = self.verdict(bundle, decision="publish_fixed", fix="verified")
+            value["recipe"]["stage_sha256"] = "f" * 64
+            normalized = peer_review._normalize_controller_fields(
+                value,
+                bundle=bundle,
+                config=peer_review.PeerReviewConfig(),
+                receipt={"agents": []},
+                elapsed_s=1.0,
+            )
+            self.assertEqual(
+                normalized["recipe"]["stage_sha256"], bundle.recipe_stage_sha256
+            )
+            normalized["recipe"]["action"] = "none"
+            normalized = peer_review._normalize_controller_fields(
+                normalized,
+                bundle=bundle,
+                config=peer_review.PeerReviewConfig(),
+                receipt={"agents": []},
+                elapsed_s=1.0,
+            )
+        self.assertIsNone(normalized["recipe"]["stage_sha256"])
+
+    def test_recipe_promotion_without_a_stage_remains_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.prepare(Path(temporary))
+            value = self.verdict(bundle, promote_exploit_recipe=True)
+            normalized = peer_review._normalize_controller_fields(
+                value,
+                bundle=bundle,
+                config=peer_review.PeerReviewConfig(),
+                receipt={"agents": []},
+                elapsed_s=1.0,
+            )
+            with self.assertRaisesRegex(ValueError, "stage hash does not match"):
+                peer_review.validate_verdict(
+                    normalized, bundle, peer_review.PeerReviewConfig()
+                )
+
     def test_verified_fix_hash_is_controller_authored_and_content_bound(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             bundle = self.prepare(Path(temporary), fixed=True)

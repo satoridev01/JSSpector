@@ -446,10 +446,14 @@ Rules:
 - A timeout/build failure is hold_inconclusive, never delete_false_positive.
 - delete_false_positive requires a concrete refutation and at least two independent negative
   controls recorded in the verdict.
-- `recipe` describes the optional fix recipe and may promote only with a verified fix.
+- `recipe` describes the optional fix recipe and may promote only with a verified fix. Choose
+  `action=promote` only when the staged recipe is safe; the trusted controller binds the exact
+  stage hash. Otherwise choose `action=none` and return `stage_sha256=null`.
 - `exploit_recipe` describes optional structural request-shape knowledge. It may promote for any
   real publishable exploit, even when no fix was found. It must contain no repository, revision,
-  file, route, payload, value, response, credential or canary.
+  file, route, payload, value, response, credential or canary. Choose `action=promote` only when
+  such a staged recipe exists and is safe; the trusted controller binds its exact stage hash.
+  Otherwise choose `action=none` and return `stage_sha256=null`.
 - Do not publish or mutate anything. Return only JSON matching the supplied schema.
 """
 
@@ -705,8 +709,14 @@ def validate_verdict(
     ):
         raise ValueError("peer-review recipe booleans are missing")
     recipe_stage_sha256 = recipe.get("stage_sha256")
-    if recipe_stage_sha256 != bundle.recipe_stage_sha256:
-        raise ValueError("peer-review recipe stage hash does not match evidence")
+    if recipe_action == "promote":
+        if (
+            bundle.recipe_stage_sha256 is None
+            or recipe_stage_sha256 != bundle.recipe_stage_sha256
+        ):
+            raise ValueError("peer-review recipe stage hash does not match evidence")
+    elif recipe_stage_sha256 is not None:
+        raise ValueError("inactive peer-review recipe must not carry a stage hash")
     exploit_recipe = _object(root.get("exploit_recipe"), "exploit_recipe")
     exploit_recipe_action = exploit_recipe.get("action")
     if exploit_recipe_action not in RECIPE_ACTIONS:
@@ -716,8 +726,14 @@ def validate_verdict(
     ):
         raise ValueError("peer-review exploit recipe booleans are missing")
     exploit_recipe_stage_sha256 = exploit_recipe.get("stage_sha256")
-    if exploit_recipe_stage_sha256 != bundle.exploit_recipe_stage_sha256:
-        raise ValueError("peer-review exploit recipe stage hash does not match evidence")
+    if exploit_recipe_action == "promote":
+        if (
+            bundle.exploit_recipe_stage_sha256 is None
+            or exploit_recipe_stage_sha256 != bundle.exploit_recipe_stage_sha256
+        ):
+            raise ValueError("peer-review exploit recipe stage hash does not match evidence")
+    elif exploit_recipe_stage_sha256 is not None:
+        raise ValueError("inactive peer-review exploit recipe must not carry a stage hash")
     dissent = _strings(root.get("dissent"), "dissent")
     operational_errors = _strings(root.get("operational_errors"), "operational_errors")
     decision = root.get("decision")
@@ -919,6 +935,18 @@ def _normalize_controller_fields(
         # The model decides whether the fix is verified; the controller authors the identity of
         # the exact diff being approved. Cached verdict validation enforces the same binding.
         fix["diff_sha256"] = bundle.fix_diff_sha256
+    for field, stage_sha256 in (
+        ("recipe", bundle.recipe_stage_sha256),
+        ("exploit_recipe", bundle.exploit_recipe_stage_sha256),
+    ):
+        recipe = value.get(field)
+        if isinstance(recipe, dict):
+            # The reviewer decides whether a staged recipe is publishable. The controller binds
+            # that decision to the exact staged bytes, so a model-provided or hallucinated digest
+            # is never a promotion credential.
+            recipe["stage_sha256"] = (
+                stage_sha256 if recipe.get("action") == "promote" else None
+            )
     return value
 
 

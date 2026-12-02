@@ -1277,7 +1277,10 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         .filter(|record| {
             record.exploit_proven
                 && record.exploit_strategy.as_deref().is_some_and(|strategy| {
-                    matches!(strategy, "deterministic" | "exploit-recipe" | "replay")
+                    matches!(
+                        strategy,
+                        "native" | "recipe" | "deterministic" | "exploit-recipe" | "replay"
+                    )
                 })
         })
         .count();

@@ -29,6 +29,20 @@ pub struct Options {
     pub repo: Option<String>,
     pub limit: Option<usize>,
     pub jobs: usize,
+    pub all_cases: bool,
+    pub missing_fixes: bool,
+    pub no_fix: bool,
+    pub fix_attempts: usize,
+    pub fix_timeout: Duration,
+    pub fix_model: String,
+    pub learn_fixes: bool,
+    pub stage_recipes: Option<PathBuf>,
+    pub peer_review: bool,
+    pub peer_review_timeout: Duration,
+    pub sync_fixes: bool,
+    pub promote_stages: bool,
+    pub baseline_audit: Option<PathBuf>,
+    pub minimum_fix_rate: Option<f64>,
     pub audit_output: Option<PathBuf>,
     pub repair: bool,
     pub push: bool,
@@ -57,6 +71,9 @@ struct Case {
     scanner_fingerprint: Option<String>,
     #[serde(default)]
     scanner_identity: Option<String>,
+    /// Whether the source Satori snapshot already carried a dynamically proven fix.
+    #[serde(default)]
+    expected_fix: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -64,12 +81,22 @@ struct Evaluation {
     fingerprint: Option<String>,
     identity: Option<String>,
     verified: bool,
+    exploit_strategy: Option<String>,
+    fix_attempted: bool,
+    fix_proven: bool,
+    fix_outcome: Option<String>,
+    fix_strategy: Option<String>,
+    peer_review_decision: Option<String>,
+    peer_review_error: Option<String>,
+    review_verdict: Option<PathBuf>,
+    fix_stage: Option<PathBuf>,
+    exploit_stage: Option<PathBuf>,
     reason: String,
     static_report: PathBuf,
     dynamic_report: Option<PathBuf>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct AuditRecord {
     ordinal: usize,
     finding_id: String,
@@ -77,12 +104,32 @@ struct AuditRecord {
     revision: String,
     class: String,
     status: String,
+    detected: bool,
+    exploit_proven: bool,
+    exploit_strategy: Option<String>,
+    fix_attempted: bool,
+    fix_proven: bool,
+    fix_outcome: Option<String>,
+    fix_strategy: Option<String>,
+    peer_review_decision: Option<String>,
+    peer_review_error: Option<String>,
+    review_verdict: Option<String>,
+    fix_stage: Option<String>,
+    exploit_stage: Option<String>,
     reason: String,
     elapsed_ms: u128,
     fingerprint: Option<String>,
     identity: Option<String>,
     static_report: Option<String>,
     dynamic_report: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReviewSummary {
+    returncode: i32,
+    decision: Option<String>,
+    error: Option<String>,
+    verdict: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -924,7 +971,8 @@ pub fn run(options: &Options) -> Result<()> {
                 .is_none_or(|wanted| repository_selection_matches(wanted, case))
         })
         .filter(|case| {
-            options.case.is_some()
+            options.all_cases
+                || options.case.is_some()
                 || options.repo.is_some()
                 || (case
                     .scanner_fingerprint
@@ -932,6 +980,7 @@ pub fn run(options: &Options) -> Result<()> {
                     .is_none_or(str::is_empty)
                     && !known.contains(&case.finding_id))
         })
+        .filter(|case| !options.missing_fixes || case.expected_fix != Some(true))
         .collect();
     cases.sort_by(|left, right| {
         (&left.class, &left.repository, &left.finding_id).cmp(&(
@@ -1142,6 +1191,24 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                                 revision: case.revision,
                                 class: case.class,
                                 status: status.to_owned(),
+                                detected: evaluation.fingerprint.is_some(),
+                                exploit_proven: evaluation.verified,
+                                exploit_strategy: evaluation.exploit_strategy,
+                                fix_attempted: evaluation.fix_attempted,
+                                fix_proven: evaluation.fix_proven,
+                                fix_outcome: evaluation.fix_outcome,
+                                fix_strategy: evaluation.fix_strategy,
+                                peer_review_decision: evaluation.peer_review_decision,
+                                peer_review_error: evaluation.peer_review_error,
+                                review_verdict: evaluation
+                                    .review_verdict
+                                    .map(|path| path.display().to_string()),
+                                fix_stage: evaluation
+                                    .fix_stage
+                                    .map(|path| path.display().to_string()),
+                                exploit_stage: evaluation
+                                    .exploit_stage
+                                    .map(|path| path.display().to_string()),
                                 reason: evaluation.reason,
                                 elapsed_ms: case_started.elapsed().as_millis(),
                                 fingerprint: evaluation.fingerprint,
@@ -1161,6 +1228,18 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                                 revision: case.revision,
                                 class: case.class,
                                 status: "error".to_owned(),
+                                detected: false,
+                                exploit_proven: false,
+                                exploit_strategy: None,
+                                fix_attempted: false,
+                                fix_proven: false,
+                                fix_outcome: None,
+                                fix_strategy: None,
+                                peer_review_decision: None,
+                                peer_review_error: None,
+                                review_verdict: None,
+                                fix_stage: None,
+                                exploit_stage: None,
                                 reason: format!("{error:#}"),
                                 elapsed_ms: case_started.elapsed().as_millis(),
                                 fingerprint: None,
@@ -1175,6 +1254,9 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
             .collect()
     });
     records.sort_by_key(|record| record.ordinal);
+    if options.promote_stages {
+        promote_audit_stages(options, &scanner, &records)?;
+    }
     let verified = records
         .iter()
         .filter(|record| record.status == "verified")
@@ -1187,8 +1269,89 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         .iter()
         .filter(|record| record.status == "error")
         .count();
+    let detected = records.iter().filter(|record| record.detected).count();
+    let fix_attempted = records.iter().filter(|record| record.fix_attempted).count();
+    let fix_proven = records.iter().filter(|record| record.fix_proven).count();
+    let deterministic_exploits = records
+        .iter()
+        .filter(|record| {
+            record.exploit_proven
+                && record.exploit_strategy.as_deref().is_some_and(|strategy| {
+                    matches!(strategy, "deterministic" | "exploit-recipe" | "replay")
+                })
+        })
+        .count();
+    let peer_reviewed = records
+        .iter()
+        .filter(|record| record.peer_review_decision.is_some())
+        .count();
+    let peer_approved = records
+        .iter()
+        .filter(|record| {
+            matches!(
+                record.peer_review_decision.as_deref(),
+                Some("publish_fixed" | "publish_unfixed")
+            )
+        })
+        .count();
+    let peer_review_failures = records
+        .iter()
+        .filter(|record| record.exploit_proven && record.peer_review_error.is_some())
+        .count();
+    let ratio = |numerator: usize, denominator: usize| {
+        if denominator == 0 {
+            0.0
+        } else {
+            numerator as f64 / denominator as f64
+        }
+    };
+    let mut by_class: BTreeMap<String, Value> = BTreeMap::new();
+    for class in records
+        .iter()
+        .map(|record| record.class.clone())
+        .collect::<BTreeSet<_>>()
+    {
+        let selected = records
+            .iter()
+            .filter(|record| record.class == class)
+            .collect::<Vec<_>>();
+        let class_total = selected.len();
+        let class_detected = selected.iter().filter(|record| record.detected).count();
+        let class_exploited = selected
+            .iter()
+            .filter(|record| record.exploit_proven)
+            .count();
+        let class_fixed = selected.iter().filter(|record| record.fix_proven).count();
+        by_class.insert(
+            class,
+            json!({
+                "total": class_total,
+                "detected": class_detected,
+                "exploited": class_exploited,
+                "fix_proven": class_fixed,
+                "detection_rate": ratio(class_detected, class_total),
+                "exploit_rate": ratio(class_exploited, class_total),
+                "fix_rate": ratio(class_fixed, class_exploited),
+            }),
+        );
+    }
+    let metrics = json!({
+        "detected": detected,
+        "detection_rate": ratio(detected, records.len()),
+        "exploit_proven": verified,
+        "exploit_rate": ratio(verified, records.len()),
+        "deterministic_exploits": deterministic_exploits,
+        "deterministic_exploit_rate": ratio(deterministic_exploits, verified),
+        "fix_attempted": fix_attempted,
+        "fix_proven": fix_proven,
+        "fix_rate": ratio(fix_proven, verified),
+        "peer_reviewed": peer_reviewed,
+        "peer_approved": peer_approved,
+        "peer_review_failures": peer_review_failures,
+        "by_class": by_class,
+    });
     let report = json!({
-        "schema_version": 1,
+        "schema_version": 2,
         "generated_at_unix": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
         "elapsed_ms": started.elapsed().as_millis(),
         "jobs": options.jobs,
@@ -1196,6 +1359,21 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         "verified": verified,
         "blocked": blocked,
         "errors": errors,
+        "configuration": {
+            "all_cases": options.all_cases,
+            "missing_fixes": options.missing_fixes,
+            "fixes_enabled": !options.no_fix,
+            "fix_attempts": if options.no_fix { 0 } else { options.fix_attempts },
+            "fix_timeout_s": options.fix_timeout.as_secs(),
+            "fix_model": options.fix_model,
+            "learn_fixes": options.learn_fixes,
+            "stage_recipes": options.stage_recipes,
+            "peer_review": options.peer_review,
+            "peer_review_timeout_s": options.peer_review_timeout.as_secs(),
+            "sync_fixes": options.sync_fixes,
+            "promote_stages": options.promote_stages,
+        },
+        "metrics": metrics,
         "results": records,
     });
     let output = options
@@ -1208,16 +1386,108 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
     ensure_private_directory(parent)?;
     atomic_private_write(&output, &serde_json::to_vec_pretty(&report)?)?;
     eprintln!(
-        "\nself-heal: audit verified={verified} blocked={blocked} errors={errors} total={} report={}",
+        "\nself-heal: audit detected={detected}/{} exploited={verified}/{} fixed={fix_proven}/{verified} blocked={blocked} errors={errors} report={}",
+        records.len(),
         records.len(),
         output.display()
     );
+    enforce_audit_gates(options, &report, &output)?;
+    if options.peer_review && peer_approved != verified {
+        bail!(
+            "peer review approved {peer_approved}/{verified} proven exploits ({peer_review_failures} operational failures); inspect {}",
+            output.display()
+        );
+    }
     if blocked + errors > 0 {
         bail!(
             "diagnostic audit left {} non-verified cases; inspect {}",
             blocked + errors,
             output.display()
         );
+    }
+    Ok(())
+}
+
+fn enforce_audit_gates(options: &Options, report: &Value, output: &Path) -> Result<()> {
+    let metric = |value: &Value, name: &str| -> Result<f64> {
+        at(value, &["metrics", name])
+            .as_f64()
+            .with_context(|| format!("audit report has no numeric metrics.{name}"))
+    };
+    let fix_rate = metric(report, "fix_rate")?;
+    if let Some(required) = options.minimum_fix_rate
+        && fix_rate + f64::EPSILON < required
+    {
+        bail!(
+            "proven-fix coverage {:.1}% is below the required {:.1}%; inspect {}",
+            fix_rate * 100.0,
+            required * 100.0,
+            output.display()
+        );
+    }
+    let Some(path) = options.baseline_audit.as_deref() else {
+        return Ok(());
+    };
+    let baseline: Value = read_json(path)?;
+    for name in ["detection_rate", "exploit_rate", "fix_rate"] {
+        let current = metric(report, name)?;
+        let previous = metric(&baseline, name)
+            .with_context(|| format!("baseline audit {} cannot gate {name}", path.display()))?;
+        if current + f64::EPSILON < previous {
+            bail!(
+                "audit regression: {name} fell from {:.1}% to {:.1}%; inspect {}",
+                previous * 100.0,
+                current * 100.0,
+                output.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn promote_audit_stages(options: &Options, scanner: &Path, records: &[AuditRecord]) -> Result<()> {
+    for record in records {
+        let Some(verdict_path) = record.review_verdict.as_deref().map(Path::new) else {
+            continue;
+        };
+        let verdict: Value = read_json(verdict_path)?;
+        let promote = |kind: &str, stage: Option<&str>, store: &str| -> Result<()> {
+            let action = at(&verdict, &[kind, "action"]).as_str();
+            if action != Some("promote") {
+                return Ok(());
+            }
+            let stage = stage
+                .map(Path::new)
+                .with_context(|| format!("approved {kind} recipe has no stage"))?;
+            let command_name = if kind == "recipe" {
+                "promote-fix-stage"
+            } else {
+                "promote-exploit-stage"
+            };
+            let status = Command::new(scanner)
+                .arg(command_name)
+                .args(["--stage"])
+                .arg(stage)
+                .args(["--attestation"])
+                .arg(verdict_path)
+                .args(["--store"])
+                .arg(options.root.join(store))
+                .status()
+                .with_context(|| format!("promote peer-approved {kind} recipe"))?;
+            if !status.success() {
+                bail!(
+                    "{command_name} failed for {} with {status}",
+                    record.finding_id
+                );
+            }
+            Ok(())
+        };
+        promote("recipe", record.fix_stage.as_deref(), "corpus/fix-recipes")?;
+        promote(
+            "exploit_recipe",
+            record.exploit_stage.as_deref(),
+            "corpus/exploit-recipes",
+        )?;
     }
     Ok(())
 }
@@ -1314,6 +1584,38 @@ fn validate_options(options: &Options) -> Result<()> {
     }
     if options.repair && options.jobs != 1 {
         bail!("--jobs is available only with --no-repair; repairs integrate serially");
+    }
+    if options.repair
+        && (options.all_cases
+            || options.missing_fixes
+            || options.no_fix
+            || options.learn_fixes
+            || options.stage_recipes.is_some()
+            || options.peer_review
+            || options.sync_fixes
+            || options.promote_stages
+            || options.baseline_audit.is_some()
+            || options.minimum_fix_rate.is_some())
+    {
+        bail!("end-to-end audit options require --no-repair");
+    }
+    if !options.no_fix && options.fix_attempts == 0 {
+        bail!("--fix-attempts must be greater than zero unless --no-fix is used");
+    }
+    if !options.no_fix && options.fix_timeout < Duration::from_secs(60) {
+        bail!("--fix-timeout must be at least 60 seconds");
+    }
+    if options.missing_fixes && !options.all_cases {
+        bail!("--missing-fixes requires --all-cases");
+    }
+    if options.peer_review && options.stage_recipes.is_none() {
+        bail!("--peer-review requires --stage-recipes");
+    }
+    if (options.sync_fixes || options.promote_stages) && !options.peer_review {
+        bail!("--sync-fixes and --promote-stages require --peer-review");
+    }
+    if options.peer_review_timeout < Duration::from_secs(60) {
+        bail!("--peer-review-timeout must be at least 60 seconds");
     }
     if options.repo.as_deref().is_some_and(|selection| {
         let repo = selection
@@ -1554,6 +1856,8 @@ fn evaluate(
         &static_report,
         &[],
         Duration::from_secs(900),
+        &[],
+        &[],
     )?;
     let report: Value = read_json(&static_report)?;
     let candidates = matching_candidates(case, issue, &report);
@@ -1567,6 +1871,16 @@ fn evaluate(
                 fingerprint: None,
                 identity: None,
                 verified: false,
+                exploit_strategy: None,
+                fix_attempted: false,
+                fix_proven: false,
+                fix_outcome: None,
+                fix_strategy: None,
+                peer_review_decision: None,
+                peer_review_error: None,
+                review_verdict: None,
+                fix_stage: None,
+                exploit_stage: None,
                 reason: "the current scanner does not emit the historical flow".to_owned(),
                 static_report,
                 dynamic_report: None,
@@ -1577,6 +1891,16 @@ fn evaluate(
                 fingerprint: None,
                 identity: None,
                 verified: false,
+                exploit_strategy: None,
+                fix_attempted: false,
+                fix_proven: false,
+                fix_outcome: None,
+                fix_strategy: None,
+                peer_review_decision: None,
+                peer_review_error: None,
+                review_verdict: None,
+                fix_stage: None,
+                exploit_stage: None,
                 reason: format!(
                     "historical identity is ambiguous across {} findings",
                     many.len()
@@ -1589,12 +1913,59 @@ fn evaluate(
     let fingerprint = fingerprint.context("matching scanner finding has no fingerprint")?;
     let identity = identity.context("matching scanner finding has no semantic identity")?;
     let dynamic_report = case_dir.join("dynamic.json");
+    let mut dynamic_flags = Vec::new();
+    let mut dynamic_environment = Vec::new();
+    if options.no_fix {
+        dynamic_flags.push("--no-fix".to_owned());
+    } else {
+        dynamic_flags.extend([
+            "--fix-attempts".to_owned(),
+            options.fix_attempts.to_string(),
+            "--fix-timeout".to_owned(),
+            options.fix_timeout.as_secs().to_string(),
+            "--fix-model".to_owned(),
+            options.fix_model.clone(),
+        ]);
+        if options.learn_fixes {
+            dynamic_flags.push("--learn-fixes".to_owned());
+            dynamic_environment.push((
+                "JSSPECTOR_FIX_RECIPES".to_owned(),
+                options
+                    .cache
+                    .join("private-fix-recipes")
+                    .display()
+                    .to_string(),
+            ));
+        }
+        if let Some(stage_root) = options.stage_recipes.as_deref() {
+            dynamic_flags.extend([
+                "--stage-fixes".to_owned(),
+                stage_root
+                    .join("fix")
+                    .join(&case.finding_id)
+                    .display()
+                    .to_string(),
+            ]);
+        }
+    }
+    if let Some(stage_root) = options.stage_recipes.as_deref() {
+        dynamic_flags.extend([
+            "--stage-exploits".to_owned(),
+            stage_root
+                .join("exploit")
+                .join(&case.finding_id)
+                .display()
+                .to_string(),
+        ]);
+    }
     scan(
         &scanner,
         target,
         &dynamic_report,
         std::slice::from_ref(&fingerprint),
         Duration::from_secs(1800),
+        &dynamic_flags,
+        &dynamic_environment,
     )?;
     let dynamic: Value = read_json(&dynamic_report)?;
     let finding = at(&dynamic, &["findings"])
@@ -1603,6 +1974,26 @@ fn evaluate(
         .flatten()
         .find(|finding| at(finding, &["fingerprint"]).as_str() == Some(&fingerprint));
     let verified = finding.is_some_and(has_dynamic_proof);
+    let exploitation = finding.and_then(|item| at(item, &["exploitation"]).as_object());
+    let exploit_strategy = exploitation
+        .and_then(|value| value.get("strategy"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fix = finding.and_then(|item| at(item, &["fix"]).as_object());
+    let fix_outcome = fix
+        .and_then(|value| value.get("outcome"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fix_strategy = fix
+        .and_then(|value| value.get("strategy"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fix_proven = verified
+        && fix_outcome.as_deref() == Some("proven")
+        && fix
+            .and_then(|value| value.get("diff"))
+            .and_then(Value::as_str)
+            .is_some_and(|diff| !diff.trim().is_empty());
     let reason = if verified {
         "structured dynamic proof captured".to_owned()
     } else {
@@ -1611,14 +2002,171 @@ fn evaluate(
             .unwrap_or("missing");
         format!("dynamic outcome is {outcome}, without complete reproduction proof")
     };
+    let fix_stage = options
+        .stage_recipes
+        .as_deref()
+        .and_then(|root| single_stage(&root.join("fix").join(&case.finding_id), &fingerprint));
+    let exploit_stage = options
+        .stage_recipes
+        .as_deref()
+        .and_then(|root| single_stage(&root.join("exploit").join(&case.finding_id), &fingerprint));
+    let mut peer_review_decision = None;
+    let mut peer_review_error = None;
+    let mut review_verdict = None;
+    if verified && options.peer_review {
+        match review_audit_case(
+            options,
+            case,
+            target,
+            &dynamic_report,
+            &fingerprint,
+            &case_dir,
+        ) {
+            Ok(review) => {
+                peer_review_decision = review.decision;
+                peer_review_error = review.error;
+                review_verdict = review.verdict.map(PathBuf::from);
+                if review.returncode != 0 && peer_review_error.is_none() {
+                    peer_review_error = Some(format!("peer review exited {}", review.returncode));
+                }
+            }
+            Err(error) => peer_review_error = Some(format!("{error:#}")),
+        }
+    }
+    if options.sync_fixes && fix_proven && peer_review_decision.as_deref() == Some("publish_fixed")
+    {
+        let verdict = review_verdict
+            .as_deref()
+            .context("approved proven fix has no peer-review attestation")?;
+        import_fix_into_satori(case, &dynamic_report, &fingerprint, verdict)?;
+    }
     Ok(Evaluation {
         fingerprint: Some(fingerprint),
         identity: Some(identity),
         verified,
+        exploit_strategy,
+        fix_attempted: verified && !options.no_fix,
+        fix_proven,
+        fix_outcome,
+        fix_strategy,
+        peer_review_decision,
+        peer_review_error,
+        review_verdict,
+        fix_stage,
+        exploit_stage,
         reason,
         static_report,
         dynamic_report: Some(dynamic_report),
     })
+}
+
+fn single_stage(directory: &Path, fingerprint: &str) -> Option<PathBuf> {
+    let mut matches = std::fs::read_dir(directory)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with(".stage.json"))
+        })
+        .filter(|path| {
+            read_json::<Value>(path).is_ok_and(|value| {
+                at(&value, &["source_fingerprint"]).as_str() == Some(fingerprint)
+            })
+        })
+        .collect::<Vec<_>>();
+    matches.sort();
+    (matches.len() == 1).then(|| matches.remove(0))
+}
+
+fn review_audit_case(
+    options: &Options,
+    case: &Case,
+    target: &Path,
+    report: &Path,
+    fingerprint: &str,
+    case_dir: &Path,
+) -> Result<ReviewSummary> {
+    let lock_path = options.cache.join("peer-review.lock");
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .with_context(|| format!("open peer-review lock {}", lock_path.display()))?;
+    lock.lock_exclusive()
+        .with_context(|| format!("lock peer-review coordinator {}", lock_path.display()))?;
+    let output = case_dir.join("peer-review");
+    if output.exists() {
+        std::fs::remove_dir_all(&output)
+            .with_context(|| format!("replace stale peer review {}", output.display()))?;
+    }
+    let mut command = Command::new("python3");
+    command
+        .current_dir(&options.root)
+        .arg(options.root.join("scripts/evolution/review-audit-case.py"))
+        .args(["--report"])
+        .arg(report)
+        .args(["--checkout"])
+        .arg(target)
+        .args(["--repository", &case.repository])
+        .args(["--revision", &case.revision])
+        .args(["--fingerprint", fingerprint])
+        .args(["--output"])
+        .arg(&output)
+        .args([
+            "--timeout",
+            &options.peer_review_timeout.as_secs().to_string(),
+        ]);
+    if let Some(root) = options.stage_recipes.as_deref() {
+        command
+            .args(["--fix-stages"])
+            .arg(root.join("fix").join(&case.finding_id))
+            .args(["--exploit-stages"])
+            .arg(root.join("exploit").join(&case.finding_id));
+    }
+    let result = command.output().context("run Opus audit peer review")?;
+    let stdout = String::from_utf8(result.stdout).context("peer review output is not UTF-8")?;
+    let line = stdout
+        .lines()
+        .rev()
+        .find(|line| line.trim_start().starts_with('{'))
+        .context("peer review returned no JSON summary")?;
+    let summary: ReviewSummary =
+        serde_json::from_str(line).context("parse peer-review JSON summary")?;
+    if !result.status.success() && summary.error.is_none() {
+        bail!(
+            "peer review exited {}: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr).trim()
+        );
+    }
+    Ok(summary)
+}
+
+fn import_fix_into_satori(
+    case: &Case,
+    report: &Path,
+    fingerprint: &str,
+    attestation: &Path,
+) -> Result<()> {
+    let status = Command::new("satori-v2")
+        .args(["issue", &case.finding_id, "import-jsspector-fix"])
+        .arg(report)
+        .args(["--fingerprint", fingerprint])
+        .args(["--attestation"])
+        .arg(attestation)
+        .status()
+        .context("update existing Satori finding with proven fix")?;
+    if !status.success() {
+        bail!(
+            "Satori refused proven fix update for {} with {status}",
+            case.finding_id
+        );
+    }
+    Ok(())
 }
 
 fn build_scanner(source: &Path) -> Result<()> {
@@ -1681,6 +2229,8 @@ fn validate_precision_holdout(scanner: &Path) -> Result<()> {
         &report_path,
         &[],
         Duration::from_secs(60),
+        &[],
+        &[],
     )?;
     let report: Value = read_json(&report_path)?;
     if at(&report, &["complete"]).as_bool() != Some(true) {
@@ -1708,6 +2258,8 @@ fn scan(
     output: &Path,
     fingerprints: &[String],
     timeout: Duration,
+    extra_args: &[String],
+    environment: &[(String, String)],
 ) -> Result<()> {
     let mut command = Command::new(scanner);
     command
@@ -1728,6 +2280,10 @@ fn scan(
         .arg(output)
         .current_dir(target)
         .env("JSS_VERIFY_DEBUG", "1");
+    command.args(extra_args);
+    for (name, value) in environment {
+        command.env(name, value);
+    }
     if std::env::var("JSS_VERIFY_DISPOSABLE").as_deref() == Ok("1")
         || std::path::Path::new("/.dockerenv").is_file()
     {
@@ -2561,6 +3117,8 @@ fn validate_repaired_targets(
             &static_report,
             &[],
             Duration::from_secs(900),
+            &[],
+            &[],
         )?;
         let report: Value = read_json(&static_report)?;
         let findings = at(&report, &["findings"])
@@ -2588,6 +3146,8 @@ fn validate_repaired_targets(
             &dynamic_report,
             std::slice::from_ref(expected_fingerprint),
             Duration::from_secs(1800),
+            &[],
+            &[],
         )?;
         let dynamic: Value = read_json(&dynamic_report)?;
         let finding = at(&dynamic, &["findings"])

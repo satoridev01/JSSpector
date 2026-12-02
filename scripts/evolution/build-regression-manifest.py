@@ -193,6 +193,18 @@ def advisory_poc(description: str) -> dict[str, str] | None:
     return result
 
 
+def has_proven_fix(snapshot: Any) -> bool:
+    if not isinstance(snapshot, dict):
+        return False
+    fix = snapshot.get("fix")
+    return (
+        isinstance(fix, dict)
+        and fix.get("outcome") == "proven"
+        and isinstance(fix.get("diff"), str)
+        and bool(fix["diff"].strip())
+    )
+
+
 def verified_research_cases(*, env: dict[str, str]) -> list[dict[str, Any]]:
     """Import only current, peer-reviewed, dynamically verified online findings.
 
@@ -264,6 +276,7 @@ def verified_research_cases(*, env: dict[str, str]) -> list[dict[str, Any]]:
                     "scanner_identity": None,
                     "satori_fingerprint": issue.get("fingerprint"),
                     "expected_outcome": "verified",
+                    "expected_fix": has_proven_fix(snapshot),
                     "poc": poc,
                     "identity": identity if isinstance(identity, dict) else None,
                 },
@@ -369,6 +382,7 @@ def main() -> int:
             "expected_outcome": "verified"
             if advisory.get("exploitability") == "EXPLOITABLE"
             else "unknown",
+            "expected_fix": has_proven_fix(finding),
             "poc": poc,
         }
         cases.append(case)

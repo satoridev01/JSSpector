@@ -709,6 +709,7 @@ fn case() -> Case {
         expected_exploitability: "exploitable".to_owned(),
         scanner_fingerprint: None,
         scanner_identity: None,
+        expected_fix: None,
     }
 }
 

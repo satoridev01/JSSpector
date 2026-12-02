@@ -96,6 +96,16 @@ struct Evaluation {
     dynamic_report: Option<PathBuf>,
 }
 
+#[derive(Debug)]
+struct DynamicSummary {
+    verified: bool,
+    exploit_strategy: Option<String>,
+    fix_outcome: Option<String>,
+    fix_strategy: Option<String>,
+    fix_proven: bool,
+    outcome: String,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 struct AuditRecord {
     ordinal: usize,
@@ -1892,6 +1902,97 @@ fn checkout_target(options: &Options, case: &Case) -> Result<PathBuf> {
     Ok(root)
 }
 
+fn summarize_dynamic(dynamic: &Value, fingerprint: &str) -> DynamicSummary {
+    let finding = at(dynamic, &["findings"])
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|finding| at(finding, &["fingerprint"]).as_str() == Some(fingerprint));
+    let verified = finding.is_some_and(has_dynamic_proof);
+    let exploitation = finding.and_then(|item| at(item, &["exploitation"]).as_object());
+    let exploit_strategy = exploitation
+        .and_then(|value| value.get("strategy"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let outcome = exploitation
+        .and_then(|value| value.get("outcome"))
+        .and_then(Value::as_str)
+        .unwrap_or("missing")
+        .to_owned();
+    let fix = finding.and_then(|item| at(item, &["fix"]).as_object());
+    let fix_outcome = fix
+        .and_then(|value| value.get("outcome"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fix_strategy = fix
+        .and_then(|value| value.get("strategy"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let fix_proven = verified
+        && fix_outcome.as_deref() == Some("proven")
+        && fix
+            .and_then(|value| value.get("diff"))
+            .and_then(Value::as_str)
+            .is_some_and(|diff| !diff.trim().is_empty());
+    DynamicSummary {
+        verified,
+        exploit_strategy,
+        fix_outcome,
+        fix_strategy,
+        fix_proven,
+        outcome,
+    }
+}
+
+fn replace_flag_value(arguments: &mut [String], flag: &str, value: String) {
+    if let Some(index) = arguments.iter().position(|argument| argument == flag)
+        && let Some(slot) = arguments.get_mut(index + 1)
+    {
+        *slot = value;
+    }
+}
+
+fn peer_fix_feedback(path: &Path) -> Option<String> {
+    let verdict: Value = read_json(path).ok()?;
+    let mut parts = Vec::new();
+    for agent in at(&verdict, &["agents"]).as_array().into_iter().flatten() {
+        if let Some(conclusion) = at(agent, &["conclusion"]).as_str() {
+            parts.push(format!("Reviewer conclusion: {conclusion}"));
+        }
+    }
+    for dissent in at(&verdict, &["dissent"]).as_array().into_iter().flatten() {
+        if let Some(dissent) = dissent.as_str() {
+            parts.push(format!("Reviewer concern: {dissent}"));
+        }
+    }
+    if let Some(status) = at(&verdict, &["fix", "status"]).as_str() {
+        parts.push(format!("Rejected fix status: {status}"));
+    }
+    let mut feedback = parts.join("\n");
+    const MAX_FEEDBACK: usize = 24_000;
+    if feedback.len() > MAX_FEEDBACK {
+        feedback.truncate(MAX_FEEDBACK);
+    }
+    (!feedback.trim().is_empty()).then_some(feedback)
+}
+
+fn archive_directory(source: &Path, destination: &Path) -> Result<()> {
+    if !source.exists() {
+        return Ok(());
+    }
+    if destination.exists() {
+        std::fs::remove_dir_all(destination)
+            .with_context(|| format!("replace archived directory {}", destination.display()))?;
+    }
+    std::fs::rename(source, destination).with_context(|| {
+        format!(
+            "archive rejected peer artifact {} as {}",
+            source.display(),
+            destination.display()
+        )
+    })
+}
+
 fn evaluate(
     options: &Options,
     source: &Path,
@@ -1978,7 +2079,7 @@ fn evaluate(
     };
     let fingerprint = fingerprint.context("matching scanner finding has no fingerprint")?;
     let identity = identity.context("matching scanner finding has no semantic identity")?;
-    let dynamic_report = case_dir.join("dynamic.json");
+    let mut dynamic_report = case_dir.join("dynamic.json");
     let mut dynamic_flags = Vec::new();
     let mut dynamic_environment = Vec::new();
     if options.no_fix {
@@ -2034,41 +2135,16 @@ fn evaluate(
         &dynamic_environment,
     )?;
     let dynamic: Value = read_json(&dynamic_report)?;
-    let finding = at(&dynamic, &["findings"])
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|finding| at(finding, &["fingerprint"]).as_str() == Some(&fingerprint));
-    let verified = finding.is_some_and(has_dynamic_proof);
-    let exploitation = finding.and_then(|item| at(item, &["exploitation"]).as_object());
-    let exploit_strategy = exploitation
-        .and_then(|value| value.get("strategy"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let fix = finding.and_then(|item| at(item, &["fix"]).as_object());
-    let fix_outcome = fix
-        .and_then(|value| value.get("outcome"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let fix_strategy = fix
-        .and_then(|value| value.get("strategy"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let fix_proven = verified
-        && fix_outcome.as_deref() == Some("proven")
-        && fix
-            .and_then(|value| value.get("diff"))
-            .and_then(Value::as_str)
-            .is_some_and(|diff| !diff.trim().is_empty());
-    let reason = if verified {
+    let mut summary = summarize_dynamic(&dynamic, &fingerprint);
+    let reason = if summary.verified {
         "structured dynamic proof captured".to_owned()
     } else {
-        let outcome = finding
-            .and_then(|item| at(item, &["exploitation", "outcome"]).as_str())
-            .unwrap_or("missing");
-        format!("dynamic outcome is {outcome}, without complete reproduction proof")
+        format!(
+            "dynamic outcome is {}, without complete reproduction proof",
+            summary.outcome
+        )
     };
-    let fix_stage = options
+    let mut fix_stage = options
         .stage_recipes
         .as_deref()
         .and_then(|root| single_stage(&root.join("fix").join(&case.finding_id), &fingerprint));
@@ -2079,7 +2155,7 @@ fn evaluate(
     let mut peer_review_decision = None;
     let mut peer_review_error = None;
     let mut review_verdict = None;
-    if verified && options.peer_review {
+    if summary.verified && options.peer_review {
         match review_audit_case(
             options,
             case,
@@ -2099,7 +2175,118 @@ fn evaluate(
             Err(error) => peer_review_error = Some(format!("{error:#}")),
         }
     }
-    if options.sync_fixes && fix_proven && peer_review_decision.as_deref() == Some("publish_fixed")
+
+    let rejected_proven_fix = summary.fix_proven
+        && matches!(
+            peer_review_decision.as_deref(),
+            Some("publish_unfixed" | "hold_inconclusive")
+        );
+    if rejected_proven_fix
+        && let Some(verdict) = review_verdict.as_deref()
+        && let Some(feedback) = peer_fix_feedback(verdict)
+    {
+        eprintln!(
+            "self-heal: peer rejected proven fix {}; retrying once with adversarial feedback",
+            case.finding_id
+        );
+        let rejected_review = case_dir.join("peer-review-rejected");
+        archive_directory(&case_dir.join("peer-review"), &rejected_review)?;
+        review_verdict = Some(rejected_review.join("verdict.json"));
+        if let Some(stage_root) = options.stage_recipes.as_deref() {
+            let rejected_stage = case_dir.join("fix-stage-rejected");
+            archive_directory(
+                &stage_root.join("fix").join(&case.finding_id),
+                &rejected_stage,
+            )?;
+            fix_stage = single_stage(&rejected_stage, &fingerprint);
+        }
+
+        let retry_report = case_dir.join("dynamic-peer-retry.json");
+        let mut retry_flags = dynamic_flags.clone();
+        replace_flag_value(
+            &mut retry_flags,
+            "--fix-attempts",
+            options.fix_attempts.clamp(1, 2).to_string(),
+        );
+        replace_flag_value(
+            &mut retry_flags,
+            "--fix-timeout",
+            options
+                .fix_timeout
+                .min(Duration::from_secs(600))
+                .as_secs()
+                .to_string(),
+        );
+        let mut retry_environment = dynamic_environment.clone();
+        if let Some((_, directory)) = retry_environment
+            .iter_mut()
+            .find(|(name, _)| name == "JSSPECTOR_FIX_RECIPES")
+        {
+            *directory = options
+                .cache
+                .join("private-fix-recipes-peer-retry")
+                .join(&case.finding_id)
+                .display()
+                .to_string();
+        }
+        retry_environment.push(("JSSPECTOR_FIX_REVIEW_FEEDBACK".to_owned(), feedback));
+        let retry_succeeded = match scan(
+            &scanner,
+            target,
+            &retry_report,
+            std::slice::from_ref(&fingerprint),
+            Duration::from_secs(1200),
+            &retry_flags,
+            &retry_environment,
+        ) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!(
+                    "self-heal: peer-feedback retry failed for {}: {error:#}",
+                    case.finding_id
+                );
+                false
+            }
+        };
+        if retry_succeeded {
+            let retry_dynamic: Value = read_json(&retry_report)?;
+            let retry_summary = summarize_dynamic(&retry_dynamic, &fingerprint);
+            if retry_summary.verified {
+                summary = retry_summary;
+                dynamic_report = retry_report;
+                fix_stage = options.stage_recipes.as_deref().and_then(|root| {
+                    single_stage(&root.join("fix").join(&case.finding_id), &fingerprint)
+                });
+                if summary.fix_proven {
+                    peer_review_decision = None;
+                    review_verdict = None;
+                    match review_audit_case(
+                        options,
+                        case,
+                        target,
+                        &dynamic_report,
+                        &fingerprint,
+                        &case_dir,
+                    ) {
+                        Ok(review) => {
+                            peer_review_decision = review.decision;
+                            peer_review_error = review.error;
+                            review_verdict = review.verdict.map(PathBuf::from);
+                            if review.returncode != 0 && peer_review_error.is_none() {
+                                peer_review_error =
+                                    Some(format!("peer review exited {}", review.returncode));
+                            }
+                        }
+                        Err(error) => peer_review_error = Some(format!("{error:#}")),
+                    }
+                }
+            }
+        }
+    }
+
+    if options.sync_fixes
+        && summary.fix_proven
+        && peer_review_decision.as_deref() == Some("publish_fixed")
     {
         let verdict = review_verdict
             .as_deref()
@@ -2109,12 +2296,12 @@ fn evaluate(
     Ok(Evaluation {
         fingerprint: Some(fingerprint),
         identity: Some(identity),
-        verified,
-        exploit_strategy,
-        fix_attempted: verified && !options.no_fix,
-        fix_proven,
-        fix_outcome,
-        fix_strategy,
+        verified: summary.verified,
+        exploit_strategy: summary.exploit_strategy,
+        fix_attempted: summary.verified && !options.no_fix,
+        fix_proven: summary.fix_proven,
+        fix_outcome: summary.fix_outcome,
+        fix_strategy: summary.fix_strategy,
         peer_review_decision,
         peer_review_error,
         review_verdict,

@@ -1,0 +1,18 @@
+{
+  "id": "3d541ee8ae04a91e",
+  "class": "path-traversal",
+  "sink": "readFileSync",
+  "introduces": [
+    "isAbsolute",
+    "relative",
+    "resolve",
+    "return",
+    "sep",
+    "startsWith"
+  ],
+  "before": "if (fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {\nif (!fs.existsSync(filePath)) {",
+  "after": "const inRoot = (p) => {\n  const rel = path.relative(BUILD, path.resolve(p));\n  return !(rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel));\n};\nif (inRoot(filePath) && fs.existsSync(filePath) && fs.statSync(filePath).isDirectory()) {\nif (!inRoot(filePath) || !fs.existsSync(filePath)) {",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

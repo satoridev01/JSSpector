@@ -1,0 +1,20 @@
+{
+  "id": "9feca4cdc8430a80",
+  "class": "ssrf",
+  "sink": "request",
+  "introduces": [
+    "URL",
+    "assign",
+    "charAt",
+    "end",
+    "indexOf",
+    "new",
+    "origin",
+    "password"
+  ],
+  "before": "",
+  "after": "let baseOrigin;\ntry {\n  baseOrigin = new URL(targetBase).origin;\n} catch (e) {\n  baseOrigin = null;\n}\nif (typeof pathWithQuery !== 'string' || pathWithQuery.charAt(0) !== '/' || pathWithQuery.indexOf('//') === 0 ||\n    !baseOrigin || target.origin !== baseOrigin || target.username || target.password) {\n  res.writeHead(400, Object.assign({ 'Content-Type': 'text/plain; charset=utf-8' }, CORS));\n  return res.end('目标地址不被允许');\n}",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

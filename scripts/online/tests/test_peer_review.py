@@ -1,0 +1,532 @@
+"""Focused tests for the trusted Claude Opus peer-review harness."""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ONLINE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ONLINE))
+
+import peer_review  # noqa: E402
+
+
+def finding(*, fixed: bool = False) -> dict:
+    value = {
+        "fingerprint": "finding-1",
+        "class": "path-traversal",
+        "exploitation": {
+            "outcome": "verified",
+            "impact": "confidentiality",
+        },
+        "poc": {"command": "curl /../../tmp/canary", "output": "CANARY token"},
+    }
+    if fixed:
+        value["fix"] = {"outcome": "proven", "diff": "--- a/x\n+++ b/x\n"}
+    return value
+
+
+class PeerReviewTests(unittest.TestCase):
+    def test_model_schema_avoids_unsupported_strict_output_keywords(self) -> None:
+        schema = peer_review.verdict_schema()
+
+        # Claude CLI validates the inline schema with an older AJV build that
+        # does not load the 2020-12 meta-schema.  The schema uses only the
+        # supported subset, so leaving the dialect implicit is intentional.
+        self.assertNotIn("$schema", schema)
+
+        def walk(value: object) -> None:
+            if isinstance(value, dict):
+                self.assertNotIn("uniqueItems", value)
+                for child in value.values():
+                    walk(child)
+            elif isinstance(value, list):
+                for child in value:
+                    walk(child)
+
+        walk(schema)
+
+    def prepare(self, root: Path, *, fixed: bool = False) -> peer_review.ReviewBundle:
+        subject = root / "subject"
+        subject.mkdir(parents=True)
+        selected = finding(fixed=fixed)
+        return peer_review.prepare_review_bundle(
+            root / "review",
+            subject=subject,
+            repository="owner/repo",
+            revision="abc123",
+            report={"findings": [selected], "version": 1},
+            finding=selected,
+            recipe_stage=(
+                {
+                    "schema_version": 1,
+                    "source_fingerprint": "finding-1",
+                    "recipe": {"id": "anonymous"},
+                }
+                if fixed
+                else None
+            ),
+            recipe_stage_sha256="b" * 64 if fixed else None,
+        )
+
+    def verdict(
+        self,
+        bundle: peer_review.ReviewBundle,
+        *,
+        decision: str = "publish_unfixed",
+        exploit: str = "real",
+        reproduced: bool = True,
+        fix: str = "absent",
+        negative_controls: list[str] | None = None,
+        promote_exploit_recipe: bool = False,
+    ) -> dict:
+        fixed = fix == "verified"
+        return {
+            "schema_version": 1,
+            "finding_fingerprint": bundle.fingerprint,
+            "reviewed_commit": bundle.revision,
+            "artifact_sha256": bundle.artifact_sha256,
+            "reviewer": {
+                "model": "claude-opus-5-5",
+                "reasoning_effort": "medium",
+                "duration_ms": 100,
+            },
+            "agents": [
+                {
+                    "agent": name,
+                    "duration_ms": 30,
+                    "conclusion": "independent result",
+                    "evidence_refs": ["evidence.json#/report/findings/0"],
+                }
+                for name in sorted(peer_review.AGENT_NAMES)
+            ],
+            "exploit": {
+                "verdict": exploit,
+                "reproduced": reproduced,
+                "oracle_kind": "unique_per_run" if exploit == "real" else "generic",
+                "cia": ["confidentiality"] if exploit == "real" else [],
+                "sink_observed": exploit == "real",
+                "positive_controls": ["CANARY token"] if exploit == "real" else [],
+                "negative_controls": negative_controls or ["harmless same-route control"],
+                "evidence_refs": ["evidence.json#/report/findings/0"],
+            },
+            "fix": {
+                "status": fix,
+                "diff_sha256": bundle.fix_diff_sha256 if fixed else None,
+                "exploit_blocked": fixed,
+                "legitimate_behavior_preserved": fixed,
+                "tests": ["poc", "benign"] if fixed else [],
+                "bypasses_tested": ["encoded traversal"] if fixed else [],
+            },
+            "recipe": {
+                "action": "promote" if fixed else "none",
+                "anonymous": fixed,
+                "safe_to_publish": fixed,
+                "stage_sha256": bundle.recipe_stage_sha256,
+            },
+            "exploit_recipe": {
+                "action": "promote" if promote_exploit_recipe else "none",
+                "anonymous": promote_exploit_recipe,
+                "safe_to_publish": promote_exploit_recipe,
+                "stage_sha256": bundle.exploit_recipe_stage_sha256,
+            },
+            "dissent": [],
+            "operational_errors": [],
+            "decision": decision,
+        }
+
+    def test_real_unfixed_exploit_may_promote_anonymous_exploit_knowledge(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subject = root / "subject"
+            subject.mkdir()
+            selected = finding()
+            stage = {
+                "schema_version": 1,
+                "source_fingerprint": "finding-1",
+                "recipe": {
+                    "schema_version": 1,
+                    "id": "0123456789abcdef",
+                    "class": "path-traversal",
+                    "source_kind": "http",
+                    "deterministic": True,
+                    "proven": 1,
+                },
+            }
+            bundle = peer_review.prepare_review_bundle(
+                root / "review",
+                subject=subject,
+                repository="owner/repo",
+                revision="abc123",
+                report={"findings": [selected]},
+                finding=selected,
+                exploit_recipe_stage=stage,
+                exploit_recipe_stage_sha256="c" * 64,
+            )
+            verdict = peer_review.validate_verdict(
+                self.verdict(bundle, promote_exploit_recipe=True),
+                bundle,
+                peer_review.PeerReviewConfig(),
+            )
+        self.assertEqual(verdict.decision, "publish_unfixed")
+        self.assertTrue(verdict.promotes_exploit_recipe)
+
+    def test_bundle_is_content_bound_and_defines_single_reviewer_contract(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.prepare(Path(temporary), fixed=True)
+            evidence = json.loads(bundle.evidence.read_text())
+            self.assertEqual(bundle.artifact_sha256, peer_review._sha256(evidence))
+            # The digest is controller bookkeeping: the reviewer neither sees nor authors it.
+            self.assertNotIn("artifact_sha256", evidence)
+            self.assertNotIn(bundle.artifact_sha256, bundle.prompt.read_text())
+            schema = json.loads(bundle.schema.read_text())
+            self.assertNotIn("artifact_sha256", schema["properties"])
+            self.assertEqual(
+                evidence["report"]["findings"], [finding(fixed=True)]
+            )
+            self.assertEqual(evidence["fix_diff_sha256"], bundle.fix_diff_sha256)
+            self.assertEqual(evidence["recipe_stage"]["recipe"]["id"], "anonymous")
+            prompt = bundle.prompt.read_text()
+            self.assertIn("You are the only reviewer", prompt)
+            self.assertIn("does not require you to repeat", prompt)
+            self.assertIn("concrete CIA-impact oracle", prompt)
+            self.assertIn("`/etc/shadow`", prompt)
+            self.assertIn("`oracle_kind=distinctive_system`", prompt)
+            self.assertIn("`fix.outcome=proven`", prompt)
+            self.assertIn("Do not spawn or delegate to subagents", prompt)
+            self.assertIn("<BEGIN_UNTRUSTED_EVIDENCE_JSON>", prompt)
+            self.assertIn('"finding_fingerprint": "finding-1"', prompt)
+            for name in peer_review.AGENT_NAMES:
+                self.assertIn(f"ROLE {name}", prompt)
+            self.assertFalse(bundle.evidence.stat().st_mode & stat.S_IWUSR)
+
+    def test_artifact_hash_ignores_the_run_specific_report_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            selected = finding()
+            bundles = []
+            for index in range(2):
+                subject = root / f"subject-{index}"
+                subject.mkdir()
+                bundles.append(
+                    peer_review.prepare_review_bundle(
+                        root / f"review-{index}",
+                        subject=subject,
+                        repository="owner/repo",
+                        revision="abc123",
+                        report={
+                            "root": f"/volatile/run-{index}/checkout",
+                            "findings": [selected],
+                            "version": 1,
+                        },
+                        finding=selected,
+                    )
+                )
+            evidence = json.loads(bundles[0].evidence.read_text())
+        self.assertEqual(bundles[0].artifact_sha256, bundles[1].artifact_sha256)
+        self.assertNotIn("root", evidence["report"])
+
+    def test_command_pins_opus_effort_schema_and_disables_tools_and_persistence(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.prepare(Path(temporary))
+            command = peer_review.claude_command(bundle, peer_review.PeerReviewConfig())
+        self.assertEqual(command[0], "claude")
+        self.assertIn("claude-opus-5-5", command)
+        self.assertEqual(command[command.index("--effort") + 1], "medium")
+        self.assertEqual(command[command.index("--tools") + 1], "")
+        self.assertEqual(command[command.index("--allowedTools") + 1], "")
+        self.assertEqual(command[command.index("--permission-prompts") + 1], "none")
+        self.assertIn("--restricted", command)
+        self.assertIn("--no-session-persistence", command)
+        self.assertIn("--json-schema", command)
+
+    def test_environment_keeps_claude_login_location_but_drops_operational_secrets(self) -> None:
+        cleaned = peer_review.sanitized_environment(
+            {
+                "PATH": "/bin",
+                "HOME": "/home/reviewer",
+                "USER": "reviewer",
+                "LOGNAME": "reviewer",
+                "CLAUDE_CONFIG_DIR": "/claude",
+                "SATORI_TOKEN": "no",
+                "SATORI_PROFILE": "no",
+                "GITHUB_TOKEN": "no",
+                "GH_TOKEN": "no",
+                "AWS_SECRET_ACCESS_KEY": "no",
+                "DOCKER_HOST": "no",
+                "ANTHROPIC_API_KEY": "no",
+            }
+        )
+        self.assertEqual(cleaned["CLAUDE_CONFIG_DIR"], "/claude")
+        self.assertEqual(cleaned["USER"], "reviewer")
+        self.assertEqual(cleaned["LOGNAME"], "reviewer")
+        self.assertNotIn("SATORI_TOKEN", cleaned)
+        self.assertNotIn("GITHUB_TOKEN", cleaned)
+        self.assertNotIn("AWS_SECRET_ACCESS_KEY", cleaned)
+        self.assertNotIn("DOCKER_HOST", cleaned)
+        self.assertNotIn("ANTHROPIC_API_KEY", cleaned)
+
+    def test_semantic_gate_accepts_fixed_and_unfixed_real_findings(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = self.prepare(root / "unfixed")
+            fixed_bundle = self.prepare(root / "fixed", fixed=True)
+            unfixed = peer_review.validate_verdict(
+                self.verdict(bundle), bundle, peer_review.PeerReviewConfig()
+            )
+            fixed = peer_review.validate_verdict(
+                self.verdict(
+                    fixed_bundle, decision="publish_fixed", fix="verified"
+                ),
+                fixed_bundle,
+                peer_review.PeerReviewConfig(),
+            )
+        self.assertTrue(unfixed.publishable)
+        self.assertFalse(unfixed.promotes_recipe)
+        self.assertTrue(fixed.promotes_recipe)
+
+    def test_verified_fix_hash_is_controller_authored_and_content_bound(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.prepare(Path(temporary), fixed=True)
+            value = self.verdict(bundle, decision="publish_fixed", fix="verified")
+            value["fix"]["diff_sha256"] = "f" * 64
+            normalized = peer_review._normalize_controller_fields(
+                value,
+                bundle=bundle,
+                config=peer_review.PeerReviewConfig(),
+                receipt={"agents": []},
+                elapsed_s=1.25,
+            )
+            self.assertEqual(
+                normalized["fix"]["diff_sha256"], bundle.fix_diff_sha256
+            )
+            peer_review.validate_verdict(
+                normalized, bundle, peer_review.PeerReviewConfig()
+            )
+            normalized["fix"]["diff_sha256"] = "f" * 64
+            with self.assertRaisesRegex(ValueError, "does not match evidence"):
+                peer_review.validate_verdict(
+                    normalized, bundle, peer_review.PeerReviewConfig()
+                )
+            no_diff = self.prepare(Path(temporary) / "without-diff")
+            missing = self.verdict(no_diff, decision="publish_fixed", fix="verified")
+            with self.assertRaisesRegex(ValueError, "does not match evidence"):
+                peer_review.validate_verdict(
+                    missing, no_diff, peer_review.PeerReviewConfig()
+                )
+
+    def test_real_exploit_requires_known_cia_and_a_positive_control(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.prepare(Path(temporary))
+            unknown = self.verdict(bundle)
+            unknown["exploit"]["cia"] = ["privacy"]
+            with self.assertRaisesRegex(ValueError, "unknown impact"):
+                peer_review.validate_verdict(
+                    unknown, bundle, peer_review.PeerReviewConfig()
+                )
+            no_positive = self.verdict(bundle)
+            no_positive["exploit"]["positive_controls"] = []
+            with self.assertRaisesRegex(ValueError, "real exploit"):
+                peer_review.validate_verdict(
+                    no_positive, bundle, peer_review.PeerReviewConfig()
+                )
+            no_negative = self.verdict(bundle)
+            no_negative["exploit"]["oracle_kind"] = "distinctive_system"
+            no_negative["exploit"]["negative_controls"] = []
+            with self.assertRaisesRegex(ValueError, "real exploit"):
+                peer_review.validate_verdict(
+                    no_negative, bundle, peer_review.PeerReviewConfig()
+                )
+            generic = self.verdict(bundle)
+            generic["exploit"]["oracle_kind"] = "generic"
+            with self.assertRaisesRegex(ValueError, "real exploit"):
+                peer_review.validate_verdict(
+                    generic, bundle, peer_review.PeerReviewConfig()
+                )
+
+    def test_false_positive_needs_two_independent_negative_controls(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.prepare(Path(temporary))
+            invalid = self.verdict(
+                bundle,
+                decision="delete_false_positive",
+                exploit="false_positive",
+                reproduced=False,
+                fix="absent",
+                negative_controls=["one"],
+            )
+            with self.assertRaisesRegex(ValueError, "two independent"):
+                peer_review.validate_verdict(
+                    invalid, bundle, peer_review.PeerReviewConfig()
+                )
+            duplicates = self.verdict(
+                bundle,
+                decision="delete_false_positive",
+                exploit="false_positive",
+                reproduced=False,
+                fix="absent",
+                negative_controls=["same", "same"],
+            )
+            with self.assertRaisesRegex(ValueError, "duplicates"):
+                peer_review.validate_verdict(
+                    duplicates, bundle, peer_review.PeerReviewConfig()
+                )
+            empty = self.verdict(
+                bundle,
+                decision="delete_false_positive",
+                exploit="false_positive",
+                reproduced=False,
+                fix="absent",
+                negative_controls=["one", " "],
+            )
+            with self.assertRaisesRegex(ValueError, "empty"):
+                peer_review.validate_verdict(
+                    empty, bundle, peer_review.PeerReviewConfig()
+                )
+            valid = dict(invalid)
+            valid["exploit"] = dict(invalid["exploit"])
+            valid["exploit"]["negative_controls"] = ["one", "two"]
+            result = peer_review.validate_verdict(
+                valid, bundle, peer_review.PeerReviewConfig()
+            )
+        self.assertEqual(result.decision, "delete_false_positive")
+
+    def test_fake_claude_writes_a_valid_verdict(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = self.prepare(root)
+            desired = self.verdict(bundle)
+            # Claude does not author the evidence digest; the controller adds it.
+            del desired["artifact_sha256"]
+            desired["reviewer"] = {
+                "model": "fabricated",
+                "reasoning_effort": "fabricated",
+                "duration_ms": 0,
+            }
+            fake = root / "fake-claude"
+            fake.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json,sys\n"
+                f"value={json.dumps(desired)!r}\n"
+                "sys.stdin.read()\n"
+                "print(json.dumps({'type':'result','subtype':'success','is_error':False,'session_id':'00000000-0000-0000-0000-000000000001','structured_output':json.loads(value),'subagent_stats':{'spawned':0}}))\n"
+            )
+            fake.chmod(0o700)
+            config = peer_review.PeerReviewConfig(claude_cli=str(fake), timeout_s=15)
+            result = peer_review.run_peer_review(
+                bundle,
+                config,
+                environment={
+                    "PATH": os.environ["PATH"],
+                },
+            )
+        self.assertEqual(result.returncode, 0)
+        self.assertIsNotNone(result.verdict)
+        self.assertEqual(result.verdict.decision, "publish_unfixed")
+        self.assertEqual(result.verdict.raw["reviewer"]["model"], "claude-opus-5-5")
+        self.assertTrue(result.collaboration_receipt["verified"])
+        self.assertEqual(
+            result.verdict.raw["controller_receipt"], result.collaboration_receipt
+        )
+        self.assertEqual(len(result.collaboration_receipt["agents"]), 1)
+        self.assertEqual(
+            result.collaboration_receipt["artifact_sha256"], bundle.artifact_sha256
+        )
+        self.assertEqual(result.verdict.raw["artifact_sha256"], bundle.artifact_sha256)
+        self.assertAlmostEqual(
+            result.elapsed_s,
+            result.verdict.raw["reviewer"]["duration_ms"] / 1000,
+            delta=0.01,
+        )
+
+    def test_collaboration_receipt_is_bound_to_the_exact_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            bundle = self.prepare(Path(temporary), fixed=True)
+            receipt = {
+                "schema_version": 1,
+                "verified": True,
+                "policy": peer_review.POLICY,
+                "artifact_sha256": bundle.artifact_sha256,
+                "finding_fingerprint": bundle.fingerprint,
+                "reviewed_commit": bundle.revision,
+                "recipe_stage_sha256": bundle.recipe_stage_sha256,
+                "root_thread_sha256": "a" * 64,
+                "agents": [
+                    {
+                        "agent": name,
+                        "model": "claude-opus-5-5",
+                        "reasoning_effort": "medium",
+                        "duration_ms": 1,
+                        "thread_sha256": f"{index:x}" * 64,
+                        "completed": True,
+                    }
+                    for index, name in enumerate(sorted(peer_review.AGENT_NAMES), 1)
+                ],
+            }
+            peer_review.validate_collaboration_receipt(
+                receipt, peer_review.PeerReviewConfig(), bundle
+            )
+            for key in (
+                "policy",
+                "artifact_sha256",
+                "finding_fingerprint",
+                "reviewed_commit",
+                "recipe_stage_sha256",
+            ):
+                mismatched = dict(receipt)
+                mismatched[key] = "mismatch"
+                with self.subTest(key=key), self.assertRaisesRegex(
+                    ValueError, key
+                ):
+                    peer_review.validate_collaboration_receipt(
+                        mismatched, peer_review.PeerReviewConfig(), bundle
+                    )
+            invalid_hash = dict(receipt)
+            invalid_hash["root_thread_sha256"] = "z" * 64
+            with self.assertRaisesRegex(ValueError, "root hash"):
+                peer_review.validate_collaboration_receipt(
+                    invalid_hash, peer_review.PeerReviewConfig(), bundle
+                )
+
+    def test_single_reviewer_receipt_rejects_any_spawned_child(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = self.prepare(root / "bundle")
+            with self.assertRaisesRegex(ValueError, "forbids Claude subagents"):
+                peer_review._collaboration_receipt(
+                    {
+                        "session_id": "00000000-0000-0000-0000-000000000001",
+                        "subagent_stats": {"spawned": 1},
+                    },
+                    bundle,
+                    peer_review.PeerReviewConfig(),
+                    1.0,
+                )
+
+    def test_timeout_is_operational_not_a_false_positive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bundle = self.prepare(root)
+            fake = root / "slow-claude"
+            fake.write_text("#!/bin/sh\nsleep 10\n")
+            fake.chmod(0o700)
+            config = peer_review.PeerReviewConfig(
+                claude_cli=str(fake), timeout_s=1, terminate_grace_s=1
+            )
+            result = peer_review.run_peer_review(
+                bundle, config, environment={"PATH": os.environ["PATH"]}
+            )
+        self.assertTrue(result.timed_out)
+        self.assertEqual(result.returncode, 124)
+        self.assertIsNone(result.verdict)
+        self.assertEqual(result.error, "peer-review-timeout")
+
+
+if __name__ == "__main__":
+    unittest.main()

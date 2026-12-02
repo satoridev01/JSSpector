@@ -1,0 +1,2396 @@
+"""Fast, dependency-free invariants for the bundled online controller."""
+
+from __future__ import annotations
+
+import contextlib
+import base64
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from argparse import Namespace
+from datetime import datetime, timezone
+from pathlib import Path
+from unittest import mock
+
+
+ONLINE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ONLINE))
+
+import claude_limits  # noqa: E402
+import controller  # noqa: E402
+import discover  # noqa: E402
+import github  # noqa: E402
+import resources  # noqa: E402
+
+
+# The hardware the hand-tuned defaults were chosen on (a 10-core laptop whose Docker VM had 16 GiB).
+# Auto-sizing on it must reproduce those defaults, and tests must never probe the machine they run
+# on or read the operator's calibration profile.
+REFERENCE_HOST = resources.Host(
+    platform="linux",
+    cpu_model="reference 10-core",
+    logical_cpus=10,
+    capacity_cpus=8.7,
+    busy_cpus=1.0,
+    mem_total_gib=16.0,
+    mem_available_gib=15.0,
+    docker="native",
+    docker_cpus=10,
+    disk_free_gib=600.0,
+)
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        probe = mock.patch.object(
+            controller.resources, "probe_host", return_value=REFERENCE_HOST
+        )
+        probe.start()
+        self.addCleanup(probe.stop)
+        # The environment preflight makes real Claude and Satori calls; its own suite
+        # covers it with fakes.
+        ready = mock.patch.object(
+            controller.preflight, "run", return_value=controller.preflight.Report(checks=[])
+        )
+        ready.start()
+        self.addCleanup(ready.stop)
+        profile = mock.patch.dict(
+            os.environ,
+            {
+                "JSSPECTOR_ONLINE_PROFILE": str(Path(tempfile.gettempdir()) / "jss-no-profile.json"),
+                "JSSPECTOR_GITHUB_TOKENS_FILE": str(Path(tempfile.gettempdir()) / "jss-no-tokens"),
+            },
+        )
+        profile.start()
+        self.addCleanup(profile.stop)
+
+    @staticmethod
+    def peer_receipt(bundle=None) -> dict:
+        receipt = {
+            "schema_version": 1,
+            "verified": True,
+            "root_thread_sha256": "a" * 64,
+            "agents": [
+                {
+                    "agent": name,
+                    "model": "claude-opus-5-5",
+                    "reasoning_effort": "medium",
+                    "duration_ms": 100,
+                    "thread_sha256": str(index) * 64,
+                    "completed": True,
+                }
+                for index, name in enumerate(
+                    sorted(controller.peer_review.AGENT_NAMES), start=1
+                )
+            ],
+        }
+        if bundle is not None:
+            receipt.update(
+                {
+                    "policy": controller.peer_review.POLICY,
+                    "artifact_sha256": bundle.artifact_sha256,
+                    "finding_fingerprint": bundle.fingerprint,
+                    "reviewed_commit": bundle.revision,
+                    "recipe_stage_sha256": bundle.recipe_stage_sha256,
+                    "exploit_recipe_stage_sha256": bundle.exploit_recipe_stage_sha256,
+                }
+            )
+        return receipt
+
+    def test_exploit_recipe_guidance_is_anonymous_bounded_and_ranked(self) -> None:
+        candidate = {
+            "fingerprint": "finding",
+            "class": "ssrf",
+            "sink": {"api": "fetch"},
+            "source": {"kind": "http"},
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            store = Path(temporary)
+            directory = store / "recipes" / "ssrf"
+            directory.mkdir(parents=True)
+            (directory / "0123456789abcdef.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "id": "0123456789abcdef",
+                        "class": "ssrf",
+                        "sink": "fetch",
+                        "source_kind": "http",
+                        "method": "POST",
+                        "entry": {"kind": "body", "name": "url"},
+                        "route_guidance": False,
+                        "sibling_names": [],
+                        "deterministic": True,
+                        "proven": 3,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ, {"JSSPECTOR_EXPLOIT_RECIPES": str(store)}
+            ):
+                guidance = controller.exploit_recipe_guidance([candidate])
+        self.assertEqual(guidance[0]["method"], "POST")
+        self.assertEqual(guidance[0]["entry"]["name"], "url")
+        serialized = json.dumps(guidance)
+        self.assertNotIn("owner/repo", serialized)
+        self.assertNotIn("payload", serialized)
+
+    def test_satori_pagination_options_belong_to_the_selected_subcommand(self) -> None:
+        pages = [
+            {"total": 3, "items": [{"id": "one"}, {"id": "two"}]},
+            {"total": 3, "items": [{"id": "three"}]},
+        ]
+        with mock.patch.object(controller, "_satori_json", side_effect=pages) as query:
+            items = controller._satori_paged_items(
+                "satori-v2",
+                ["reports", "search", "--tag", "campaign:verified_research"],
+                quantity=2,
+            )
+        self.assertEqual([item["id"] for item in items], ["one", "two", "three"])
+        first = query.call_args_list[0].args[0]
+        self.assertEqual(first[:6], [
+            "satori-v2",
+            "--json",
+            "reports",
+            "search",
+            "--tag",
+            "campaign:verified_research",
+        ])
+        self.assertGreater(first.index("--page"), first.index("search"))
+
+    def test_only_structurally_verified_findings_cross_the_gate(self) -> None:
+        verified = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified", "how": "proof"},
+        }
+        report = {
+            "findings": [
+                verified,
+                {
+                    "fingerprint": "existence-only",
+                    "exploitation": {
+                        "outcome": "verified",
+                        "impact": "file-existence-only",
+                    },
+                },
+                {
+                    "fingerprint": "static-only",
+                    "exploitation": {"outcome": "not-reproduced"},
+                },
+                {"fingerprint": "model-only"},
+            ]
+        }
+        self.assertEqual(controller.verified_findings(report), [verified])
+        self.assertEqual(controller.filtered_report(report)["findings"], [verified])
+
+    def test_sync_identity_is_order_independent_and_revision_pinned(self) -> None:
+        findings = [{"fingerprint": "b"}, {"fingerprint": "a"}]
+        first = controller.sync_key("Owner/Repo", "abc123", findings)
+        second = controller.sync_key("owner/repo", "abc123", list(reversed(findings)))
+        changed = controller.sync_key("owner/repo", "def456", findings)
+        self.assertEqual(first, second)
+        self.assertNotEqual(first, changed)
+
+    def test_sync_replays_verified_only_output_as_jsspector_for_its_repository(self) -> None:
+        verified = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified", "how": "proof"},
+        }
+        unverified = {
+            "fingerprint": "static-only",
+            "exploitation": {"outcome": "not-reproduced"},
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            security_advisories="disabled",
+            security_policy_url="https://github.com/owner/repo/security/policy",
+            contact_emails=(
+                ("security@owner.dev", "SECURITY.md", "security"),
+                ("owner@owner.dev", "GitHub owner public email", "general"),
+            ),
+            repository_forks=42,
+            repository_stars=99,
+            report={"findings": [verified, unverified]},
+            findings=(verified,),
+        )
+        state = {"schema_version": 1, "processed": {}, "synced": {}}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            state_path = Path(temporary) / "state.json"
+            report_searches = 0
+            promoted = False
+
+            def inspect_sync(command, **_kwargs):
+                nonlocal report_searches, promoted
+                if "reports" in command:
+                    report_searches += 1
+                    items = [] if report_searches == 1 else [{"id": "report-1"}]
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps({"items": items}),
+                        stderr="",
+                    )
+                if "issues" in command:
+                    return mock.Mock(
+                        returncode=0,
+                        stdout=json.dumps(
+                            {
+                                "items": [
+                                    {
+                                        "id": "finding-1",
+                                        "source": "TOOL",
+                                        "exploitability": "EXPLOITABLE",
+                                        "repository": "owner/repo",
+                                        "status": "TP" if promoted else "OPEN",
+                                    }
+                                ]
+                            }
+                        ),
+                        stderr="",
+                    )
+                if "status" in command:
+                    self.assertEqual(
+                        command,
+                        [
+                            "satori-v2",
+                            "issue",
+                            "finding-1",
+                            "status",
+                            "TP",
+                        ],
+                    )
+                    promoted = True
+                    return mock.Mock(returncode=0, stdout="{}", stderr="")
+                stage = Path(command[command.index("local") + 1])
+                playbook = (stage / ".satori.yml").read_text(encoding="utf-8")
+                report = json.loads((stage / "report.json").read_text(encoding="utf-8"))
+                replay = stage / "jsspector"
+                self.assertIn("jsspector", playbook)
+                self.assertIn("--format json", playbook)
+                self.assertTrue(os.access(replay, os.X_OK))
+                self.assertEqual(report["findings"], [verified])
+                self.assertEqual(report["security_advisories"], "disabled")
+                self.assertEqual(
+                    report["security_policy_url"],
+                    "https://github.com/owner/repo/security/policy",
+                )
+                self.assertEqual(
+                    report["repository_contact_emails"],
+                    [
+                        {
+                            "email": "security@owner.dev",
+                            "source": "SECURITY.md",
+                            "confidence": "security",
+                        },
+                        {
+                            "email": "owner@owner.dev",
+                            "source": "GitHub owner public email",
+                            "confidence": "general",
+                        },
+                    ],
+                )
+                self.assertEqual(command[command.index("--repo") + 1], "owner/repo")
+                self.assertEqual(command[command.index("--visibility") + 1], "private")
+                tag_values = {
+                    command[index + 1]: command[index + 2]
+                    for index, value in enumerate(command)
+                    if value == "--tag"
+                }
+                self.assertEqual(tag_values["repository_forks"], "42")
+                self.assertEqual(tag_values["repository_stars"], "99")
+                self.assertEqual(
+                    tag_values["security_policy_url"],
+                    "https://github.com/owner/repo/security/policy",
+                )
+                self.assertEqual(
+                    json.loads(tag_values["repository_contact_emails"]),
+                    report["repository_contact_emails"],
+                )
+                self.assertIn("--sync", command)
+                return mock.Mock(returncode=0)
+
+            with mock.patch.object(controller, "run", side_effect=inspect_sync):
+                self.assertTrue(
+                    controller.synchronize(
+                        result,
+                        satori_cli="satori-v2",
+                        state=state,
+                        state_path=state_path,
+                        state_lock=threading.Lock(),
+                    )
+                )
+
+        self.assertEqual(len(state["synced"]), 1)
+        self.assertEqual(next(iter(state["synced"].values()))["execution_id"], "report-1")
+        self.assertEqual(
+            next(iter(state["synced"].values()))["confirmed_status"], "TP"
+        )
+
+    def test_sync_resumes_an_existing_report_without_creating_a_duplicate(self) -> None:
+        verified = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified", "how": "proof"},
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            security_advisories="enabled",
+            report={"findings": [verified]},
+            findings=(verified,),
+        )
+        state = {"schema_version": 1, "processed": {}, "synced": {}}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            state_path = Path(temporary) / "state.json"
+            promoted = False
+
+            def existing_sync(command, **_kwargs):
+                nonlocal promoted
+                self.assertNotIn("local", command)
+                if "reports" in command:
+                    payload = {"items": [{"id": "report-1"}]}
+                elif "issues" in command:
+                    self.assertIn("issues", command)
+                    payload = {
+                        "items": [
+                            {
+                                "id": "finding-1",
+                                "source": "TOOL",
+                                "exploitability": "EXPLOITABLE",
+                                "repository": "owner/repo",
+                                "status": "TP" if promoted else "OPEN",
+                            }
+                        ]
+                    }
+                else:
+                    self.assertIn("status", command)
+                    promoted = True
+                    payload = {}
+                return mock.Mock(
+                    returncode=0, stdout=json.dumps(payload), stderr=""
+                )
+
+            with mock.patch.object(controller, "run", side_effect=existing_sync):
+                self.assertTrue(
+                    controller.synchronize(
+                        result,
+                        satori_cli="satori-v2",
+                        state=state,
+                        state_path=state_path,
+                        state_lock=threading.Lock(),
+                    )
+                )
+
+        self.assertEqual(next(iter(state["synced"].values()))["execution_id"], "report-1")
+        self.assertEqual(
+            next(iter(state["synced"].values()))["confirmed_status"], "TP"
+        )
+
+    def test_sync_is_not_recorded_when_true_positive_promotion_fails(self) -> None:
+        verified = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified", "how": "proof"},
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            security_advisories="disabled",
+            report={"findings": [verified]},
+            findings=(verified,),
+        )
+        state = {"schema_version": 1, "processed": {}, "synced": {}}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            state_path = Path(temporary) / "state.json"
+
+            def failed_promotion(command, **_kwargs):
+                if "reports" in command:
+                    payload = {"items": [{"id": "report-1"}]}
+                elif "issues" in command:
+                    payload = {
+                        "items": [
+                            {
+                                "id": "finding-1",
+                                "source": "TOOL",
+                                "exploitability": "EXPLOITABLE",
+                                "repository": "owner/repo",
+                                "status": "OPEN",
+                            }
+                        ]
+                    }
+                else:
+                    self.assertIn("status", command)
+                    return mock.Mock(returncode=1, stdout="", stderr="failed")
+                return mock.Mock(
+                    returncode=0, stdout=json.dumps(payload), stderr=""
+                )
+
+            with mock.patch.object(controller, "run", side_effect=failed_promotion):
+                self.assertFalse(
+                    controller.synchronize(
+                        result,
+                        satori_cli="satori-v2",
+                        state=state,
+                        state_path=state_path,
+                        state_lock=threading.Lock(),
+                    )
+                )
+
+        self.assertEqual(state["synced"], {})
+
+    def test_lane_assignment_depends_on_inventory_index_not_completion_order(self) -> None:
+        args = Namespace(parallel_no_ai=2, parallel_ai=2)
+        self.assertEqual(
+            [controller.choose_lane(index, args) for index in range(8)],
+            ["no-ai", "no-ai", "ai", "ai", "no-ai", "no-ai", "ai", "ai"],
+        )
+
+    def test_timeout_results_are_retried_but_completed_results_are_skipped(self) -> None:
+        state = {
+            "processed": {
+                "owner/clean": {"verified": 0},
+                "owner/clone-timeout": {"status": "clone-timeout"},
+                "owner/static-timeout": {"status": "static-timeout"},
+                "owner/verify-timeout": {"status": "verify-timeout"},
+                "owner/permanent-failure": {"status": "static-failed"},
+            }
+        }
+        self.assertEqual(
+            controller.completed_repositories(state),
+            frozenset({"owner/clean", "owner/permanent-failure"}),
+        )
+
+    def test_public_recipe_promotion_is_selected_by_the_evolution_environment(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(controller.fix_learning_flag(), "--learn-fixes")
+        with mock.patch.dict(
+            os.environ, {"JSSPECTOR_PUBLISH_FIXES": "1"}, clear=True
+        ):
+            self.assertEqual(controller.fix_learning_flag(), "--publish-fixes")
+
+    def test_peer_review_rejects_a_fix_without_suppressing_a_real_exploit(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+            "poc": {"command": "curl example", "evidence": "CANARY token"},
+            "fix": {
+                "outcome": "proven",
+                "attempts": 1,
+                "diff": "--- a/a.js\n+++ b/a.js\n",
+            },
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            report={"findings": [finding]},
+            findings=(finding,),
+            fix_attempted=True,
+            fix_proven=True,
+        )
+        args = Namespace(
+            claude_cli="claude",
+            peer_review_model="claude-opus-5-5",
+            peer_review_reasoning="medium",
+            peer_review_timeout=600,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            state = {"schema_version": 2, "processed": {}, "synced": {}, "reviews": {}}
+
+            def rejected_fix(bundle, _config, **_kwargs):
+                raw = {
+                    "finding_fingerprint": "verified",
+                    "decision": "publish_unfixed",
+                }
+                verdict = controller.peer_review.PeerReviewVerdict(
+                    decision="publish_unfixed",
+                    fingerprint="verified",
+                    reviewed_commit="abc123",
+                    artifact_sha256=bundle.artifact_sha256,
+                    exploit_verdict="real",
+                    exploit_reproduced=True,
+                    cia=("confidentiality",),
+                    sink_observed=True,
+                    fix_status="rejected",
+                    diff_sha256=None,
+                    exploit_blocked=False,
+                    legitimate_behavior_preserved=True,
+                    recipe_action="none",
+                    recipe_stage_sha256=None,
+                    recipe_anonymous=True,
+                    recipe_safe_to_publish=False,
+                    dissent=(),
+                    operational_errors=(),
+                    raw=raw,
+                )
+                return controller.peer_review.PeerReviewRun(
+                    bundle=bundle,
+                    elapsed_s=2.0,
+                    returncode=0,
+                    verdict=verdict,
+                    collaboration_receipt=self.peer_receipt(bundle),
+                )
+
+            with mock.patch.object(
+                controller.peer_review,
+                "run_peer_review",
+                side_effect=rejected_fix,
+            ):
+                reviewed = controller.review_repository(
+                    result,
+                    checkout=checkout,
+                    args=args,
+                    run_dir=root,
+                    lane="no-ai",
+                    state=state,
+                    state_path=root / "state.json",
+                    state_lock=threading.Lock(),
+                )
+
+        self.assertEqual(len(reviewed.approved), 1)
+        self.assertEqual(reviewed.result.findings[0]["fix"]["outcome"], "unproven")
+        self.assertFalse(reviewed.result.fix_proven)
+        self.assertEqual(reviewed.result.findings[0]["peer_review"]["decision"], "publish_unfixed")
+
+    def test_peer_review_binds_an_anonymous_fix_stage_before_promotion(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+            "fix": {"outcome": "proven"},
+        }
+        args = Namespace(
+            claude_cli="claude",
+            peer_review_model="claude-opus-5-5",
+            peer_review_reasoning="medium",
+            peer_review_timeout=600,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            stage = root / "fix.stage.json"
+            stage.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source_fingerprint": "verified",
+                        "recipe": {"id": "anonymous-recipe"},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            result = controller.ResearchResult(
+                repository="owner/repo",
+                revision="abc123",
+                report={"findings": [finding]},
+                findings=(finding,),
+                fix_attempted=True,
+                fix_proven=True,
+                fix_stages=(stage,),
+            )
+            state = {"schema_version": 2, "processed": {}, "synced": {}, "reviews": {}}
+
+            def approved_fix(bundle, _config, **_kwargs):
+                self.assertEqual(bundle.recipe_stage_sha256, controller.file_sha256(stage))
+                raw = {
+                    "finding_fingerprint": "verified",
+                    "decision": "publish_fixed",
+                    "recipe": {"stage_sha256": bundle.recipe_stage_sha256},
+                }
+                bundle.verdict.write_text(json.dumps(raw), encoding="utf-8")
+                verdict = controller.peer_review.PeerReviewVerdict(
+                    decision="publish_fixed",
+                    fingerprint="verified",
+                    reviewed_commit="abc123",
+                    artifact_sha256=bundle.artifact_sha256,
+                    exploit_verdict="real",
+                    exploit_reproduced=True,
+                    cia=("confidentiality",),
+                    sink_observed=True,
+                    fix_status="verified",
+                    diff_sha256="a" * 64,
+                    exploit_blocked=True,
+                    legitimate_behavior_preserved=True,
+                    recipe_action="promote",
+                    recipe_stage_sha256=bundle.recipe_stage_sha256,
+                    recipe_anonymous=True,
+                    recipe_safe_to_publish=True,
+                    dissent=(),
+                    operational_errors=(),
+                    raw=raw,
+                )
+                return controller.peer_review.PeerReviewRun(
+                    bundle=bundle,
+                    elapsed_s=2.0,
+                    returncode=0,
+                    verdict=verdict,
+                    collaboration_receipt=self.peer_receipt(bundle),
+                )
+
+            with mock.patch.object(
+                controller.peer_review, "run_peer_review", side_effect=approved_fix
+            ):
+                reviewed = controller.review_repository(
+                    result,
+                    checkout=checkout,
+                    args=args,
+                    run_dir=root,
+                    lane="no-ai",
+                    state=state,
+                    state_path=root / "state.json",
+                    state_lock=threading.Lock(),
+                )
+
+            self.assertEqual(len(reviewed.promotions), 1)
+            self.assertEqual(reviewed.promotions[0].stage, stage)
+            self.assertTrue(reviewed.promotions[0].attestation.is_file())
+
+    def test_real_unfixed_exploit_promotes_only_its_exploit_recipe(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+            "fix": {"outcome": "unproven"},
+        }
+        args = Namespace(
+            claude_cli="claude",
+            peer_review_model="claude-opus-5-5",
+            peer_review_reasoning="medium",
+            peer_review_timeout=600,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            stage = root / "exploit.stage.json"
+            stage.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source_fingerprint": "verified",
+                        "recipe": {"id": "anonymous-exploit-recipe"},
+                    }
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            result = controller.ResearchResult(
+                repository="owner/repo",
+                revision="abc123",
+                report={"findings": [finding]},
+                findings=(finding,),
+                fix_attempted=True,
+                fix_proven=False,
+                exploit_stages=(stage,),
+            )
+            state = {"schema_version": 2, "processed": {}, "synced": {}, "reviews": {}}
+
+            def approved_exploit(bundle, _config, **_kwargs):
+                self.assertEqual(
+                    bundle.exploit_recipe_stage_sha256,
+                    controller.file_sha256(stage),
+                )
+                raw = {
+                    "finding_fingerprint": "verified",
+                    "decision": "publish_unfixed",
+                    "exploit_recipe": {
+                        "stage_sha256": bundle.exploit_recipe_stage_sha256,
+                    },
+                }
+                bundle.verdict.write_text(json.dumps(raw), encoding="utf-8")
+                verdict = controller.peer_review.PeerReviewVerdict(
+                    decision="publish_unfixed",
+                    fingerprint="verified",
+                    reviewed_commit="abc123",
+                    artifact_sha256=bundle.artifact_sha256,
+                    exploit_verdict="real",
+                    exploit_reproduced=True,
+                    cia=("confidentiality",),
+                    sink_observed=True,
+                    fix_status="none",
+                    diff_sha256=None,
+                    exploit_blocked=False,
+                    legitimate_behavior_preserved=True,
+                    recipe_action="none",
+                    recipe_stage_sha256=None,
+                    recipe_anonymous=False,
+                    recipe_safe_to_publish=False,
+                    dissent=(),
+                    operational_errors=(),
+                    raw=raw,
+                    exploit_recipe_action="promote",
+                    exploit_recipe_stage_sha256=bundle.exploit_recipe_stage_sha256,
+                    exploit_recipe_anonymous=True,
+                    exploit_recipe_safe_to_publish=True,
+                )
+                return controller.peer_review.PeerReviewRun(
+                    bundle=bundle,
+                    elapsed_s=2.0,
+                    returncode=0,
+                    verdict=verdict,
+                    collaboration_receipt=self.peer_receipt(bundle),
+                )
+
+            with mock.patch.object(
+                controller.peer_review,
+                "run_peer_review",
+                side_effect=approved_exploit,
+            ):
+                reviewed = controller.review_repository(
+                    result,
+                    checkout=checkout,
+                    args=args,
+                    run_dir=root,
+                    lane="sonnet",
+                    state=state,
+                    state_path=root / "state.json",
+                    state_lock=threading.Lock(),
+                )
+
+            self.assertEqual(len(reviewed.promotions), 1)
+            self.assertEqual(reviewed.promotions[0].kind, "exploit")
+            self.assertEqual(reviewed.promotions[0].stage, stage)
+            self.assertEqual(reviewed.result.findings[0]["fix"]["outcome"], "unproven")
+
+    def test_recipe_promotion_uses_the_attested_stage_and_pushes_by_default(self) -> None:
+        promotion = controller.RecipePromotion(
+            fingerprint="verified",
+            stage=Path("/tmp/fix.stage.json"),
+            attestation=Path("/tmp/verdict.json"),
+        )
+        with mock.patch.object(
+            controller,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ) as run:
+            self.assertTrue(
+                controller.promote_reviewed_recipes(
+                    (promotion,), scanner=Path("/tmp/jsspector"), publish=True
+                )
+            )
+        command = run.call_args.args[0]
+        self.assertEqual(command[1], "promote-fix-stage")
+        self.assertIn("--publish", command)
+        self.assertEqual(command[command.index("--stage") + 1], str(promotion.stage))
+        self.assertEqual(
+            command[command.index("--attestation") + 1], str(promotion.attestation)
+        )
+
+    def test_exploit_recipe_uses_the_separate_promotion_boundary(self) -> None:
+        promotion = controller.RecipePromotion(
+            fingerprint="verified",
+            stage=Path("/tmp/exploit.stage.json"),
+            attestation=Path("/tmp/verdict.json"),
+            kind="exploit",
+        )
+        with mock.patch.object(
+            controller,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ) as run:
+            self.assertTrue(
+                controller.promote_reviewed_recipes(
+                    (promotion,), scanner=Path("/tmp/jsspector"), publish=False
+                )
+            )
+        self.assertEqual(run.call_args.args[0][1], "promote-exploit-stage")
+
+    def test_recipe_release_batches_many_stages_into_one_publish(self) -> None:
+        promotions = tuple(
+            controller.RecipePromotion(
+                fingerprint=f"verified-{index}",
+                stage=Path(f"/tmp/fix-{index}.stage.json"),
+                attestation=Path(f"/tmp/verdict-{index}.json"),
+            )
+            for index in range(2)
+        )
+        with mock.patch.object(
+            controller,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ) as run:
+            self.assertTrue(
+                controller.promote_reviewed_recipe_batch(
+                    promotions,
+                    scanner=Path("/tmp/jsspector"),
+                )
+            )
+
+        commands = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(len(commands), 3)
+        self.assertEqual(sum("--publish" in command for command in commands), 1)
+        self.assertNotIn("--publish", commands[0])
+        self.assertNotIn("--publish", commands[1])
+        self.assertIn("--publish", commands[2])
+        self.assertEqual(
+            commands[2][commands[2].index("--stage") + 1],
+            str(promotions[-1].stage),
+        )
+
+    def test_recorded_recipe_promotions_remain_resumable_until_release(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage = root / "fix.stage.json"
+            attestation = root / "verdict.json"
+            stage.write_text("{}\n", encoding="utf-8")
+            attestation.write_text("{}\n", encoding="utf-8")
+            promotion = controller.RecipePromotion(
+                fingerprint="verified",
+                stage=stage,
+                attestation=attestation,
+            )
+            state: dict[str, object] = {}
+            state_path = root / "state.json"
+            state_lock = threading.Lock()
+            keys = controller.queue_recipe_promotions(
+                (promotion,),
+                state=state,
+                state_path=state_path,
+                state_lock=state_lock,
+                publish=True,
+            )
+            controller.mark_recipe_promotions_recorded(
+                keys,
+                state=state,
+                state_path=state_path,
+                state_lock=state_lock,
+            )
+            recovered = controller.pending_recipe_promotions(state)
+            self.assertEqual(len(recovered), 1)
+            self.assertEqual(recovered[0].fingerprint, promotion.fingerprint)
+            self.assertEqual(recovered[0].stage, promotion.stage.resolve())
+            self.assertEqual(
+                recovered[0].attestation, promotion.attestation.resolve()
+            )
+
+            controller.finish_recipe_promotions(
+                keys,
+                state=state,
+                state_path=state_path,
+                state_lock=state_lock,
+                success=True,
+            )
+            self.assertEqual(controller.pending_recipe_promotions(state), ())
+
+    def test_recipe_promotion_waits_for_durable_satori_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage = root / "fix.stage.json"
+            attestation = root / "verdict.json"
+            stage.write_text("{}\n", encoding="utf-8")
+            attestation.write_text("{}\n", encoding="utf-8")
+            state: dict[str, object] = {
+                "synced": {},
+                "recipe_promotions": {},
+            }
+            state_path = root / "state.json"
+            state_lock = threading.Lock()
+            keys = controller.queue_recipe_promotions(
+                (
+                    controller.RecipePromotion(
+                        fingerprint="verified",
+                        stage=stage,
+                        attestation=attestation,
+                    ),
+                ),
+                state=state,
+                state_path=state_path,
+                state_lock=state_lock,
+                publish=True,
+                status="awaiting-sync",
+                sync_key_value="sync-1",
+            )
+            self.assertEqual(controller.pending_recipe_promotions(state), ())
+            with self.assertRaisesRegex(RuntimeError, "before Satori confirms"):
+                controller.activate_recipe_promotions(
+                    keys,
+                    state=state,
+                    state_path=state_path,
+                    state_lock=state_lock,
+                )
+
+            state["synced"]["sync-1"] = {"confirmed_status": "TP"}
+            recovered = controller.activate_confirmed_recipe_promotions(
+                state=state,
+                state_path=state_path,
+                state_lock=state_lock,
+            )
+            self.assertEqual(recovered, keys)
+            self.assertEqual(len(controller.pending_recipe_promotions(state)), 1)
+
+    def test_reviewed_satori_sync_survives_blacklisting_and_restart(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+            "peer_review": {
+                "decision": "publish_unfixed",
+                "finding_fingerprint": "verified",
+            },
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="a" * 40,
+            security_advisories="disabled",
+            report={"findings": [finding]},
+            findings=(finding,),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = {
+                "processed": {},
+                "synced": {},
+                "pending_sync": {},
+                "reviews": {},
+                "recipe_promotions": {},
+            }
+            state_path = root / "state.json"
+            lock = threading.Lock()
+            key, promotion_keys = controller.queue_pending_synchronization(
+                result,
+                run_dir=root,
+                state=state,
+                state_path=state_path,
+                state_lock=lock,
+            )
+            self.assertEqual(promotion_keys, ())
+            recovered = controller.pending_synchronizations(state)
+            self.assertEqual(len(recovered), 1)
+            self.assertEqual(recovered[0][0], key)
+            self.assertEqual(recovered[0][1].repository, "owner/repo")
+
+            state["synced"][key] = {"confirmed_status": "TP"}
+            controller.finish_pending_synchronization(
+                key,
+                state=state,
+                state_path=state_path,
+                state_lock=lock,
+            )
+            self.assertEqual(controller.pending_synchronizations(state), ())
+
+    def test_exploit_recipe_kind_survives_satori_sync_and_restart(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+            "peer_review": {
+                "decision": "publish_unfixed",
+                "finding_fingerprint": "verified",
+            },
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="a" * 40,
+            security_advisories="disabled",
+            report={"findings": [finding]},
+            findings=(finding,),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage = root / "exploit-stages" / "verified.stage.json"
+            attestation = root / "verdict.json"
+            stage.parent.mkdir()
+            stage.write_text("{}\n", encoding="utf-8")
+            attestation.write_text("{}\n", encoding="utf-8")
+            promotion = controller.RecipePromotion(
+                fingerprint="verified",
+                stage=stage,
+                attestation=attestation,
+                kind="exploit",
+            )
+            state = {
+                "processed": {},
+                "synced": {},
+                "pending_sync": {},
+                "reviews": {},
+                "recipe_promotions": {},
+            }
+            state_path = root / "state.json"
+            lock = threading.Lock()
+            sync_key, promotion_keys = controller.queue_pending_synchronization(
+                result,
+                run_dir=root,
+                state=state,
+                state_path=state_path,
+                state_lock=lock,
+                promotions=(promotion,),
+                publish_recipes=True,
+            )
+
+            self.assertEqual(len(promotion_keys), 1)
+            entry = state["recipe_promotions"][promotion_keys[0]]
+            self.assertEqual(entry["kind"], "exploit")
+            self.assertEqual(controller.pending_recipe_promotions(state), ())
+
+            state["synced"][sync_key] = {"confirmed_status": "TP"}
+            controller.activate_confirmed_recipe_promotions(
+                state=state,
+                state_path=state_path,
+                state_lock=lock,
+            )
+            recovered = controller.pending_recipe_promotions(state)
+            self.assertEqual(len(recovered), 1)
+            self.assertEqual(recovered[0].kind, "exploit")
+
+            # Older state files did not carry `kind`. The stage directory remains a safe,
+            # bounded migration signal, so an interrupted first-generation run still resumes via
+            # the exploit promotion boundary instead of the fix boundary.
+            del entry["kind"]
+            recovered = controller.pending_recipe_promotions(state)
+            self.assertEqual(recovered[0].kind, "exploit")
+
+    def test_sync_can_require_peer_review_attestation(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            report={"findings": [finding]},
+            findings=(finding,),
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            with self.assertRaisesRegex(RuntimeError, "without approved peer review"):
+                controller.synchronize(
+                    result,
+                    satori_cli="satori-v2",
+                    state={"schema_version": 2, "processed": {}, "synced": {}, "reviews": {}},
+                    state_path=Path(temporary) / "state.json",
+                    state_lock=threading.Lock(),
+                    require_peer_review=True,
+                )
+
+    def test_verification_reuses_checkout_and_fixes_in_the_proof_pass(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+            "fix": {"outcome": "proven"},
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            static = controller.StaticResult(
+                repository="owner/repo",
+                revision="abc123",
+                security_advisories="disabled",
+                repository_forks=42,
+                repository_stars=99,
+                candidates=({"fingerprint": "verified"},),
+                checkout=checkout,
+            )
+            args = Namespace(
+                verify_threads=2,
+                verify_startup_timeout=180,
+                verify_candidate_soft_timeout=180,
+                verify_candidate_hard_timeout=300,
+                verify_timeout=900,
+                verify_extended_timeout=1800,
+                fix_attempts=1,
+                fix_timeout=600,
+                fix_model="claude-sonnet-5-5",
+                learn_fixes=True,
+                peer_review=True,
+            )
+
+            def verified_once(command, **kwargs):
+                self.assertNotIn("--repo", command)
+                self.assertEqual(command[2], str(checkout))
+                self.assertIn("--no-inline-ignores", command)
+                self.assertNotIn("--no-fix", command)
+                self.assertIn("--fix-attempts", command)
+                self.assertNotIn("--learn-fixes", command)
+                self.assertIn("--stage-fixes", command)
+                budgets = kwargs["budgets"]
+                self.assertEqual(budgets.normal_s, 900)
+                self.assertEqual(budgets.extended_s, 1800)
+                self.assertEqual(budgets.fix_s, 600)
+                output = Path(command[command.index("--output") + 1])
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_text(
+                    json.dumps({"findings": [finding]}), encoding="utf-8"
+                )
+                stage_dir = Path(command[command.index("--stage-fixes") + 1])
+                stage_dir.mkdir(parents=True)
+                (stage_dir / "verified-recipe.stage.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 1,
+                            "source_fingerprint": "verified",
+                            "recipe": {"id": "recipe"},
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                return mock.Mock(returncode=0)
+
+            cleanup = {
+                "containers": (),
+                "networks": (),
+                "images": (),
+                "failures": [],
+            }
+            with (
+                mock.patch.object(
+                    controller, "run_verification", side_effect=verified_once
+                ) as run,
+                mock.patch.object(
+                    controller,
+                    "cleanup_owned_docker_resources",
+                    return_value=cleanup,
+                ) as docker_cleanup,
+                mock.patch.object(controller, "emit_event") as emit_event,
+            ):
+                result = controller.verify_repository(
+                    static,
+                    candidates=static.candidates,
+                    args=args,
+                    scanner=Path("/tmp/jsspector"),
+                    run_dir=root,
+                    lane="no-ai",
+                    docker_slots=threading.BoundedSemaphore(1),
+                    run_label="online_test",
+                )
+                rescue_result = controller.verify_repository(
+                    static,
+                    candidates=static.candidates,
+                    args=args,
+                    scanner=Path("/tmp/jsspector"),
+                    run_dir=root,
+                    lane="rescue",
+                    docker_slots=threading.BoundedSemaphore(1),
+                    run_label="online_test",
+                    emit_started=False,
+                )
+
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(docker_cleanup.call_count, 2)
+        started_events = [
+            call
+            for call in emit_event.call_args_list
+            if call.args and call.args[0] == "verification_started"
+        ]
+        self.assertEqual(len(started_events), 1)
+        self.assertEqual(started_events[0].kwargs["lane"], "no-ai")
+        cleanup_label = docker_cleanup.call_args.args[0]
+        self.assertLessEqual(len(cleanup_label), 64)
+        self.assertNotEqual(cleanup_label, "online_test")
+        self.assertEqual(result.findings, (finding,))
+        self.assertEqual(result.repository_forks, 42)
+        self.assertEqual(result.repository_stars, 99)
+        self.assertTrue(result.fix_attempted)
+        self.assertTrue(result.fix_proven)
+        self.assertEqual(len(result.fix_stages), 1)
+        self.assertEqual(rescue_result.findings, (finding,))
+
+    def test_interrupted_static_work_is_not_an_operational_failure(self) -> None:
+        candidate = discover.Candidate(
+            repo="owner/repo", security_advisories="disabled"
+        )
+        args = Namespace(scan_threads=1, static_timeout=600)
+        with tempfile.TemporaryDirectory() as temporary:
+            run_dir = Path(temporary)
+            checkout = controller.checkout_directory(run_dir, candidate.repo)
+            checkout.mkdir(parents=True)
+            interrupted = mock.Mock(returncode=130)
+            with (
+                mock.patch.object(
+                    controller,
+                    "clone_repository",
+                    return_value=(checkout, None),
+                ),
+                mock.patch.object(
+                    controller.subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=0, stdout="a" * 40 + "\n"),
+                ),
+                mock.patch.object(controller, "run", return_value=interrupted),
+            ):
+                result = controller.static_repository(
+                    candidate,
+                    args=args,
+                    scanner=Path("/tmp/jsspector"),
+                    run_dir=run_dir,
+                )
+
+        self.assertTrue(result.cancelled)
+        self.assertFalse(result.failed)
+
+    def test_tui_event_is_one_parseable_line(self) -> None:
+        stream = io.StringIO()
+        with mock.patch.dict(os.environ, {"JSSPECTOR_ONLINE_EVENTS": "1"}), contextlib.redirect_stdout(stream):
+            controller.emit_event("verification_finished", repository="owner/repo", findings=2)
+        line = stream.getvalue().strip()
+        self.assertTrue(line.startswith(controller.EVENT_PREFIX))
+        payload = json.loads(line.removeprefix(controller.EVENT_PREFIX))
+        self.assertEqual(payload["schema"], 1)
+        self.assertEqual(payload["type"], "verification_finished")
+        self.assertEqual(payload["findings"], 2)
+
+    def test_buildkit_prune_uses_only_flags_this_buildx_accepts(self) -> None:
+        def help_text(text: str) -> mock.Mock:
+            return mock.Mock(stdout=text, stderr="", returncode=0)
+
+        recent = "--filter --max-used-space --min-free-space --reserved-space --timeout --force"
+        older = "--filter --max-used-space --min-free-space --reserved-space --force"
+        oldest = "--filter --keep-storage --force"
+        for text, expected in (
+            (
+                recent,
+                ["--max-used-space", "20GB", "--timeout", "2m", "--min-free-space", "100GB"],
+            ),
+            (older, ["--max-used-space", "20GB", "--min-free-space", "100GB"]),
+            (oldest, ["--keep-storage", "20GB"]),
+        ):
+            controller.buildx_prune_flags.cache_clear()
+            with mock.patch.object(controller.subprocess, "run", return_value=help_text(text)):
+                command = controller.buildx_prune_command(20, 100)
+            self.assertEqual(command[:4], ["docker", "buildx", "prune", "--force"])
+            self.assertEqual(command[4:], expected)
+        controller.buildx_prune_flags.cache_clear()
+
+    def test_online_defaults_match_the_public_command(self) -> None:
+        args = controller.parse_args([])
+        self.assertEqual(args.since, 24 * 60 * 60)
+        self.assertEqual(args.min_forks, 0)
+        self.assertTrue(args.all_candidates)
+        self.assertEqual(args.pvr, "off")
+        # Worker counts are sized from the host unless given explicitly.
+        self.assertIsNone(args.static_parallel)
+        self.assertIsNone(args.max_checkouts)
+        self.assertIsNone(args.parallel_no_ai)
+        self.assertEqual(args.parallel_ai, 2)
+        self.assertIsNone(args.parallel_docker)
+        self.assertEqual(args.target_utilization, 0.8)
+        self.assertFalse(args.no_governor)
+        self.assertFalse(args.estimate)
+        self.assertFalse(args.calibrate)
+        self.assertEqual(args.calibrate_minutes, 30)
+        self.assertTrue(args.ai_lane)
+        # On the reference hardware the automatic plan is the former hand-tuned default.
+        capacity = controller.plan_capacity(args, Path(tempfile.gettempdir()))
+        self.assertEqual(args.static_parallel, 12)
+        self.assertEqual(args.max_checkouts, 24)
+        self.assertEqual(args.parallel_no_ai, 2)
+        self.assertEqual(args.parallel_docker, 4)
+        self.assertTrue(capacity.governed)
+        self.assertEqual(args.min_free_gb, 100)
+        self.assertEqual(args.docker_cache_gb, 20)
+        self.assertEqual(args.docker_gc_every, 8)
+        self.assertEqual(controller.DISK_WATCHDOG_INTERVAL_S, 60)
+        self.assertEqual(args.clone_timeout, 120)
+        self.assertEqual(args.static_timeout, 600)
+        self.assertEqual(args.max_repo_size_mb, 100)
+        self.assertEqual(args.verify_startup_timeout, 180)
+        self.assertEqual(args.verify_candidate_soft_timeout, 180)
+        self.assertEqual(args.verify_candidate_hard_timeout, 180)
+        self.assertEqual(args.verify_timeout, 900)
+        self.assertEqual(args.verify_extended_timeout, 1800)
+        self.assertEqual(args.ai_attempts, 1)
+        self.assertEqual(args.ai_timeout, 60)
+        self.assertEqual(args.fix_timeout, 1200)
+        self.assertTrue(args.peer_review)
+        self.assertEqual(args.peer_review_mode, "enforce")
+        self.assertEqual(args.peer_review_timeout, 600)
+        self.assertEqual(args.parallel_peer_review, 1)
+        self.assertEqual(args.peer_review_model, "claude-opus-5-5")
+        self.assertEqual(args.peer_review_reasoning, "medium")
+        self.assertIsNone(args.run_minutes)
+        self.assertEqual(args.run_drain_minutes, 15)
+        self.assertIsNone(args.experiment_minutes)
+        self.assertEqual(args.satori_profile, os.environ.get("SATORI_PROFILE") or "default")
+        self.assertFalse(args.satori_blacklist)
+
+    def test_experiment_mode_is_shadowed_and_non_mutating(self) -> None:
+        args = controller.parse_args(
+            ["--experiment-minutes", "60", "--experiment-drain-minutes", "10", "--satori-sync", "--learn-fixes"]
+        )
+        self.assertTrue(args.peer_review)
+        self.assertEqual(args.peer_review_mode, "shadow")
+        self.assertFalse(args.satori_sync)
+        self.assertFalse(args.learn_fixes)
+        self.assertTrue(args.satori_blacklist)
+
+    def test_bounded_production_run_retains_sync_and_evolution(self) -> None:
+        args = controller.parse_args(
+            [
+                "--run-minutes",
+                "60",
+                "--run-drain-minutes",
+                "15",
+                "--satori-sync",
+                "--learn-fixes",
+            ]
+        )
+        self.assertEqual(args.run_minutes, 60)
+        self.assertEqual(args.run_drain_minutes, 15)
+        self.assertTrue(args.satori_sync)
+        self.assertTrue(args.learn_fixes)
+        self.assertEqual(args.peer_review_mode, "enforce")
+
+    def test_process_registered_during_shutdown_is_terminated(self) -> None:
+        process = mock.Mock(pid=4242)
+        controller.SHUTDOWN.set()
+        try:
+            with mock.patch.object(controller, "terminate_process_tree") as terminate:
+                controller.register_process(process)
+            terminate.assert_called_once_with(process)
+            self.assertIs(controller.ACTIVE_PROCESSES[4242], process)
+        finally:
+            controller.ACTIVE_PROCESSES.pop(4242, None)
+            controller.SHUTDOWN.clear()
+
+    def test_peer_review_cannot_be_bypassed_for_publication_or_evolution(self) -> None:
+        for mutating_flag in ("--satori-sync", "--learn-fixes"):
+            with (
+                self.subTest(flag=mutating_flag),
+                contextlib.redirect_stderr(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                controller.parse_args(["--no-peer-review", mutating_flag])
+
+    def test_fix_evolution_requires_the_satori_publication_gate(self) -> None:
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            controller.parse_args(["--learn-fixes"])
+        args = controller.parse_args(["--learn-fixes", "--satori-sync"])
+        self.assertTrue(args.learn_fixes)
+        self.assertTrue(args.satori_sync)
+
+    def test_adaptive_budget_only_extends_on_positive_evidence(self) -> None:
+        budget = controller.VerificationBudgetState(
+            started=0,
+            startup_s=180,
+            candidate_soft_s=180,
+            candidate_hard_s=300,
+            normal_s=900,
+            extended_s=1800,
+            fix_s=600,
+        )
+        budget.observe({"event": "candidate_started"}, 10)
+        self.assertEqual(budget.timed_out(191), "verify-startup-timeout")
+
+        budget.observe({"event": "app_ready"}, 200)
+        budget.observe({"event": "request_activity"}, 210)
+        self.assertIsNone(budget.timed_out(499))
+        self.assertEqual(budget.timed_out(500), "verify-candidate-hard-timeout")
+
+        budget.observe({"event": "positive_evidence"}, 220)
+        self.assertIsNone(budget.timed_out(1000))
+        self.assertEqual(budget.timed_out(1800), "verify-repository-timeout")
+        budget.observe({"event": "fix_started"}, 1800)
+        self.assertIsNone(budget.timed_out(2399))
+        self.assertEqual(budget.timed_out(2400), "fix-timeout")
+
+    def test_every_available_github_token_joins_the_pool(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "github-tokens"
+            path.write_text("# extra accounts\ntok-file-a\n\ntok-file-b, tok-env\n")
+            path.chmod(0o600)
+            gh = subprocess.CompletedProcess(["gh"], 0, "tok-gh\n", "")
+            logs: list[str] = []
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"GITHUB_TOKENS": "tok-env", "JSSPECTOR_GITHUB_TOKENS_FILE": str(path)},
+                ),
+                mock.patch.object(controller.subprocess, "run", return_value=gh),
+                mock.patch.object(controller, "log", side_effect=logs.append),
+            ):
+                self.assertEqual(
+                    controller.github_tokens(),
+                    ["tok-env", "tok-file-a", "tok-file-b", "tok-gh"],
+                )
+                pool = controller.github_pool()
+            self.assertEqual(len(pool.sessions), 4)
+            self.assertIn("GITHUB_TOKENS count=4", logs)
+            path.chmod(0o644)
+            with (
+                mock.patch.dict(os.environ, {"JSSPECTOR_GITHUB_TOKENS_FILE": str(path)}, clear=False),
+                mock.patch.object(controller.subprocess, "run", return_value=gh),
+                mock.patch.object(controller, "log", side_effect=logs.append),
+            ):
+                os.environ.pop("GITHUB_TOKENS", None)
+                controller.github_tokens()
+            self.assertTrue(any("readable by others" in line for line in logs))
+
+    def test_the_pool_skips_an_exhausted_token(self) -> None:
+        # One account out of core calls until its reset (a suspended account after a full 24-hour window)
+        # must not park every third call; the other tokens serve while it waits.
+        pool = github.TokenPool(["exhausted", "b", "c"])
+        exhausted, second, third = pool.sessions
+        now = time.time()
+        exhausted.core.remaining, exhausted.core.reset = 0, now + 1500
+        picked = {id(pool._next()) for _ in range(12)}
+        self.assertEqual(picked, {id(second), id(third)})
+        # The search window is separate: the same token still serves searches.
+        self.assertIn(id(exhausted), {id(pool._next("search")) for _ in range(6)})
+        # Every token exhausted: the one whose window resets first.
+        second.core.remaining, second.core.reset = 0, now + 300
+        third.core.remaining, third.core.reset = 0, now + 900
+        self.assertIs(pool._next(), second)
+
+    def test_no_github_token_is_a_clear_error(self) -> None:
+        missing = subprocess.CompletedProcess(["gh"], 1, "", "not logged in")
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.dict(
+                os.environ,
+                {"JSSPECTOR_GITHUB_TOKENS_FILE": str(Path(temporary) / "none")},
+            ),
+            mock.patch.object(controller.subprocess, "run", return_value=missing),
+        ):
+            os.environ.pop("GITHUB_TOKENS", None)
+            os.environ.pop("GITHUB_TOKEN", None)
+            with self.assertRaisesRegex(SystemExit, "no GitHub token"):
+                controller.github_pool()
+
+    def test_an_answering_route_is_activity_not_evidence(self) -> None:
+        budget = controller.VerificationBudgetState(
+            started=0,
+            startup_s=180,
+            candidate_soft_s=180,
+            candidate_hard_s=300,
+            normal_s=900,
+            extended_s=1800,
+            fix_s=600,
+        )
+        budget.observe({"event": "candidate_started"}, 10)
+        budget.observe({"event": "app_ready"}, 20)
+        for at in range(30, 300, 10):
+            budget.observe({"event": "positive_evidence", "evidence": "route_reachable"}, at)
+        self.assertFalse(budget.repository_positive)
+        self.assertIsNone(budget.timed_out(250))  # activity: no idle timeout
+        self.assertEqual(budget.timed_out(320), "verify-candidate-hard-timeout")
+        budget.observe({"event": "positive_evidence", "evidence": "sink_hit"}, 310)
+        self.assertTrue(budget.repository_positive)
+        self.assertIsNone(budget.timed_out(1000))
+        self.assertEqual(budget.timed_out(1800), "verify-repository-timeout")
+
+    def test_a_lagging_sonnet_lane_overflows_into_the_deterministic_lane(self) -> None:
+        args = controller.parse_args(["--parallel-no-ai", "7", "--parallel-ai", "2"])
+        ai_indexes = [index for index in range(18) if controller.choose_lane(index, args) == "ai"]
+        self.assertTrue(ai_indexes)
+        index = ai_indexes[0]
+        self.assertEqual(controller.lane_with_overflow(index, args, 3), ("ai", False))
+        self.assertEqual(controller.lane_with_overflow(index, args, 4), ("no-ai", True))
+        no_ai = next(i for i in range(18) if controller.choose_lane(i, args) == "no-ai")
+        self.assertEqual(controller.lane_with_overflow(no_ai, args, 99), ("no-ai", False))
+
+    def test_a_claude_timeout_is_reported_as_a_timeout(self) -> None:
+        args = Namespace(ai_timeout=60, ai_candidates=20, max_candidates=5, ai_model="m", ai_attempts=1)
+        static = controller.StaticResult(
+            repository="owner/repo",
+            revision="abc",
+            candidates=tuple(
+                {"fingerprint": f"f{i}", "severity": "high", "title": "t", "file": "a.js"}
+                for i in range(3)
+            ),
+        )
+        timed_out = subprocess.CompletedProcess(["claude"], 124, "", "")
+        logs: list[str] = []
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(controller, "run", return_value=timed_out),
+            mock.patch.object(controller, "log", side_effect=logs.append),
+        ):
+            ranked = controller.claude_rank(static, args=args, run_dir=Path(temporary))
+        self.assertEqual(len(ranked), 3)  # deterministic fallback
+        self.assertTrue(any("did not answer within 60s" in line for line in logs), logs)
+
+    def test_model_exploit_plans_are_reduced_to_request_shape(self) -> None:
+        candidates = [{"fingerprint": "kept"}, {"fingerprint": "other"}]
+        hints = controller._validated_exploit_hints(
+            {
+                "plans": [
+                    {
+                        "fingerprint": "kept",
+                        "method": "post",
+                        "path": "/api/run",
+                        "entry": {"kind": "body", "name": "target"},
+                        "siblings": {"mode": "raw", "count": 1},
+                        "payload": "$(id)",
+                        "verified": True,
+                    },
+                    {"fingerprint": "unknown", "path": "/ignored"},
+                ]
+            },
+            candidates,
+        )
+        self.assertEqual(
+            hints,
+            {
+                "kept": {
+                    "method": "POST",
+                    "path": "/api/run",
+                    "entry": {"kind": "body", "name": "target"},
+                    "siblings": {"mode": "raw", "count": "1"},
+                }
+            },
+        )
+
+    def test_planner_context_uses_the_nested_sink_line_from_static_reports(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            (checkout / "server.js").write_text(
+                "first\nconst value = req.query.url;\nfetch(value);\nlast\n",
+                encoding="utf-8",
+            )
+            context = controller._candidate_source_context(
+                {
+                    "file": "server.js",
+                    "sink": {"line": 3, "api": "fetch"},
+                },
+                checkout,
+                radius=1,
+            )
+        self.assertEqual(
+            context,
+            "2: const value = req.query.url;\n3: fetch(value);\n4: last",
+        )
+
+    def test_sonnet_writes_a_verifier_plan_bound_to_known_findings(self) -> None:
+        args = Namespace(
+            ai_timeout=60,
+            ai_candidates=20,
+            max_candidates=5,
+            ai_model="claude-sonnet-5-5",
+            ai_attempts=1,
+        )
+        static = controller.StaticResult(
+            repository="owner/repo",
+            revision="abc",
+            candidates=(
+                {
+                    "fingerprint": "finding-1",
+                    "severity": "high",
+                    "title": "SSRF",
+                    "file": "server.js",
+                },
+            ),
+        )
+        answer = subprocess.CompletedProcess(
+            ["claude"],
+            0,
+            json.dumps(
+                {
+                    "result": json.dumps(
+                        {
+                            "fingerprints": ["finding-1"],
+                            "plans": [
+                                {
+                                    "fingerprint": "finding-1",
+                                    "method": "GET",
+                                    "path": "/fetch",
+                                    "entry": {"kind": "query", "name": "url"},
+                                    "siblings": {},
+                                }
+                            ],
+                        }
+                    )
+                }
+            ),
+            "",
+        )
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(controller, "run", return_value=answer),
+        ):
+            run_dir = Path(temporary)
+            ranked = controller.claude_rank(static, args=args, run_dir=run_dir)
+            artifact = json.loads(
+                (run_dir / "claude" / "owner__repo.json").read_text()
+            )
+        self.assertEqual([item["fingerprint"] for item in ranked], ["finding-1"])
+        self.assertEqual(artifact["schema_version"], 1)
+        self.assertEqual(artifact["findings"]["finding-1"]["path"], "/fetch")
+
+    def test_ai_plan_time_keeps_the_original_candidate_deadline(self) -> None:
+        budget = controller.VerificationBudgetState(
+            started=0,
+            startup_s=180,
+            candidate_soft_s=180,
+            candidate_hard_s=240,
+            normal_s=900,
+            extended_s=900,
+            fix_s=1200,
+        )
+        budget.observe({"event": "candidate_started"}, 10)
+        budget.observe({"event": "app_ready"}, 20)
+        budget.observe({"event": "request_activity"}, 30)
+        budget.observe({"event": "ai_plan_started"}, 100)
+        self.assertTrue(budget.ai_plan_attempted)
+        self.assertEqual(budget.timed_out(261), "verify-candidate-hard-timeout")
+        budget.observe(
+            {"event": "ai_plan_finished", "evidence": "verified"}, 200
+        )
+        self.assertTrue(budget.ai_plan_verified)
+
+    def test_satori_blacklist_unions_account_issues_and_advisories(self) -> None:
+        with mock.patch.object(
+            controller,
+            "_satori_paged_items",
+            side_effect=[
+                [{"repository": "Owner/Issue"}, {"repository": "shared/repo"}],
+                [{"repository": "Owner/Advisory"}, {"repository": "shared/repo"}],
+            ],
+        ):
+            inventory = controller.satori_repository_blacklist("satori-v2")
+        self.assertEqual(inventory["issues"], ["Owner/Issue", "shared/repo"])
+        self.assertEqual(
+            inventory["advisories"], ["Owner/Advisory", "shared/repo"]
+        )
+
+    def test_online_refuses_to_start_below_the_disk_reserve(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "out"
+            with (
+                mock.patch.object(
+                    controller,
+                    "capture_docker_inventory",
+                    return_value=controller.DockerInventory(frozenset(), frozenset()),
+                ),
+                mock.patch.object(
+                    controller,
+                    "cleanup_online_docker_storage",
+                    return_value={"images": 0, "volumes": 0, "failures": []},
+                ),
+                mock.patch.object(controller, "free_disk_gb", return_value=50.0),
+            ):
+                with self.assertRaisesRegex(SystemExit, "requires 100 GiB"):
+                    controller.main(
+                        [
+                            "--scanner",
+                            controller.__file__,
+                            "--out",
+                            str(out),
+                        ]
+                    )
+            # The failed preflight releases ownership so a later resumable run is possible.
+            lock = controller.acquire_run_lock(out)
+            lock.close()
+
+    def test_security_advisory_state_is_explicit_and_conservative(self) -> None:
+        candidate = discover.Candidate(repo="owner/repo")
+        self.assertEqual(candidate.security_advisories, "unknown")
+        self.assertIsNone(candidate.security_policy_url)
+
+    def test_security_policy_uses_githubs_effective_community_profile(self) -> None:
+        pool = github.TokenPool(["token"])
+        pool.sessions[0].call = mock.Mock(
+            return_value=(
+                200,
+                {
+                    "files": {
+                        "security": {
+                            "html_url": "https://github.com/owner/repo/security/policy"
+                        }
+                    }
+                },
+            )
+        )
+        self.assertEqual(
+            pool.security_policy_url("owner/repo"),
+            "https://github.com/owner/repo/security/policy",
+        )
+        called_url = pool.sessions[0].call.call_args.args[0]
+        self.assertEqual(
+            called_url,
+            "https://api.github.com/repos/owner/repo/community/profile",
+        )
+
+    def test_security_policy_rejects_untrusted_or_missing_urls(self) -> None:
+        pool = github.TokenPool(["token"])
+        for payload in (
+            {},
+            {"files": {"security": None}},
+            {"files": {"security": {"html_url": "https://example.com/policy"}}},
+        ):
+            pool.sessions[0].call = mock.Mock(return_value=(200, payload))
+            self.assertIsNone(pool.security_policy_url("owner/repo"))
+
+    def test_security_policy_can_supply_contact_text(self) -> None:
+        pool = github.TokenPool(["token"])
+        content_url = "https://api.github.com/repos/owner/repo/contents/SECURITY.md"
+        pool.sessions[0].call = mock.Mock(
+            side_effect=[
+                (
+                    200,
+                    {
+                        "files": {
+                            "security": {
+                                "html_url": "https://github.com/owner/repo/security/policy",
+                                "url": content_url,
+                            }
+                        }
+                    },
+                ),
+                (
+                    200,
+                    {
+                        "content": base64.b64encode(
+                            b"Contact security@project.dev"
+                        ).decode("ascii")
+                    },
+                ),
+            ]
+        )
+        url, content, complete = pool.security_policy("owner/repo")
+        self.assertEqual(url, "https://github.com/owner/repo/security/policy")
+        self.assertEqual(content, "Contact security@project.dev")
+        self.assertTrue(complete)
+
+    def test_security_policy_accepts_an_organization_default(self) -> None:
+        pool = github.TokenPool(["token"])
+        content_url = "https://api.github.com/repos/owner/.github/contents/SECURITY.md"
+        pool.sessions[0].call = mock.Mock(
+            side_effect=[
+                (
+                    200,
+                    {
+                        "files": {
+                            "security": {
+                                "html_url": "https://github.com/owner/.github/blob/main/SECURITY.md",
+                                "url": content_url,
+                            }
+                        }
+                    },
+                ),
+                (
+                    200,
+                    {
+                        "content": base64.b64encode(
+                            b"Contact security@organization.dev"
+                        ).decode("ascii")
+                    },
+                ),
+            ]
+        )
+        url, content, complete = pool.security_policy("owner/repo")
+        self.assertEqual(url, "https://github.com/owner/.github/blob/main/SECURITY.md")
+        self.assertEqual(content, "Contact security@organization.dev")
+        self.assertTrue(complete)
+
+    def test_security_policy_rejects_content_from_another_repository(self) -> None:
+        pool = github.TokenPool(["token"])
+        pool.sessions[0].call = mock.Mock(
+            return_value=(
+                200,
+                {
+                    "files": {
+                        "security": {
+                            "html_url": "https://github.com/owner/repo/security/policy",
+                            "url": "https://api.github.com/repos/attacker/repo/contents/SECURITY.md",
+                        }
+                    }
+                },
+            )
+        )
+        url, content, complete = pool.security_policy("owner/repo")
+        self.assertEqual(url, "https://github.com/owner/repo/security/policy")
+        self.assertIsNone(content)
+        self.assertFalse(complete)
+
+    def test_public_owner_email_supports_users_and_organizations(self) -> None:
+        pool = github.TokenPool(["token"])
+        pool.sessions[0].call = mock.Mock(
+            return_value=(200, {"type": "User", "email": "owner@project.dev"})
+        )
+        self.assertEqual(pool.public_owner_email("owner/repo"), ("owner@project.dev", True))
+
+        pool.sessions[0].call = mock.Mock(
+            side_effect=[
+                (200, {"type": "Organization", "email": None}),
+                (200, {"email": "security@organization.dev"}),
+            ]
+        )
+        self.assertEqual(
+            pool.public_owner_email("organization/repo"),
+            ("security@organization.dev", True),
+        )
+
+    def test_contact_extraction_prioritizes_security_sources_and_filters_noise(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            (checkout / "security.txt").write_text(
+                "Contact: mailto:security@project.dev\nIgnored: test@example.com\n",
+                encoding="utf-8",
+            )
+            (checkout / "package.json").write_text(
+                json.dumps(
+                    {
+                        "bugs": {"email": "security@project.dev"},
+                        "author": {"email": "author@project.dev"},
+                        "maintainers": [{"email": "maintainer@project.dev"}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["git", "-C", str(checkout), "add", "security.txt", "package.json"],
+                check=True,
+            )
+            contacts = controller.contact_emails_from_checkout(checkout, "owner/repo")
+
+        self.assertEqual(contacts[0][0], "security@project.dev")
+        self.assertEqual(contacts[0][2], "security")
+        self.assertIn("security.txt", contacts[0][1])
+        self.assertEqual(
+            {email: confidence for email, _source, confidence in contacts},
+            {
+                "security@project.dev": "security",
+                "author@project.dev": "general",
+                "maintainer@project.dev": "general",
+            },
+        )
+
+    def test_contact_extraction_ignores_vendored_dependency_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            tracked = {
+                "SECURITY.md": "Contact security@owner.dev\n",
+                "node_modules/nodemailer/SECURITY.txt": "Contact andris@reinman.eu\n",
+                "vendor/helmet/SECURITY.md": "Contact dependency@example.dev\n",
+                "apps/api/package.json": json.dumps(
+                    {
+                        "repository": "https://github.com/owner/repo.git",
+                        "author": {"email": "maintainer@owner.dev"},
+                    }
+                ),
+            }
+            for relative, content in tracked.items():
+                path = checkout / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(checkout), "add", *tracked],
+                check=True,
+            )
+            contacts = controller.contact_emails_from_checkout(checkout, "owner/repo")
+
+        self.assertEqual(
+            {email for email, _source, _confidence in contacts},
+            {"security@owner.dev", "maintainer@owner.dev"},
+        )
+
+    def test_static_preflight_skips_before_scanning_without_email_or_pvr(self) -> None:
+        candidate = discover.Candidate(repo="owner/repo", security_advisories="unknown")
+        contact_pool = mock.Mock()
+        contact_pool.security_policy.return_value = (None, None, True)
+        contact_pool.public_owner_email.return_value = (None, True)
+        contact_pool.has_pvr.return_value = False
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            run_dir = root / "run"
+            checkout = controller.checkout_directory(run_dir, candidate.repo)
+            checkout.mkdir(parents=True)
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            subprocess.run(
+                [
+                    "git",
+                    "-C",
+                    str(checkout),
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@local.dev",
+                    "commit",
+                    "--allow-empty",
+                    "-qm",
+                    "initial",
+                ],
+                check=True,
+            )
+            with (
+                mock.patch.object(
+                    controller, "clone_repository", return_value=(checkout, None)
+                ),
+                mock.patch.object(controller, "run") as scanner,
+            ):
+                result = controller.static_repository(
+                    candidate,
+                    args=Namespace(),
+                    scanner=Path("/unused/jsspector"),
+                    run_dir=run_dir,
+                    contact_pool=contact_pool,
+                )
+
+        self.assertEqual(result.skip_reason, "no-contact-channel")
+        scanner.assert_not_called()
+
+    def test_contact_gate_separates_absence_from_operational_uncertainty(self) -> None:
+        self.assertEqual(
+            controller.contact_skip_reason("disabled", (), metadata_complete=True),
+            "no-contact-channel",
+        )
+        self.assertEqual(
+            controller.contact_skip_reason("disabled", (), metadata_complete=False),
+            "contactability-unknown",
+        )
+        self.assertEqual(
+            controller.contact_skip_reason("unknown", (), metadata_complete=True),
+            "contactability-unknown",
+        )
+        self.assertIsNone(
+            controller.contact_skip_reason("enabled", (), metadata_complete=False)
+        )
+        self.assertIsNone(
+            controller.contact_skip_reason(
+                "disabled",
+                (("owner@project.dev", "GitHub owner", "general"),),
+                metadata_complete=False,
+            )
+        )
+
+    def test_live_discovery_resolves_advisories_in_parallel_and_prioritizes_forks(self) -> None:
+        candidates = [
+            discover.Candidate(repo="owner/first", forks=3),
+            discover.Candidate(repo="owner/second", forks=1),
+            discover.Candidate(repo="owner/third", forks=8),
+        ]
+        pool = mock.Mock()
+        pool.recommended_parallelism = 2
+        pool.has_pvr.side_effect = {
+            "owner/first": False,
+            "owner/second": True,
+            "owner/third": False,
+        }.get
+        discovery = discover.Discovery(
+            pool,
+            discover.Config(pvr_mode="off", pvr_parallel=3),
+        )
+        wanted = io.StringIO()
+        rejected = io.StringIO()
+        with mock.patch.object(
+            discovery.searcher, "stream", return_value=iter(candidates)
+        ):
+            discovery._sweep(
+                datetime.now(timezone.utc),
+                {True: wanted, False: rejected},
+                None,
+                lambda: False,
+            )
+        self.assertEqual(
+            wanted.getvalue().splitlines(), ["owner/third", "owner/first"]
+        )
+        self.assertEqual(rejected.getvalue().splitlines(), ["owner/second"])
+        self.assertEqual(discovery.metrics.pvr_checks, 3)
+
+    def test_default_discovery_has_no_fork_or_star_exclusion(self) -> None:
+        cfg = discover.Config()
+        self.assertEqual(cfg.min_forks, 0)
+        self.assertTrue(cfg.all_candidates)
+        query = discover.tier_query(
+            cfg,
+            "stars:0",
+            datetime(2026, 1, 1, tzinfo=timezone.utc),
+            datetime(2026, 1, 2, tzinfo=timezone.utc),
+        )
+        self.assertNotIn("forks:", query)
+        self.assertIn("stars:0", query)
+
+    def test_discovery_filters_oversized_repositories_before_pvr(self) -> None:
+        searcher = discover.Searcher(
+            mock.Mock(), discover.Config(max_repo_size_kb=100 * 1024)
+        )
+        items = [
+            {
+                "full_name": "owner/too-large",
+                "size": 100 * 1024 + 1,
+                "owner": {},
+            },
+            {"full_name": "owner/kept", "size": 100 * 1024, "owner": {}},
+        ]
+        self.assertEqual(
+            [candidate.repo for candidate in searcher._new(items, "stars:0")],
+            ["owner/kept"],
+        )
+        self.assertEqual(searcher.metrics.oversized, 1)
+
+    def test_unfiltered_discovery_batches_are_also_prioritized_by_forks(self) -> None:
+        candidates = [
+            discover.Candidate(repo="owner/least", forks=0),
+            discover.Candidate(repo="owner/most", forks=20),
+            discover.Candidate(repo="owner/middle", forks=4),
+        ]
+        discovery = discover.Discovery(
+            mock.Mock(),
+            discover.Config(pvr_mode="any"),
+        )
+        wanted = io.StringIO()
+        rejected = io.StringIO()
+        with mock.patch.object(
+            discovery.searcher, "stream", return_value=iter(candidates)
+        ):
+            discovery._sweep(
+                datetime.now(timezone.utc),
+                {True: wanted, False: rejected},
+                None,
+                lambda: False,
+            )
+        self.assertEqual(
+            wanted.getvalue().splitlines(),
+            ["owner/most", "owner/middle", "owner/least"],
+        )
+
+    def test_static_analysis_starts_before_discovery_completes(self) -> None:
+        static_started = threading.Event()
+        discovery_completed = threading.Event()
+
+        def fake_discovery(_path, *, on_found, **_kwargs):
+            candidate = discover.Candidate(
+                repo="owner/repo", security_advisories="disabled"
+            )
+            on_found(candidate)
+            self.assertTrue(static_started.wait(2))
+            discovery_completed.set()
+            return [candidate], {"found": 1}
+
+        def fake_static(candidate, **_kwargs):
+            self.assertFalse(discovery_completed.is_set())
+            static_started.set()
+            return controller.StaticResult(
+                repository=candidate.repo,
+                revision="abc123",
+                security_advisories=candidate.security_advisories,
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "out"
+            inventory = Path(temporary) / "repos.txt"
+            inventory.write_text("owner/repo\n", encoding="utf-8")
+            cleanup = {"containers": (), "networks": (), "images": (), "failures": []}
+            with (
+                mock.patch.object(
+                    controller, "candidates_from_file", side_effect=fake_discovery
+                ),
+                mock.patch.object(controller, "static_repository", side_effect=fake_static),
+                mock.patch.object(
+                    controller,
+                    "cleanup_owned_docker_resources",
+                    return_value=cleanup,
+                ),
+                mock.patch.object(
+                    controller,
+                    "capture_docker_inventory",
+                    return_value=controller.DockerInventory(frozenset(), frozenset()),
+                ),
+                mock.patch.object(
+                    controller,
+                    "cleanup_online_docker_storage",
+                    return_value={"images": 0, "volumes": 0, "failures": []},
+                ),
+                mock.patch.object(controller, "github_pool", return_value=mock.Mock()),
+                mock.patch.object(controller, "free_disk_gb", return_value=500.0),
+            ):
+                exit_code = controller.main(
+                    [
+                        "--scanner",
+                        controller.__file__,
+                        "--repos-file",
+                        str(inventory),
+                        "--pvr",
+                        "any",
+                        "--out",
+                        str(out),
+                    ]
+                )
+
+            run_directories = list((out / "runs").iterdir())
+            self.assertEqual(len(run_directories), 1)
+            persisted_log = (run_directories[0] / "online.log").read_text(
+                encoding="utf-8"
+            )
+            failures = json.loads(
+                (run_directories[0] / "failures.json").read_text(encoding="utf-8")
+            )
+            metrics = json.loads(
+                (run_directories[0] / "online.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(exit_code, 0)
+        self.assertTrue(discovery_completed.is_set())
+        self.assertIn("ONLINE_START", persisted_log)
+        self.assertIn("ONLINE_DONE", persisted_log)
+        self.assertEqual(failures, {"failures": []})
+        self.assertEqual(metrics["configuration"]["fix_attempts"], 0)
+        self.assertEqual(metrics["configuration"]["ai_timeout"], 60)
+        self.assertEqual(metrics["configuration"]["max_checkouts"], 24)
+        self.assertIsNone(controller.LOG_PATH)
+
+    def test_checkout_budget_backpressures_static_cloning(self) -> None:
+        verification_started = threading.Event()
+        allow_verification = threading.Event()
+        static_repositories: list[str] = []
+        static_lock = threading.Lock()
+
+        candidates = [
+            discover.Candidate(repo="owner/first", security_advisories="disabled"),
+            discover.Candidate(repo="owner/second", security_advisories="disabled"),
+        ]
+
+        def fake_discovery(_path, *, on_found, **_kwargs):
+            for candidate in candidates:
+                on_found(candidate)
+            self.assertTrue(verification_started.wait(2))
+            with static_lock:
+                self.assertEqual(static_repositories, ["owner/first"])
+            allow_verification.set()
+            return candidates, {"found": len(candidates)}
+
+        def fake_static(candidate, *, run_dir, **_kwargs):
+            with static_lock:
+                static_repositories.append(candidate.repo)
+            checkout = controller.checkout_directory(run_dir, candidate.repo)
+            checkout.mkdir(parents=True)
+            return controller.StaticResult(
+                repository=candidate.repo,
+                revision="abc123",
+                security_advisories=candidate.security_advisories,
+                candidates=({"fingerprint": candidate.repo},),
+                checkout=checkout,
+            )
+
+        def fake_verify(static, **_kwargs):
+            verification_started.set()
+            self.assertTrue(allow_verification.wait(2))
+            return controller.ResearchResult(
+                repository=static.repository,
+                revision=static.revision,
+                security_advisories=static.security_advisories,
+                report={"findings": []},
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary) / "out"
+            inventory = Path(temporary) / "repos.txt"
+            inventory.write_text("owner/first\nowner/second\n", encoding="utf-8")
+            cleanup = {"containers": (), "networks": (), "images": (), "failures": []}
+            with (
+                mock.patch.object(
+                    controller, "candidates_from_file", side_effect=fake_discovery
+                ),
+                mock.patch.object(controller, "static_repository", side_effect=fake_static),
+                mock.patch.object(controller, "verify_repository", side_effect=fake_verify),
+                mock.patch.object(
+                    controller,
+                    "cleanup_owned_docker_resources",
+                    return_value=cleanup,
+                ),
+                mock.patch.object(
+                    controller,
+                    "capture_docker_inventory",
+                    return_value=controller.DockerInventory(frozenset(), frozenset()),
+                ),
+                mock.patch.object(
+                    controller,
+                    "cleanup_online_docker_storage",
+                    return_value={"images": 0, "volumes": 0, "failures": []},
+                ),
+                mock.patch.object(controller, "github_pool", return_value=mock.Mock()),
+                mock.patch.object(controller, "free_disk_gb", return_value=500.0),
+            ):
+                exit_code = controller.main(
+                    [
+                        "--scanner",
+                        controller.__file__,
+                        "--repos-file",
+                        str(inventory),
+                        "--pvr",
+                        "any",
+                        "--out",
+                        str(out),
+                        "--max-checkouts",
+                        "1",
+                    ]
+                )
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(static_repositories, ["owner/first", "owner/second"])
+
+    def test_claude_envelope_decoder_tolerates_cli_notices(self) -> None:
+        value = 'notice\n{"result":"{\\"fingerprints\\":[\\"abc\\"]}"}\ntrailing'
+        self.assertEqual(controller._decode_claude(value), {"fingerprints": ["abc"]})
+
+    def test_usage_limit_reset_keeps_a_safety_margin(self) -> None:
+        now = datetime(2026, 11, 25, 10, 0, tzinfo=timezone.utc)
+        reset = claude_limits.resume_at("usage limit; resets at 11:30", now)
+        self.assertEqual(reset.hour, 11)
+        self.assertEqual(reset.minute, 31)
+
+    def test_safe_shutdown_stops_every_registered_child(self) -> None:
+        child = mock.Mock(pid=12345)
+        controller.SHUTDOWN.clear()
+        controller.ACTIVE_PROCESSES.clear()
+        controller.ACTIVE_PROCESSES[child.pid] = child
+        try:
+            with mock.patch.object(controller, "terminate_process_tree") as terminate:
+                controller.request_shutdown()
+            self.assertTrue(controller.SHUTDOWN.is_set())
+            terminate.assert_called_once_with(child)
+        finally:
+            controller.ACTIVE_PROCESSES.clear()
+            controller.SHUTDOWN.clear()
+
+    def test_github_waits_stop_without_starting_another_request(self) -> None:
+        pool = github.TokenPool(["token"], should_stop=lambda: True)
+        with mock.patch.object(github.urllib.request, "urlopen") as urlopen:
+            items, total = pool.search("language:JavaScript")
+        self.assertIsNone(items)
+        self.assertEqual(total, 0)
+        urlopen.assert_not_called()
+
+    def test_docker_cleanup_queries_only_the_exact_run_label(self) -> None:
+        completed = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(controller.subprocess, "run", return_value=completed) as run:
+            resources = controller._owned_docker_resources("online_run_42")
+        self.assertEqual(resources, {"containers": (), "networks": (), "images": ()})
+        calls = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(len(calls), 3)
+        for command in calls:
+            self.assertIn(
+                "label=ci.satori.jsspector.verify-run=online_run_42", command
+            )
+
+    def test_docker_gc_uses_image_ids_and_preserves_reusable_caches(self) -> None:
+        def docker_output(command: list[str], **_kwargs):
+            if command[1:3] == ["image", "ls"]:
+                return mock.Mock(
+                    returncode=0,
+                    stdout=(
+                        "session-id jsspector-verify:session\n"
+                        "dangling-id <none>:<none>\n"
+                        "cache-id jsspector-verify-cache:content\n"
+                        "browser-base-id jsspector-verify-xss-browser:base\n"
+                    ),
+                )
+            return mock.Mock(returncode=0, stdout="")
+
+        with mock.patch.object(controller.subprocess, "run", side_effect=docker_output):
+            resources = controller._owned_docker_resources("online_run_42")
+
+        self.assertEqual(resources["images"], ("dangling-id", "session-id"))
+
+    def test_online_storage_gc_only_targets_objects_created_after_start(self) -> None:
+        baseline = controller.DockerInventory(
+            images=frozenset({"existing-image"}),
+            volumes=frozenset({"existing-volume"}),
+        )
+        current = controller.DockerInventory(
+            images=frozenset({"existing-image", "run-image"}),
+            volumes=frozenset({"existing-volume", "run-volume"}),
+        )
+        flags = frozenset({"--max-used-space", "--min-free-space", "--timeout"})
+        with (
+            mock.patch.object(controller, "capture_docker_inventory", return_value=current),
+            mock.patch.object(controller, "buildx_prune_flags", return_value=flags),
+            mock.patch.object(
+                controller, "_docker_cleanup_command", return_value=None
+            ) as cleanup,
+        ):
+            result = controller.cleanup_online_docker_storage(
+                baseline,
+                cache_gb=20,
+                min_free_gb=100,
+            )
+
+        commands = [call.args[0] for call in cleanup.call_args_list]
+        self.assertIn(["docker", "image", "rm", "run-image"], commands)
+        self.assertIn(["docker", "volume", "rm", "run-volume"], commands)
+        self.assertNotIn("existing-image", str(commands))
+        self.assertNotIn("existing-volume", str(commands))
+        self.assertIn("--max-used-space", commands[-1])
+        self.assertIn("--min-free-space", commands[-1])
+        self.assertEqual(result["images"], 1)
+        self.assertEqual(result["volumes"], 1)
+
+    def test_periodic_storage_gc_keeps_reusable_base_images(self) -> None:
+        baseline = controller.DockerInventory(images=frozenset({"old"}), volumes=frozenset())
+        current = controller.DockerInventory(
+            images=frozenset({"old", "node-id", "session-id", "dangling-id", "xss-id"}),
+            volumes=frozenset(),
+        )
+        listing = mock.Mock(
+            returncode=0,
+            stdout=(
+                "node-id\tnode\n"
+                "session-id\tjsspector-verify\n"
+                "dangling-id\t<none>\n"
+                "xss-id\tjsspector-verify-xss-browser\n"
+                "old\tvllm-node\n"
+            ),
+        )
+        flags = frozenset({"--max-used-space"})
+        for keep, expected in ((True, ["dangling-id", "session-id"]), (False, None)):
+            with (
+                mock.patch.object(controller, "capture_docker_inventory", return_value=current),
+                mock.patch.object(controller, "buildx_prune_flags", return_value=flags),
+                mock.patch.object(controller.subprocess, "run", return_value=listing),
+                mock.patch.object(
+                    controller, "_docker_cleanup_command", return_value=None
+                ) as cleanup,
+            ):
+                result = controller.cleanup_online_docker_storage(
+                    baseline, cache_gb=20, min_free_gb=100, keep_reusable_images=keep
+                )
+            removed = [
+                call.args[0][3:] for call in cleanup.call_args_list
+                if call.args[0][:3] == ["docker", "image", "rm"]
+            ]
+            if keep:
+                self.assertEqual(removed, [expected])
+                self.assertEqual(result["kept_images"], 2)
+            else:
+                self.assertEqual(removed, [["dangling-id", "node-id", "session-id", "xss-id"]])
+                self.assertEqual(result["kept_images"], 0)
+
+    def test_docker_inventory_failure_disables_run_delta_deletion(self) -> None:
+        with mock.patch.object(
+            controller.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(["docker"], 30),
+        ):
+            self.assertIsNone(controller.capture_docker_inventory())
+
+    def test_verification_labels_are_unique_and_docker_safe(self) -> None:
+        first = controller.verification_run_label(
+            "online_20261126T003430991573Z_88491",
+            "owner/first",
+            "abc123",
+            "no-ai",
+        )
+        second = controller.verification_run_label(
+            "online_20261126T003430991573Z_88491",
+            "owner/second",
+            "abc123",
+            "no-ai",
+        )
+        self.assertNotEqual(first, second)
+        self.assertLessEqual(len(first), 64)
+        self.assertRegex(first, r"^[A-Za-z0-9_-]+$")
+
+    def test_one_controller_owns_each_state_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            out = Path(temporary)
+            first = controller.acquire_run_lock(out)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "another jsspector online"):
+                    controller.acquire_run_lock(out)
+            finally:
+                first.close()
+            second = controller.acquire_run_lock(out)
+            second.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

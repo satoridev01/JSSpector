@@ -1,0 +1,14 @@
+{
+  "id": "601e22ca5d25ec30",
+  "class": "command-injection",
+  "sink": "exec",
+  "introduces": [
+    "String",
+    "replace"
+  ],
+  "before": "const { year, round } = req.params;",
+  "after": "const shq = (v) => \"'\" + String(v).replace(/'/g, \"'\\\\''\") + \"'\";\nconst year = shq(req.params.year);\nconst round = shq(req.params.round);",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

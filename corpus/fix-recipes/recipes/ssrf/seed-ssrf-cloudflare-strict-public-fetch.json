@@ -1,0 +1,16 @@
+{
+  "id": "seed-ssrf-cloudflare-strict-public-fetch",
+  "class": "ssrf",
+  "sink": "fetch",
+  "introduces": [
+    "wrangler.toml",
+    "compatibility_flags",
+    "global_fetch_strictly_public"
+  ],
+  "note": "For a Cloudflare Worker whose intended feature accepts arbitrary public URLs, preserve that contract by enabling Cloudflare's global_fetch_strictly_public compatibility flag in wrangler.toml. This forces global fetch through the public Internet instead of bypassing the front door to a same-zone origin. This is a deployment-configuration repair: validate it with Wrangler and test same-zone behavior on a deployed Worker because the flag has no effect in local workerd.",
+  "before": "compatibility_date = \"2024-01-01\"",
+  "after": "compatibility_date = \"2024-01-01\"\ncompatibility_flags = [\"global_fetch_strictly_public\"]",
+  "proven": 0,
+  "offered": 2,
+  "first_try": 2
+}

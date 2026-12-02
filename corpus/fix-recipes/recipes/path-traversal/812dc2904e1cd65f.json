@@ -1,0 +1,20 @@
+{
+  "id": "812dc2904e1cd65f",
+  "class": "path-traversal",
+  "sink": "readFileSync",
+  "introduces": [
+    "end",
+    "isAbsolute",
+    "realpathSync",
+    "relative",
+    "resolve",
+    "return",
+    "sep",
+    "startsWith"
+  ],
+  "before": "const urlPath = decodeURIComponent(req.url.split(\"?\")[0]);\nlet f = path.join(SRC, urlPath);\nif (!fs.existsSync(f)) {\nconst buf = fs.readFileSync(f);",
+  "after": "function isInside(root, target) {\n  const rel = path.relative(root, target);\n  return rel === \"\" || !(rel === \"..\" || rel.startsWith(\"..\" + path.sep) || path.isAbsolute(rel));\n}\n  let urlPath;\n  try {\n    urlPath = decodeURIComponent(req.url.split(\"?\")[0]);\n  } catch (e) {\n    res.writeHead(400, { \"Content-Type\": \"text/plain\" });\n    res.end(\"400\");\n    return;\n  }",
+  "proven": 1,
+  "offered": 4,
+  "first_try": 4
+}

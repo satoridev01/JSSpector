@@ -1,0 +1,20 @@
+{
+  "id": "26730073c3f2c326",
+  "class": "ssrf",
+  "sink": "fetch",
+  "introduces": [
+    "BlockList",
+    "Error",
+    "Promise",
+    "String",
+    "URL",
+    "addSubnet",
+    "address",
+    "all"
+  ],
+  "before": "",
+  "after": "import dns from \"node:dns\";\nimport net from \"node:net\";\nimport http from \"node:http\";\nimport https from \"node:https\";\nconst blockedRanges = new net.BlockList();\n[\n  [\"0.0.0.0\", 8],\n  [\"10.0.0.0\", 8],\n  [\"100.64.0.0\", 10],\n  [\"127.0.0.0\", 8],\n  [\"169.254.0.0\", 16],\n  [\"172.16.0.0\", 12],",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

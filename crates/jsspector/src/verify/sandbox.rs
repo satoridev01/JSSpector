@@ -349,8 +349,11 @@ pub struct Session {
     /// The concrete request that most recently verified this finding. Fix proof replays this exact
     /// request after each relaunch instead of searching the complete payload/route matrix again.
     /// Complex differential oracles that do not verify through [`Self::send`] leave this empty and
-    /// retain the exhaustive fallback.
+    /// use their corresponding exact replay state below.
     last_verified_attempt: RefCell<Option<Attempt>>,
+    /// The exact three-leg path-read differential that verified. Fix trials replay this winner
+    /// instead of regenerating every depth, extension and sibling combination.
+    last_verified_read_oracle: RefCell<Option<payload::ReadOracle>>,
     /// A harmless resource-creation request needed before a query/evaluator route can run (for
     /// example, create one model cell before `/query` can evaluate an expression). Kept so fix
     /// relaunches and the displayed PoC repeat the same prerequisite deterministically.
@@ -925,6 +928,7 @@ impl Session {
             proof_sink_hit: std::cell::Cell::new(false),
             unbound_effect: std::cell::Cell::new(false),
             last_verified_attempt: RefCell::new(None),
+            last_verified_read_oracle: RefCell::new(None),
             probe_setup: RefCell::new(Vec::new()),
             driver_errors: RefCell::new(Vec::new()),
             driver_successes: std::cell::Cell::new(0),
@@ -1226,6 +1230,7 @@ impl Session {
             proof_sink_hit: std::cell::Cell::new(false),
             unbound_effect: std::cell::Cell::new(false),
             last_verified_attempt: RefCell::new(None),
+            last_verified_read_oracle: RefCell::new(None),
             probe_setup: RefCell::new(Vec::new()),
             driver_errors: RefCell::new(Vec::new()),
             driver_successes: std::cell::Cell::new(0),
@@ -2974,11 +2979,22 @@ impl Session {
     }
 
     pub fn exercise(&mut self, probe: &Probe) -> Outcome {
+        self.exercise_preferred(probe, None)
+    }
+
+    /// Exercise a probe while trying a previously proven anonymous oracle family first. This is a
+    /// ranking hint only: the same bounded native matrix, sink binding and controls remain in force.
+    pub fn exercise_preferred(
+        &mut self,
+        probe: &Probe,
+        preferred_profile: Option<&str>,
+    ) -> Outcome {
         self.driver_errors.borrow_mut().clear();
         self.driver_successes.set(0);
         self.proof_sink_hit.set(false);
         self.unbound_effect.set(false);
         *self.last_verified_attempt.borrow_mut() = None;
+        *self.last_verified_read_oracle.borrow_mut() = None;
         self.probe_setup.borrow_mut().clear();
         self.prepare_probe_resources(probe);
         // An MCP probe is aimed at the endpoint found for its own hints and resolved against the
@@ -2990,7 +3006,7 @@ impl Session {
                 Err(reason) => Outcome::Skipped { reason },
             }
         } else {
-            self.exercise_generic(probe)
+            self.exercise_generic(probe, preferred_profile)
         };
         let outcome = qualify_driver_health(
             outcome,
@@ -3001,27 +3017,80 @@ impl Session {
         self.attach_exact_command_transcript(outcome)
     }
 
+    /// Anonymous proof family of the exact request that verified, if the proof used one concrete
+    /// generic attempt. Differential and protocol-specific oracles intentionally return `None`.
+    pub fn verified_exploit_profile(&self, probe: &Probe) -> Option<&'static str> {
+        self.last_verified_attempt
+            .borrow()
+            .as_ref()
+            .and_then(|attempt| payload::attempt_profile(probe, attempt, &self.canary))
+    }
+
+    /// Whether putting `profile` first moved the exact winning request ahead of its position in the
+    /// native matrix. This is stricter than asking whether the list changed anywhere: it proves the
+    /// recipe accelerated the exploit that actually succeeded.
+    pub fn exploit_preference_accelerated(&self, probe: &Probe, profile: &str) -> bool {
+        let winning = self.last_verified_attempt.borrow();
+        let Some(winning) = winning.as_ref() else {
+            return false;
+        };
+        let same_shape = |attempt: &Attempt| {
+            attempt.verb == winning.verb
+                && attempt.target == winning.target
+                && attempt.body == winning.body
+                && attempt.signal == winning.signal
+        };
+        let native = payload::attempts(probe, &self.canary, self.nonce);
+        let preferred = payload::attempts_preferred(probe, &self.canary, self.nonce, Some(profile));
+        let native_position = native.iter().position(&same_shape);
+        let preferred_position = preferred.iter().position(same_shape);
+        matches!((native_position, preferred_position), (Some(native), Some(preferred)) if preferred < native)
+    }
+
+    /// Profile worth publishing from this winner. Profiles whose successful request was already in
+    /// its native position are deliberately omitted so the public corpus cannot fill with no-op
+    /// knowledge such as the ordinary first-choice SSRF callback.
+    pub fn learnable_verified_exploit_profile(&self, probe: &Probe) -> Option<&'static str> {
+        self.verified_exploit_profile(probe)
+            .filter(|profile| self.exploit_preference_accelerated(probe, profile))
+    }
+
     /// Replays the single request that established the current finding. A fixed candidate should
     /// usually be disproved in one request; rerunning hundreds of alternate routes and payloads is
     /// both slower and semantically weaker than checking the exact exploit. If the original proof
     /// used a multi-request differential oracle, no single attempt is recorded and the caller falls
     /// back to the full probe.
     pub fn replay_verified_attempt(&mut self, probe: &Probe) -> Outcome {
-        let Some(attempt) = self.last_verified_attempt.borrow().clone() else {
+        let attempt = self.last_verified_attempt.borrow().clone();
+        let read_oracle = self.last_verified_read_oracle.borrow().clone();
+        if attempt.is_none() && read_oracle.is_none() {
             return self.exercise(probe);
-        };
+        }
         self.driver_errors.borrow_mut().clear();
         self.driver_successes.set(0);
         self.proof_sink_hit.set(false);
         self.unbound_effect.set(false);
         self.probe_setup.borrow_mut().clear();
         self.prepare_probe_resources(probe);
-        let outcome = match self.send(&attempt) {
-            Some(poc) => Outcome::Verified {
-                how: format!("{} {}", poc.method, poc.target),
-                poc,
+        let outcome = match (attempt, read_oracle) {
+            (Some(attempt), _) => match self.send(&attempt) {
+                Some(poc) => Outcome::Verified {
+                    how: format!("{} {}", poc.method, poc.target),
+                    poc,
+                },
+                None => Outcome::NotReproduced { tried: 1 },
             },
-            None => Outcome::NotReproduced { tried: 1 },
+            (None, Some(oracle)) => match self.credential_for(probe) {
+                Ok(credential) => match self.try_read_oracle(&oracle, credential.as_ref()) {
+                    Some(poc) => Outcome::Verified {
+                        how: format!("{} {}", poc.method, poc.target),
+                        poc,
+                    },
+                    None => Outcome::NotReproduced { tried: 3 },
+                },
+                Err(outcome) => *outcome,
+            },
+            (None, None) => unreachable!("checked above"),
         };
         let outcome = qualify_driver_health(
             outcome,
@@ -3273,7 +3342,7 @@ impl Session {
 
     /// Drives one concrete probe: every payload the class calls for, the oracles it needs, in the
     /// order that finds a reproduction soonest.
-    fn exercise_generic(&mut self, probe: &Probe) -> Outcome {
+    fn exercise_generic(&mut self, probe: &Probe, preferred_profile: Option<&str>) -> Outcome {
         self.nonce += 1;
         // A second-order finding: the payload must be saved by a write request before the read
         // request named by `probe` loads it back into the sink. Checked first — the generic matrix
@@ -3282,7 +3351,8 @@ impl Session {
         if let Some(write) = &probe.stored_write {
             return self.exercise_stored(probe, write);
         }
-        let base_attempts = payload::attempts(probe, &self.canary, self.nonce);
+        let base_attempts =
+            payload::attempts_preferred(probe, &self.canary, self.nonce, preferred_profile);
         let credential = match self.credential_for(probe) {
             Ok(credential) => credential,
             Err(outcome) => return *outcome,
@@ -4030,7 +4100,7 @@ impl Session {
         for candidate in candidates {
             self.attempt_budget.set(Some(mcp::ATTEMPTS_PER_CANDIDATE));
             *self.mcp_calls.borrow_mut() = McpCalls::default();
-            let outcome = self.exercise_generic(&candidate);
+            let outcome = self.exercise_generic(&candidate, None);
             let spent = self.attempt_budget.get() == Some(0);
             self.attempt_budget.set(None);
             let calls = std::mem::take(&mut *self.mcp_calls.borrow_mut());

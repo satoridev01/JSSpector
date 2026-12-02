@@ -372,7 +372,21 @@ pub fn prove(
                 first_try: search.proven_by_llm.is_some() && search.llm_attempts == 1,
             };
             let recorded = if let Some(stage) = &options.stage {
-                Book::stage_public(stage, &learned).map(|_| ())
+                // The public, repository-neutral stage and the exact private replay example serve
+                // different purposes.  A peer-reviewed online/backfill run needs both: the stage
+                // can evolve future releases, while the private example makes this exact pinned
+                // finding replayable without asking a model again.  `learn` never changes the
+                // public checkout; its Book lives in the caller's private data directory.
+                Book::stage_public(stage, &learned).and_then(|_| {
+                    if options.learn {
+                        book.as_ref().map_or_else(
+                            || Err("no private fix recipe store is configured".to_owned()),
+                            |book| book.record(&learned),
+                        )
+                    } else {
+                        Ok(())
+                    }
+                })
             } else if options.publish
                 && let Some(book) = &book
             {

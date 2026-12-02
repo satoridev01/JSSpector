@@ -9,6 +9,16 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 
+fn parse_fraction(value: &str) -> Result<f64, String> {
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|_| "expected a number from 0 to 1".to_owned())?;
+    if !parsed.is_finite() || !(0.0..=1.0).contains(&parsed) {
+        return Err("expected a number from 0 to 1".to_owned());
+    }
+    Ok(parsed)
+}
+
 #[derive(Parser)]
 #[command(name = "xtask", about = "JSSpector development tasks")]
 struct Cli {
@@ -110,6 +120,49 @@ enum Task {
         /// Diagnostic cases evaluated concurrently. Repair mode remains serialized.
         #[arg(long, default_value_t = 1)]
         jobs: usize,
+        /// Audit every exploitable benchmark case, including identities already recovered by an
+        /// earlier self-heal generation. Intended for release/backfill measurement.
+        #[arg(long, requires = "no_repair")]
+        all_cases: bool,
+        /// Audit only cases whose Satori snapshot did not already contain a proven fix.
+        #[arg(long, requires_all = ["no_repair", "all_cases"])]
+        missing_fixes: bool,
+        /// Measure exploitation only. By default diagnostic audits also attempt and measure fixes.
+        #[arg(long, requires = "no_repair")]
+        no_fix: bool,
+        /// Sonnet fix candidates attempted for each verified exploit.
+        #[arg(long, default_value_t = 3, requires = "no_repair")]
+        fix_attempts: usize,
+        /// Per-finding fix proof budget in seconds.
+        #[arg(long, default_value_t = 1200, requires = "no_repair")]
+        fix_timeout: u64,
+        /// Model used for fix generation during an end-to-end audit.
+        #[arg(long, default_value = "claude-sonnet-5-5", requires = "no_repair")]
+        fix_model: String,
+        /// Record exact replay examples in a private store while staging anonymous public recipes.
+        #[arg(long, requires = "no_repair")]
+        learn_fixes: bool,
+        /// Directory for anonymous fix and exploit recipe stages.
+        #[arg(long, requires = "no_repair")]
+        stage_recipes: Option<std::path::PathBuf>,
+        /// Run the same single-Opus adversarial review used by online publication.
+        #[arg(long, requires_all = ["no_repair", "stage_recipes"])]
+        peer_review: bool,
+        /// Opus peer-review budget per finding in seconds.
+        #[arg(long, default_value_t = 600, requires = "peer_review")]
+        peer_review_timeout: u64,
+        /// Update existing Satori findings with peer-approved proven fixes.
+        #[arg(long, requires = "peer_review")]
+        sync_fixes: bool,
+        /// Merge peer-approved anonymous stages into this checkout's public recipe corpora.
+        #[arg(long, requires = "peer_review")]
+        promote_stages: bool,
+        /// Previous audit.json. Fail if exploit or proven-fix coverage regresses.
+        #[arg(long, requires = "no_repair")]
+        baseline_audit: Option<std::path::PathBuf>,
+        /// Required proven-fix coverage, as a fraction from 0 to 1.
+        #[arg(long, value_parser = parse_fraction, requires = "no_repair")]
+        minimum_fix_rate: Option<f64>,
         /// Private machine-readable diagnostic report [default: <cache>/audit.json].
         #[arg(long)]
         audit_output: Option<std::path::PathBuf>,
@@ -226,6 +279,20 @@ fn main() -> Result<()> {
             repo,
             limit,
             jobs,
+            all_cases,
+            missing_fixes,
+            no_fix,
+            fix_attempts,
+            fix_timeout,
+            fix_model,
+            learn_fixes,
+            stage_recipes,
+            peer_review,
+            peer_review_timeout,
+            sync_fixes,
+            promote_stages,
+            baseline_audit,
+            minimum_fix_rate,
             audit_output,
             no_repair,
             push,
@@ -247,6 +314,8 @@ fn main() -> Result<()> {
             let targets = absolute(targets);
             let cache = absolute(cache);
             let audit_output = audit_output.map(absolute);
+            let stage_recipes = stage_recipes.map(absolute);
+            let baseline_audit = baseline_audit.map(absolute);
             self_heal::run(&self_heal::Options {
                 root,
                 bench,
@@ -256,6 +325,20 @@ fn main() -> Result<()> {
                 repo,
                 limit,
                 jobs,
+                all_cases,
+                missing_fixes,
+                no_fix,
+                fix_attempts,
+                fix_timeout: std::time::Duration::from_secs(fix_timeout),
+                fix_model,
+                learn_fixes,
+                stage_recipes,
+                peer_review,
+                peer_review_timeout: std::time::Duration::from_secs(peer_review_timeout),
+                sync_fixes,
+                promote_stages,
+                baseline_audit,
+                minimum_fix_rate,
                 audit_output,
                 repair: !no_repair,
                 push,

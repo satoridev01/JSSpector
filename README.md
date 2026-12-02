@@ -143,9 +143,6 @@ Normal exploitation gets 15 minutes and may extend to 30 only after positive evi
 starting the application has its own three-minute budget, and a verified exploit receives a separate
 twenty-minute fix budget. A real exploit can still be reported when no correct fix is found.
 
-See [docs/ONLINE.md](docs/ONLINE.md) for prerequisites, capacity controls, proof gates, contact
-resolution, artifact layout and experiment/calibration workflows.
-
 ## Verified self-improvement
 
 JSSpector improves through two bounded mechanisms:
@@ -160,6 +157,9 @@ store. Every reuse must reproduce the vulnerability and controls against the new
 Approved online recipes enter the local corpus immediately. At the end of a pass they are validated,
 committed, patch-versioned and pushed by default; the release workflow publishes the new version to
 PyPI. `--no-evolve` disables online fix learning.
+
+The same proof and review gates replay existing Satori findings, backfill missing proven fixes and
+reject releases whose detection, exploitation or fixing coverage regresses.
 
 Scanner blind spots use the separate benchmark workflow:
 

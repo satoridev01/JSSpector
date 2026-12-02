@@ -245,7 +245,7 @@ struct ScanArgs {
         long,
         value_name = "DIR",
         requires = "verify",
-        conflicts_with_all = ["learn_fixes", "publish_fixes"]
+        conflicts_with = "publish_fixes"
     )]
     stage_fixes: Option<PathBuf>,
     /// Stage anonymous request-shape knowledge when a model fallback verifies. The stage contains
@@ -1721,6 +1721,35 @@ mod repository_input_tests {
                 cli.command,
                 Command::Scan(ref scan) if scan.stage_fixes.as_deref() == Some(Path::new("stage"))
             ))
+        );
+        assert!(
+            Cli::try_parse_from([
+                "jsspector",
+                "scan",
+                ".",
+                "--verify",
+                "--learn-fixes",
+                "--stage-fixes",
+                "stage",
+            ])
+            .is_ok_and(|cli| matches!(
+                cli.command,
+                Command::Scan(ref scan)
+                    if scan.learn_fixes
+                        && scan.stage_fixes.as_deref() == Some(Path::new("stage"))
+            ))
+        );
+        assert!(
+            Cli::try_parse_from([
+                "jsspector",
+                "scan",
+                ".",
+                "--verify",
+                "--publish-fixes",
+                "--stage-fixes",
+                "stage",
+            ])
+            .is_err()
         );
         assert!(
             Cli::try_parse_from([

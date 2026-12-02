@@ -14,6 +14,6 @@
   "before": "const response = await fetch(req.query.url);",
   "after": "const ALLOWED_HOSTS = new Set(['api.example.com']);\nfunction parseAllowedTarget(raw) {\n  const target = new URL(String(raw));\n  if (target.protocol !== 'https:' || target.username || target.password || (target.port && target.port !== '443') || !ALLOWED_HOSTS.has(target.hostname.toLowerCase())) throw new Error('blocked target');\n  return target;\n}\nasync function fetchAllowed(raw, init = {}, redirects = 0) {\n  if (redirects > 5) throw new Error('too many redirects');\n  const target = parseAllowedTarget(raw);\n  const response = await fetch(target, { ...init, redirect: 'manual' });\n  if (response.status >= 300 && response.status < 400) {\n    const location = response.headers.get('location');\n    if (!location) throw new Error('redirect without location');\n    return fetchAllowed(new URL(location, target), init, redirects + 1);\n  }\n  return response;\n}\nconst response = await fetchAllowed(req.query.url);",
   "proven": 0,
-  "offered": 13,
+  "offered": 15,
   "first_try": 10
 }

@@ -104,7 +104,8 @@ pub use fix::{FixOptions, FixOutcome};
 pub use recipes::promote_staged_recipe;
 
 /// Public exploit knowledge is always tried before a model-proposed request shape. `stage` is
-/// controller-owned and receives only anonymous structural knowledge from a verified AI fallback.
+/// controller-owned and receives only anonymous request-shape or proof-family knowledge from a
+/// verified result.
 #[derive(Debug, Clone, Default)]
 pub struct ExploitOptions {
     pub recipes: Option<std::path::PathBuf>,
@@ -374,6 +375,18 @@ enum AlternativeSource {
 struct AlternativePlan {
     plan: plan::Plan,
     source: AlternativeSource,
+}
+
+#[derive(Debug, Clone)]
+struct ExploitPreference {
+    recipe: String,
+    oracle_profile: String,
+}
+
+#[derive(Debug, Clone, Default)]
+struct ExploitCandidates {
+    preferred: Option<ExploitPreference>,
+    alternatives: Vec<AlternativePlan>,
 }
 
 /// Verifies `findings` against the app rooted at `root`. Returns one verdict per finding, in the
@@ -1248,15 +1261,25 @@ fn run_with_policy(
         exploit_options.recipes.as_deref(),
         exploit_options.allow_unpublished_recipes,
     );
-    let alternatives: Vec<Vec<AlternativePlan>> = findings
+    let candidates: Vec<ExploitCandidates> = findings
         .iter()
         .zip(&plans)
         .map(|(finding, planned)| {
             let Some(base) = planned.as_ref().ok() else {
-                return Vec::new();
+                return ExploitCandidates::default();
             };
             let mut alternatives = Vec::new();
-            for recipe in recipes.lookup(finding) {
+            let matched = recipes.lookup(finding);
+            let preferred = matched.iter().find_map(|recipe| {
+                recipe
+                    .oracle_profile
+                    .as_ref()
+                    .map(|oracle_profile| ExploitPreference {
+                        recipe: recipe.id.clone(),
+                        oracle_profile: oracle_profile.clone(),
+                    })
+            });
+            for recipe in matched {
                 let Some(hint) = exploit_recipes::deterministic_hint(&recipe) else {
                     continue;
                 };
@@ -1284,7 +1307,10 @@ fn run_with_policy(
                     source: AlternativeSource::Ai(hint.clone()),
                 });
             }
-            alternatives
+            ExploitCandidates {
+                preferred,
+                alternatives,
+            }
         })
         .collect();
 
@@ -1351,11 +1377,9 @@ fn run_with_policy(
     let mut order: Vec<_> = findings
         .iter()
         .zip(&plans)
-        .zip(&alternatives)
+        .zip(&candidates)
         .enumerate()
-        .map(|(index, ((finding, plan), alternatives))| {
-            (index, finding, plan, alternatives.as_slice())
-        })
+        .map(|(index, ((finding, plan), candidates))| (index, finding, plan, candidates))
         .collect();
     if stop_after_verified {
         // Reuse learned knowledge first. An exact replay is only a scheduling hint: the exploit and
@@ -1368,7 +1392,7 @@ fn run_with_policy(
     let mut reproduced = false;
     let mut verdicts: Vec<(usize, Verdict)> = order
         .into_iter()
-        .map(|(index, finding, plan, alternatives)| {
+        .map(|(index, finding, plan, candidates)| {
             if stop_after_verified && reproduced {
                 return (
                     index,
@@ -1396,15 +1420,36 @@ fn run_with_policy(
                     match http.get_mut(index).map(|(_, session)| session) {
                         Some(Ok(session)) => {
                             emit_verify_progress("app_ready", Some(finding), None);
-                            let (outcome, winning_probe) = match session.activate_sink(finding) {
+                            let (outcome, winning_probe, verified_profile) = match session
+                                .activate_sink(finding)
+                            {
                                 Ok(()) => {
-                                    let exercised = session.exercise(probe);
+                                    let preference = candidates.preferred.as_ref();
+                                    let exercised = session.exercise_preferred(
+                                        probe,
+                                        preference.map(|value| value.oracle_profile.as_str()),
+                                    );
                                     let primary = session.qualify(exercised);
+                                    let primary_profile =
+                                        session.verified_exploit_profile(probe.as_ref());
+                                    let learnable_profile =
+                                        session.learnable_verified_exploit_profile(probe.as_ref());
                                     if matches!(primary, Outcome::Verified { .. }) {
-                                        (primary, probe.as_ref())
+                                        if let Some(preference) = preference
+                                            && primary_profile
+                                                == Some(preference.oracle_profile.as_str())
+                                            && session.exploit_preference_accelerated(
+                                                probe.as_ref(),
+                                                &preference.oracle_profile,
+                                            )
+                                        {
+                                            exploit_strategy = "recipe".to_owned();
+                                            exploit_recipe = Some(preference.recipe.clone());
+                                        }
+                                        (primary, probe.as_ref(), learnable_profile)
                                     } else {
                                         let mut winner = None;
-                                        for alternative in alternatives {
+                                        for alternative in &candidates.alternatives {
                                             let plan::Plan::Http(alternative_probe) =
                                                 &alternative.plan
                                             else {
@@ -1423,6 +1468,10 @@ fn run_with_policy(
                                             let exercised =
                                                 session.exercise(alternative_probe.as_ref());
                                             let advised = session.qualify(exercised);
+                                            let learnable_profile = session
+                                                .learnable_verified_exploit_profile(
+                                                    alternative_probe.as_ref(),
+                                                );
                                             emit_verify_progress(
                                                 finished,
                                                 Some(finding),
@@ -1441,8 +1490,12 @@ fn run_with_policy(
                                                         {
                                                             let base =
                                                                 plan::Plan::Http(probe.clone());
-                                                            match exploit_recipes::stage(
-                                                                directory, finding, &base, hint,
+                                                            match exploit_recipes::stage_verified(
+                                                                directory,
+                                                                finding,
+                                                                &base,
+                                                                Some(hint),
+                                                                learnable_profile,
                                                             ) {
                                                                 Ok(Some(path)) => {
                                                                     emit_verify_progress(
@@ -1461,16 +1514,43 @@ fn run_with_policy(
                                                         }
                                                     }
                                                 }
-                                                winner =
-                                                    Some((advised, alternative_probe.as_ref()));
+                                                winner = Some((
+                                                    advised,
+                                                    alternative_probe.as_ref(),
+                                                    learnable_profile,
+                                                ));
                                                 break;
                                             }
                                         }
-                                        winner.unwrap_or((primary, probe.as_ref()))
+                                        winner.unwrap_or((primary, probe.as_ref(), None))
                                     }
                                 }
-                                Err(reason) => (Outcome::Skipped { reason }, probe.as_ref()),
+                                Err(reason) => (Outcome::Skipped { reason }, probe.as_ref(), None),
                             };
+                            if exploit_strategy == "native"
+                                && let Some(directory) = exploit_options.stage.as_deref()
+                            {
+                                let base = plan::Plan::Http(probe.clone());
+                                match exploit_recipes::stage_verified(
+                                    directory,
+                                    finding,
+                                    &base,
+                                    None,
+                                    verified_profile,
+                                ) {
+                                    Ok(Some(path)) => emit_verify_progress(
+                                        "exploit_recipe_staged",
+                                        Some(finding),
+                                        path.to_str(),
+                                    ),
+                                    Ok(None) => {}
+                                    Err(error) => emit_verify_progress(
+                                        "exploit_recipe_stage_failed",
+                                        Some(finding),
+                                        Some(&error),
+                                    ),
+                                }
+                            }
                             if fix_options.enabled && matches!(outcome, Outcome::Verified { .. }) {
                                 fix = Some(prove_fix_with_progress(
                                     fix::Target::Http {

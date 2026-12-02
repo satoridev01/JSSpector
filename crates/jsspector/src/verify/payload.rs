@@ -301,6 +301,29 @@ pub struct Attempt {
 /// Every request worth sending for a probe. Several payloads per finding (an unknown directory
 /// depth, URL-encoded separators, different metacharacters), each self-contained.
 pub fn attempts(probe: &Probe, canary: &Canary, nonce: u32) -> Vec<Attempt> {
+    attempts_preferred(probe, canary, nonce, None)
+}
+
+/// The ordinary bounded request matrix, with an optional anonymous proof-family preference learned
+/// from an earlier verified exploit. The preference changes only ordering; every fallback remains.
+pub fn attempts_preferred(
+    probe: &Probe,
+    canary: &Canary,
+    nonce: u32,
+    preferred_profile: Option<&str>,
+) -> Vec<Attempt> {
+    attempts_preferred_with_effect(probe, canary, nonce, preferred_profile).0
+}
+
+/// [`attempts_preferred`], plus whether the preference actually changed the native order.  The
+/// verifier records this bit so a recipe receives credit only when it accelerated the successful
+/// proof, rather than merely naming the family an already-first attempt happened to use.
+pub(super) fn attempts_preferred_with_effect(
+    probe: &Probe,
+    canary: &Canary,
+    nonce: u32,
+    preferred_profile: Option<&str>,
+) -> (Vec<Attempt>, bool) {
     let verb = probe.method.verb(&probe.entry);
     // A directory-listing traversal proves itself by a planted file name surfacing in the returned
     // listing, not by file content, so it needs its own climbing payloads: the tainted parameter
@@ -311,7 +334,7 @@ pub fn attempts(probe: &Probe, canary: &Canary, nonce: u32) -> Vec<Attempt> {
     // never verify this directory-listing sink.
     let dir_attempts = directory_listing_attempts(probe, canary, nonce);
     if probe.class == VulnClass::PathTraversal && probe.lists_dir {
-        return dir_attempts;
+        return (dir_attempts, false);
     }
     let mut payloads = payloads(probe, canary, nonce);
     // A traversal sink that appends a fixed segment after the tainted input reads
@@ -360,7 +383,7 @@ pub fn attempts(probe: &Probe, canary: &Canary, nonce: u32) -> Vec<Attempt> {
             *value = base64(value.as_bytes(), url_safe);
         }
     }
-    let rest: Vec<Attempt> = payloads
+    let mut rest: Vec<Attempt> = payloads
         .into_iter()
         .flat_map(|(value, signal)| {
             if let Entry::Header(name) = &probe.entry
@@ -649,7 +672,59 @@ pub fn attempts(probe: &Probe, canary: &Canary, nonce: u32) -> Vec<Attempt> {
                 .collect()
         })
         .collect();
-    rest
+    let original = preferred_profile.map(|_| rest.clone());
+    if let Some(profile) = preferred_profile {
+        rest.sort_by_key(|attempt| attempt_profile(probe, attempt, canary) != Some(profile));
+    }
+    let reordered = original.is_some_and(|original| original != rest);
+    (rest, reordered)
+}
+
+/// The anonymous family of the exact concrete request that was sent.  SSRF variants all share the
+/// same callback signal, so their profile is derived from the request itself: direct private marker,
+/// loopback DNS spelling, public callback, or an allowlist bypass.  No URL, token or response data is
+/// returned or persisted.
+pub fn attempt_profile(probe: &Probe, attempt: &Attempt, canary: &Canary) -> Option<&'static str> {
+    match &attempt.signal {
+        Signal::CommandOutputReached(_) => Some("command-output"),
+        Signal::ComputedResponse { .. } => Some("computed-response"),
+        Signal::FileWritten(_) => Some("file-effect"),
+        Signal::Base64FileRead { .. } => Some("sensitive-file"),
+        Signal::ResponseContains(expected) if expected == "uid=" => Some("command-output"),
+        Signal::ResponseContains(_) => Some("sensitive-file"),
+        Signal::InResponse => Some("response-canary"),
+        Signal::ServiceReached(_) if probe.class == VulnClass::Ssrf => {
+            if probe
+                .allow_tokens
+                .iter()
+                .any(|token| attempt_contains(attempt, token))
+            {
+                Some("ssrf-allowlist-bypass")
+            } else if canary
+                .callback_host()
+                .is_some_and(|host| attempt_contains(attempt, host))
+            {
+                Some("ssrf-public")
+            } else if attempt_contains(attempt, "lvh.me") {
+                Some("ssrf-dns")
+            } else {
+                Some("ssrf-direct")
+            }
+        }
+        Signal::ServiceReached(_) => Some("service-callback"),
+    }
+}
+
+fn attempt_contains(attempt: &Attempt, needle: &str) -> bool {
+    attempt.target.contains(needle)
+        || attempt
+            .body
+            .as_deref()
+            .is_some_and(|body| body.contains(needle))
+        || attempt
+            .headers
+            .iter()
+            .any(|(name, value)| name.contains(needle) || value.contains(needle))
 }
 
 /// The requests for an attacker-controlled directory listing: try the planted canary directory as
@@ -744,6 +819,7 @@ pub enum ReadOracleProof {
 /// name equivalent out-of-base paths that do not exist. A vulnerable handler takes its file-found
 /// branch for `present` and its not-found branch for the other two (which agree); a handler that
 /// confines the path reaches none of them and answers all three alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadOracle {
     pub present: Attempt,
     pub present_value: String,
@@ -3315,6 +3391,39 @@ mod tests {
         AppendedParam, Entry, Method, MultipartForm, Probe, SqlColumn, SqlDelete, SqlPlan,
     };
     use super::*;
+
+    #[test]
+    fn learned_profiles_rank_only_the_matching_proof_family() {
+        let host = "public.callback.satori.ci".to_owned();
+        let canary = Canary::new("token".to_owned())
+            .with_marker_host(Some(MARKER_HOST.to_owned()))
+            .with_callback_host(Some(host.clone()));
+        let probe = probe(VulnClass::Ssrf, "/proxy", Entry::Query("url".to_owned()));
+        let (native, native_reordered) = attempts_preferred_with_effect(&probe, &canary, 1, None);
+        assert!(!native_reordered);
+        assert_eq!(
+            attempt_profile(&probe, &native[0], &canary),
+            Some("ssrf-direct")
+        );
+        let (_, direct_reordered) =
+            attempts_preferred_with_effect(&probe, &canary, 1, Some("ssrf-direct"));
+        assert!(!direct_reordered, "the native first choice is not learned");
+
+        let (preferred, reordered) =
+            attempts_preferred_with_effect(&probe, &canary, 1, Some("ssrf-public"));
+        assert!(reordered);
+        assert_eq!(
+            attempt_profile(&probe, &preferred[0], &canary),
+            Some("ssrf-public")
+        );
+        assert!(
+            preferred[0].target.contains(&host)
+                || preferred[0]
+                    .body
+                    .as_deref()
+                    .is_some_and(|body| body.contains(&host))
+        );
+    }
 
     #[test]
     fn an_appended_file_canary_is_human_readable_in_every_json_field() {

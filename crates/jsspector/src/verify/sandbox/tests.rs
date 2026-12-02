@@ -4935,6 +4935,7 @@ http.createServer((req, res) => {
         entry: None,
         route_guidance: false,
         sibling_names: Vec::new(),
+        oracle_profile: None,
         deterministic: true,
         proven: 1,
     };
@@ -5484,6 +5485,15 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
     assert!(
         matches!(outcome, Outcome::Verified { .. }),
         "the unconfined read should verify first, got {outcome:?}"
+    );
+    assert!(
+        session.last_verified_read_oracle.borrow().is_some(),
+        "the exact winning traversal differential must be retained for fix trials"
+    );
+    let exact_replay = session.replay_verified_attempt(&probe);
+    assert!(
+        matches!(exact_replay, Outcome::Verified { .. }),
+        "the retained differential should reproduce without searching the full matrix, got {exact_replay:?}"
     );
     // A fix proven earlier for this finding on this file content, recorded in the store: it is
     // replayed and proved again, with no LLM.

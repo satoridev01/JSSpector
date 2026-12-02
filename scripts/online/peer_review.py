@@ -449,7 +449,8 @@ Rules:
 - `recipe` describes the optional fix recipe and may promote only with a verified fix. Choose
   `action=promote` only when the staged recipe is safe; the trusted controller binds the exact
   stage hash. Otherwise choose `action=none` and return `stage_sha256=null`.
-- `exploit_recipe` describes optional structural request-shape knowledge. It may promote for any
+- `exploit_recipe` describes optional structural request-shape or anonymous proof-family knowledge.
+  It may promote for any
   real publishable exploit, even when no fix was found. It must contain no repository, revision,
   file, route, payload, value, response, credential or canary. Choose `action=promote` only when
   such a staged recipe exists and is safe; the trusted controller binds its exact stage hash.

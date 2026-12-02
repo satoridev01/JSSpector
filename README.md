@@ -147,7 +147,8 @@ twenty-minute fix budget. A real exploit can still be reported when no correct f
 
 JSSpector improves through two bounded mechanisms:
 
-- **Exploit recipes** retain anonymous request-shape knowledge from a proven exploit.
+- **Exploit recipes** retain anonymous request-shape and successful proof-family knowledge from a
+  proven exploit, so later runs try the known-good deterministic oracle earlier.
 - **Fix recipes** retain anonymous repair strategies from a proven fix.
 
 Public recipes cannot contain repository names, revisions, paths, concrete routes, payloads,
@@ -156,7 +157,7 @@ store. Every reuse must reproduce the vulnerability and controls against the new
 
 Approved online recipes enter the local corpus immediately. At the end of a pass they are validated,
 committed, patch-versioned and pushed by default; the release workflow publishes the new version to
-PyPI. `--no-evolve` disables online fix learning.
+PyPI. `--no-evolve` disables online recipe learning.
 
 The same proof and review gates replay existing Satori findings, backfill missing proven fixes and
 reject releases whose detection, exploitation or fixing coverage regresses.

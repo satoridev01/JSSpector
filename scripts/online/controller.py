@@ -2138,7 +2138,7 @@ def claude_rank(
 def exploit_recipe_guidance(
     candidates: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Load bounded anonymous request-shape knowledge for the model planner.
+    """Load bounded anonymous request-shape and proof-family knowledge for the model planner.
 
     The public corpus deliberately contains no repositories, routes, payloads, values, responses,
     credentials or canaries. Invalid/unpublished bytes are ignored here; Rust independently gates
@@ -2192,6 +2192,7 @@ def exploit_recipe_guidance(
                 "entry",
                 "route_guidance",
                 "sibling_names",
+                "oracle_profile",
                 "deterministic",
                 "proven",
             )

@@ -24,6 +24,7 @@ __pycache__/
 # Repository-neutral recipes under corpus/ are public evolution data and ship embedded in every
 # release. Exact learned examples live under the user's private data directory, never in this
 # public checkout. Private replay manifests and audit artifacts stay under ignored target/ paths.
+/corpus/**/.lock
 
 # Online research artifacts can contain undisclosed repositories, PoCs and callback tokens.
 /runs/

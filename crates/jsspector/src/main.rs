@@ -2689,6 +2689,9 @@ fn scan(args: &ScanArgs) -> ExitCode {
                 publish: args.publish_fixes,
                 stage: args.stage_fixes.clone(),
                 allow_unpublished_recipes: true,
+                review_feedback: std::env::var("JSSPECTOR_FIX_REVIEW_FEEDBACK")
+                    .ok()
+                    .filter(|value| !value.trim().is_empty()),
             };
             let exploit_options = verify::ExploitOptions {
                 recipes: std::env::var_os("JSSPECTOR_EXPLOIT_RECIPES").map(PathBuf::from),

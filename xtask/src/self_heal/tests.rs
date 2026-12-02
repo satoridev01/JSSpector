@@ -812,6 +812,38 @@ fn verified_requires_a_structured_poc() {
 }
 
 #[test]
+fn peer_fix_feedback_extracts_bounded_failure_evidence() -> Result<()> {
+    let directory = tempfile::tempdir()?;
+    let verdict = directory.path().join("verdict.json");
+    std::fs::write(
+        &verdict,
+        serde_json::to_vec(&json!({
+            "agents": [{"conclusion": "The patch removes legitimate relay support."}],
+            "dissent": ["Validate the configured relay instead of ignoring it."],
+            "fix": {"status": "rejected"}
+        }))?,
+    )?;
+
+    let feedback = peer_fix_feedback(&verdict).context("feedback should be extracted")?;
+    assert!(feedback.contains("removes legitimate relay support"));
+    assert!(feedback.contains("Validate the configured relay"));
+    assert!(feedback.contains("Rejected fix status: rejected"));
+    Ok(())
+}
+
+#[test]
+fn replace_flag_value_changes_only_the_value_after_the_flag() {
+    let mut arguments = vec![
+        "--fix-attempts".to_owned(),
+        "5".to_owned(),
+        "--fix-timeout".to_owned(),
+        "1200".to_owned(),
+    ];
+    replace_flag_value(&mut arguments, "--fix-attempts", "2".to_owned());
+    assert_eq!(arguments, ["--fix-attempts", "2", "--fix-timeout", "1200"]);
+}
+
+#[test]
 fn repository_selection_accepts_head_full_revision_and_prefix() {
     let case = case();
     assert!(repository_selection_matches("OWNER/REPO", &case));

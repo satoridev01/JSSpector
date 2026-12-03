@@ -1054,7 +1054,7 @@ fn identifiers(line: &str) -> Vec<(String, Option<char>, Option<char>)> {
 /// Lines for a recipe's before/after: whole-line comments dropped, common indentation removed,
 /// capped.
 fn snippet(lines: &[&str]) -> String {
-    let kept: Vec<&str> = lines
+    let filtered: Vec<&str> = lines
         .iter()
         .copied()
         .filter(|line| {
@@ -1062,8 +1062,9 @@ fn snippet(lines: &[&str]) -> String {
             !(line.is_empty() || line.starts_with("//") || line.starts_with("/*"))
                 && !line.starts_with('*')
         })
-        .take(SNIPPET_LINES)
         .collect();
+    let omitted_lines = filtered.len() > SNIPPET_LINES;
+    let kept = filtered.into_iter().take(SNIPPET_LINES).collect::<Vec<_>>();
     let indent = kept
         .iter()
         .map(|line| line.len() - line.trim_start().len())
@@ -1076,6 +1077,7 @@ fn snippet(lines: &[&str]) -> String {
         .join("\n");
     match text.char_indices().nth(SNIPPET_CHARS) {
         Some((cut, _)) => format!("{}…", text.get(..cut).unwrap_or_default()),
+        None if omitted_lines => format!("{text}\n…"),
         None => text,
     }
 }
@@ -1204,6 +1206,19 @@ mod tests {
             key: "k".to_owned(),
             fingerprint: fingerprint.to_owned(),
         }
+    }
+
+    #[test]
+    fn bounded_recipe_snippets_mark_omitted_lines() {
+        let owned = (0..=SNIPPET_LINES)
+            .map(|line| format!("const value{line} = {line};"))
+            .collect::<Vec<_>>();
+        let lines = owned.iter().map(String::as_str).collect::<Vec<_>>();
+
+        let excerpt = snippet(&lines);
+
+        assert!(excerpt.ends_with('\u{2026}'));
+        assert!(!excerpt.contains(&format!("value{SNIPPET_LINES}")));
     }
 
     fn approved_promotion_attestation(fingerprint: &str, stage_sha256: &str) -> serde_json::Value {

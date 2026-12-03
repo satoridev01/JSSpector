@@ -319,8 +319,10 @@ struct McpCalls {
 
 /// A second, still-internal Docker network used only for the legitimate SSRF control. Its address
 /// is drawn from a globally routable-looking range, so a correct private-address guard permits it,
-/// but `--internal` keeps every byte inside Docker. The marker is reachable there under a TLS name
-/// covered by the verifier's throwaway certificate.
+/// but `--internal` keeps every byte inside Docker. The marker is reachable there under a stable
+/// public-looking name. Use plain HTTP for this functional control: the original SSRF sinks accept
+/// it, it avoids coupling fix proof to a runtime's custom-CA support, and a fix that silently drops
+/// legitimate HTTP URLs must fail the control.
 #[derive(Debug, Clone)]
 struct BenignNetwork {
     name: String,
@@ -329,7 +331,9 @@ struct BenignNetwork {
 }
 
 const BENIGN_SSRF_HOST: &str = "public.callback.satori.ci";
-const BENIGN_SSRF_URL: &str = "https://public.callback.satori.ci/";
+const BENIGN_SSRF_URL: &str = "http://public.callback.satori.ci/";
+const SSRF_REBIND_HOST: &str = "rebind.callback.satori.ci";
+const SSRF_REBIND_URL: &str = "http://rebind.callback.satori.ci/";
 
 /// Gives each concurrent session its own tiny public-looking subnet. FNV-1a is sufficient here:
 /// this is namespace allocation, not a security boundary, and the full session id remains in the
@@ -1844,6 +1848,8 @@ impl Session {
             self.network.clone(),
             "--network-alias".to_owned(),
             "jss-marker".to_owned(),
+            "--network-alias".to_owned(),
+            SSRF_REBIND_HOST.to_owned(),
         ];
         if let Some(host) = self.canary.callback_host() {
             marker_args.extend(["--network-alias".to_owned(), host.to_owned()]);
@@ -2735,11 +2741,17 @@ impl Session {
             .as_deref()
             .map(|token| marker_hit_count(&self.tail_logs(&self.marker), token));
         let benign = if let Some(token) = &isolated_token {
-            payload::benign_with_value(probe, &format!("{BENIGN_SSRF_URL}{token}"))
+            let value = format!("{BENIGN_SSRF_URL}{token}");
+            self.last_verified_attempt
+                .borrow()
+                .as_ref()
+                .and_then(|attempt| payload::benign_from_verified_ssrf(attempt, &value))
+                .unwrap_or_else(|| payload::benign_with_value(probe, &value))
         } else {
             payload::benign(probe)
         };
-        let status = self.fetch_meta(&benign).and_then(|(_, status, _)| status)?;
+        let (benign_body, status, _) = self.fetch_meta(&benign)?;
+        let status = status?;
         if let Some(marker_before) = marker_before {
             self.finish_sink_observation(marker_before);
         }
@@ -2756,6 +2768,18 @@ impl Session {
                     }
                     false
                 });
+        if std::env::var_os("JSS_VERIFY_DEBUG").is_some()
+            && probe.class == jss_core::VulnClass::Ssrf
+        {
+            eprintln!(
+                "[verify] benign-ssrf target={} status={} reached={} body[{}] marker-logs[{}]",
+                benign.target,
+                status,
+                isolated_reached,
+                response_excerpt(&benign_body),
+                self.tail_logs(&self.marker)
+            );
+        }
         // A socket.io event the handler never acks (204) shows no behavior a change could keep or
         // break, so it gives no control at all, the same as a route that answers nothing.
         (!(probe.method == Method::Socket && status == 204)).then_some((
@@ -3258,6 +3282,38 @@ impl Session {
             self.driver_successes.get(),
         );
         self.qualify_sink_binding(outcome)
+    }
+
+    /// Replays an SSRF winner through a public-looking hostname that resolves to the private marker
+    /// on the sandbox network. This catches fixes that reject only IP literals or local-looking host
+    /// names while remaining vulnerable to DNS rebinding. The original exact winner is restored so
+    /// later sandwich controls keep replaying the reportable exploit.
+    pub fn replay_ssrf_rebinding_attempt(&mut self, probe: &Probe) -> Option<Outcome> {
+        if probe.class != jss_core::VulnClass::Ssrf || !matches!(self.runtime, Runtime::Docker) {
+            return None;
+        }
+        let original = self.last_verified_attempt.borrow().clone()?;
+        let Signal::ServiceReached(token) = &original.signal else {
+            return None;
+        };
+        let attempt =
+            payload::rebinding_from_verified_ssrf(&original, &format!("{SSRF_REBIND_URL}{token}"))?;
+        self.driver_errors.borrow_mut().clear();
+        self.driver_successes.set(0);
+        self.proof_sink_hit.set(false);
+        self.unbound_effect.set(false);
+        let outcome = match self.prepare_exact_replay_fixture(probe, &attempt, None) {
+            Ok(()) => match self.send(&attempt) {
+                Some(poc) => Outcome::Verified {
+                    how: format!("{} {}", poc.method, poc.target),
+                    poc,
+                },
+                None => Outcome::NotReproduced { tried: 1 },
+            },
+            Err(reason) => Outcome::Skipped { reason },
+        };
+        *self.last_verified_attempt.borrow_mut() = Some(original);
+        Some(self.qualify_sink_binding(outcome))
     }
 
     /// Re-establishes the verifier-owned filesystem precondition used by the exact winning proof.

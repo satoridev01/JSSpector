@@ -7725,6 +7725,21 @@ fn coarse_part_field_entry(finding: &Finding, path: &str, source: Option<&str>) 
             fields.push(field.to_owned());
         }
     }
+    // Parenthesized defaulting hides the final member from the generic accessor scanner:
+    // `(req.query || {}).url` is tokenized as only `req.query`, even though `url` is the actual
+    // wire field. Recover that common defensive-access shape explicitly. Keep it scoped to the
+    // same request part and handler, and let the normal ambiguity rule below decide whether it is
+    // safe to choose.
+    for field in defaulted_part_fields(src, part) {
+        if tainted.iter().any(|name| name == &field)
+            && let Some(entry) = source_entry(&format!("request.{part}.{field}"), path)
+        {
+            return Some(entry);
+        }
+        if !fields.contains(&field) {
+            fields.push(field);
+        }
+    }
     // No field name coincided with a tainted local — the handler read the member into a differently
     // named local (`let criteria = req.query.q`, so the trace's tainted local is `criteria`, not `q`).
     // When the handler reads exactly one distinct field of this part, that field is unambiguously where
@@ -7738,6 +7753,46 @@ fn coarse_part_field_entry(finding: &Finding, path: &str, source: Option<&str>) 
         return source_entry(&format!("request.{part}.{only}"), path);
     }
     None
+}
+
+/// Fields read after a parenthesized request-part fallback, such as
+/// `(req.query || {}).url` and `(request.body ?? {}).imageUrl`.
+fn defaulted_part_fields(source: &str, part: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for receiver in ["req", "request", "ctx"] {
+        let needle = format!("{receiver}.{part}");
+        let mut from = 0;
+        while let Some(relative) = source[from..].find(&needle) {
+            let at = from + relative + needle.len();
+            from = at;
+            let tail = source[at..].trim_start();
+            let Some(tail) = tail.strip_prefix("||").or_else(|| tail.strip_prefix("??")) else {
+                continue;
+            };
+            let tail = tail.trim_start();
+            let Some(tail) = tail.strip_prefix("{}") else {
+                continue;
+            };
+            let tail = tail.trim_start();
+            let Some(tail) = tail.strip_prefix(')') else {
+                continue;
+            };
+            let tail = tail.trim_start();
+            let Some(tail) = tail.strip_prefix('.') else {
+                continue;
+            };
+            let field: String = tail
+                .chars()
+                .take_while(|character| {
+                    character.is_ascii_alphanumeric() || matches!(character, '_' | '$')
+                })
+                .collect();
+            if !field.is_empty() && !out.contains(&field) {
+                out.push(field);
+            }
+        }
+    }
+    out
 }
 
 /// When the finding's source is a coarse request part with no specific member (`req.body`, `req.query`)

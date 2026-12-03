@@ -2794,6 +2794,48 @@ impl Session {
         self.relaunch_raw(&files)
     }
 
+    /// Recreates stateful Docker sidecars while retaining the app image, source candidate and exact
+    /// proof request. Fix causality needs this only when the original vulnerable request becomes
+    /// one-shot because an earlier candidate trial inserted a row or consumed mutable state.
+    ///
+    /// Returns `Ok(false)` when there is no disposable sidecar state to reset or verification is
+    /// local. Local services are intentionally never deleted here because their directories are
+    /// host paths; the local runtime remains a consciously weaker, disposable-worker mode.
+    pub fn reset_stateful_services(&mut self) -> Result<bool, String> {
+        if !matches!(self.runtime, Runtime::Docker)
+            || (self.db.is_none() && self.redis.is_none() && self.sql.is_empty())
+        {
+            return Ok(false);
+        }
+
+        docker(&["stop", "-t", "2", &self.app])
+            .map_err(|error| format!("could not stop the app before resetting state: {error}"))?;
+        if let Some(db) = &self.db {
+            remove_container(db);
+            self.mongo_shell.set(None);
+        }
+        if let Some(redis) = &self.redis {
+            remove_container(redis);
+        }
+        for (container, _) in &self.sql {
+            remove_container(container);
+        }
+
+        if self.db.is_some() {
+            self.start_db()?;
+            self.restore_db_dump();
+        }
+        if self.redis.is_some() {
+            self.start_redis()?;
+        }
+        self.start_sql()?;
+        docker(&["start", &self.app])
+            .map_err(|error| format!("could not restart the app after resetting state: {error}"))?;
+        self.port = self.wait_until_listening()?;
+        self.seed_db();
+        Ok(true)
+    }
+
     fn relaunch_raw(&mut self, files: &[(String, String)]) -> Result<(), String> {
         match &self.runtime {
             Runtime::Docker => self.relaunch_docker(files),

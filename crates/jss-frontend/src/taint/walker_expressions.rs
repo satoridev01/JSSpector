@@ -263,6 +263,16 @@ impl Walker<'_> {
                                 .or_else(|| property.clone())
                         }
                         Expression::ArrowFunctionExpression(_) => property.clone(),
+                        // CommonJS equivalent of `export default new Controller()`. Name the
+                        // exported instance by its class so `const controller = require('./x');
+                        // router.get('/a', controller.read)` resolves to `Controller.read`.
+                        Expression::NewExpression(new) => {
+                            if let Expression::Identifier(id) = new.callee.get_inner_expression() {
+                                Some(id.name.as_str().to_owned())
+                            } else {
+                                None
+                            }
+                        }
                         // `module.exports = router.all('/cors', h)`: exports `router`.
                         right @ Expression::CallExpression(_) => self.registration_receiver(right),
                         _ => None,

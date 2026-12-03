@@ -4653,6 +4653,7 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
     let false_traversal = session.exercise(&static_passwd_output);
     let forged = session.exercise(&ssrf);
     let benign_ssrf = session.benign_status_and_value(&ssrf);
+    let rebinding_ssrf = session.replay_ssrf_rebinding_attempt(&ssrf);
     session.teardown();
 
     assert!(
@@ -4754,6 +4755,10 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         benign_ssrf,
         Some((200, true)),
         "the harmless public-looking URL must complete inside the isolated control network"
+    );
+    assert!(
+        matches!(rebinding_ssrf, Some(Outcome::Verified { .. })),
+        "a public-looking hostname resolving to the private marker must exercise the adversarial SSRF control, got {rebinding_ssrf:?}"
     );
 }
 

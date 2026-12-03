@@ -2427,6 +2427,122 @@ pub fn benign_with_value(probe: &Probe, value: &str) -> Attempt {
     )
 }
 
+/// Rebuild a harmless control from the exact request that verified an SSRF finding. Static source
+/// analysis can expose a broad `req.url` source even when the winning request actually carried the
+/// outbound URL in a query/body/header field. Re-applying [`place`] to that broad probe changes the
+/// request shape (`/http://...`) and never reaches the handler. The per-attempt callback token lets
+/// us replace only the concrete attacker-controlled value while preserving the route and every
+/// sibling field that led to the sink.
+pub(super) fn benign_from_verified_ssrf(attempt: &Attempt, value: &str) -> Option<Attempt> {
+    replace_verified_ssrf_url(attempt, value, Signal::InResponse)
+}
+
+/// Preserve the winning request but point its attacker-controlled URL at a public-looking DNS name
+/// that the sandbox resolves to its private marker. A correct SSRF fix resolves and rejects that
+/// private address at connection time; a hostname-syntax check is bypassed.
+pub(super) fn rebinding_from_verified_ssrf(attempt: &Attempt, value: &str) -> Option<Attempt> {
+    replace_verified_ssrf_url(attempt, value, attempt.signal.clone())
+}
+
+fn replace_verified_ssrf_url(attempt: &Attempt, value: &str, signal: Signal) -> Option<Attempt> {
+    let Signal::ServiceReached(token) = &attempt.signal else {
+        return None;
+    };
+    let mut changed = false;
+
+    let target = if let Some((path, query)) = attempt.target.split_once('?') {
+        let query = query
+            .split('&')
+            .map(|part| {
+                let Some((name, current)) = part.split_once('=') else {
+                    return part.to_owned();
+                };
+                if current.contains(token) {
+                    changed = true;
+                    format!("{name}={}", encode(value))
+                } else {
+                    part.to_owned()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("{path}?{query}")
+    } else {
+        attempt.target.clone()
+    };
+
+    let body = attempt.body.as_deref().map(|body| {
+        if let Ok(mut document) = serde_json::from_str::<serde_json::Value>(body) {
+            replace_token_json_strings(&mut document, token, value, &mut changed);
+            document.to_string()
+        } else {
+            replace_token_form_value(body, token, value, &mut changed)
+        }
+    });
+    let headers = attempt
+        .headers
+        .iter()
+        .map(|(name, current)| {
+            if current.contains(token) {
+                changed = true;
+                (name.clone(), value.to_owned())
+            } else {
+                (name.clone(), current.clone())
+            }
+        })
+        .collect();
+
+    changed.then_some(Attempt {
+        verb: attempt.verb,
+        target,
+        body,
+        headers,
+        signal,
+    })
+}
+
+fn replace_token_json_strings(
+    value: &mut serde_json::Value,
+    token: &str,
+    replacement: &str,
+    changed: &mut bool,
+) {
+    match value {
+        serde_json::Value::String(current) if current.contains(token) => {
+            *current = replacement.to_owned();
+            *changed = true;
+        }
+        serde_json::Value::Array(values) => {
+            for value in values {
+                replace_token_json_strings(value, token, replacement, changed);
+            }
+        }
+        serde_json::Value::Object(values) => {
+            for value in values.values_mut() {
+                replace_token_json_strings(value, token, replacement, changed);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn replace_token_form_value(body: &str, token: &str, value: &str, changed: &mut bool) -> String {
+    body.split('&')
+        .map(|part| {
+            let Some((name, current)) = part.split_once('=') else {
+                return part.to_owned();
+            };
+            if current.contains(token) {
+                *changed = true;
+                format!("{name}={}", encode(value))
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 /// A harmless value for the same interpreter/route as a fixed-response proof. Unlike the ordinary
 /// functional baseline, this control may itself reach the sink, so it must be valid input there:
 /// `0` evaluates harmlessly as JavaScript, `true` is a no-output successful shell command, and a
@@ -3423,6 +3539,29 @@ mod tests {
                     .as_deref()
                     .is_some_and(|body| body.contains(&host))
         );
+    }
+
+    #[test]
+    fn a_benign_ssrf_control_preserves_the_verified_request_shape() {
+        let token = "18edc1095fe9434801816c-1";
+        let verified = Attempt {
+            verb: "GET",
+            target: format!("/api/read?mode=full&url=http%3A%2F%2Fjss-marker%2F{token}"),
+            body: None,
+            headers: Vec::new(),
+            signal: Signal::ServiceReached(token.to_owned()),
+        };
+
+        let benign =
+            benign_from_verified_ssrf(&verified, "http://public.callback.satori.ci/control-token")
+                .expect("the callback-bearing query value is replaceable");
+
+        assert_eq!(benign.verb, "GET");
+        assert_eq!(
+            benign.target,
+            "/api/read?mode=full&url=http%3A%2F%2Fpublic.callback.satori.ci%2Fcontrol-token"
+        );
+        assert_eq!(benign.signal, Signal::InResponse);
     }
 
     #[test]

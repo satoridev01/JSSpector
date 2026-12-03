@@ -277,6 +277,15 @@ impl Target<'_> {
         }
     }
 
+    /// Adversarial SSRF replay through a public-looking name resolving to a private address. Only
+    /// HTTP verification in Docker can provide this isolated DNS control.
+    fn reproduce_ssrf_rebinding(&mut self) -> Option<Outcome> {
+        match self {
+            Self::Http { session, probe } => session.replay_ssrf_rebinding_attempt(probe),
+            Self::ReflectedXss { .. } | Self::Browser { .. } => None,
+        }
+    }
+
     /// What a benign request gets now; for a DOM XSS, checked on the one page load `only` when
     /// given (the one that showed the behavior before any change).
     fn benign(&mut self, only: Option<usize>) -> Option<Benign> {
@@ -1219,6 +1228,23 @@ pub(crate) fn check(
             ));
         }
     }
+    if finding.class == VulnClass::Ssrf
+        && let Some(outcome) = target.reproduce_ssrf_rebinding()
+    {
+        match outcome {
+            Outcome::NotReproduced { .. } => {}
+            Outcome::Verified { how, .. } => {
+                return Err(format!(
+                    "the SSRF change is bypassed by a public-looking hostname resolving to a private address ({how})"
+                ));
+            }
+            Outcome::Skipped { reason } => {
+                return Err(format!(
+                    "the DNS-rebinding control could not run against the changed app: {reason}"
+                ));
+            }
+        }
+    }
     // Prove causality, not merely chronology. Sidecars and the application can carry state from one
     // request to the next: if that state happened to consume or invalidate the exploit, any source
     // edit would appear to fix it. Restore the vulnerable source and require the exact exploit to
@@ -1370,9 +1396,33 @@ fn replaces_shell_with_argument_api(finding: &Finding, original: &str, changed: 
 /// is a valid sink replacement only when the connection itself receives a guarded `lookup` hook.
 /// The dynamic exploit sandwich and public-URL functional control still have to pass.
 fn replaces_ssrf_with_pinned_request(finding: &Finding, original: &str, changed: &str) -> bool {
+    let imports_node_http = changed.contains("require('http')")
+        || changed.contains("require(\"http\")")
+        || changed.contains("require('node:http')")
+        || changed.contains("require(\"node:http\")")
+        || changed.contains("from 'http'")
+        || changed.contains("from \"http\"")
+        || changed.contains("from 'node:http'")
+        || changed.contains("from \"node:http\"");
+    let imports_node_https = changed.contains("require('https')")
+        || changed.contains("require(\"https\")")
+        || changed.contains("require('node:https')")
+        || changed.contains("require(\"node:https\")")
+        || changed.contains("from 'https'")
+        || changed.contains("from \"https\"")
+        || changed.contains("from 'node:https'")
+        || changed.contains("from \"node:https\"");
+    let direct_request = changed.contains("http.request(") || changed.contains("https.request(");
+    // The shipped socket-pinning recipe chooses the protocol first and then calls
+    // `transport.request(...)`. Treat that form as the same safe sink replacement, but only when
+    // both transports come from Node core so an unrelated object's `.request()` cannot bypass the
+    // exact-sink gate.
+    let selected_transport = imports_node_http
+        && imports_node_https
+        && (changed.contains("transport.request(") || changed.contains("client.request("));
     finding.class == VulnClass::Ssrf
         && original.contains("fetch(")
-        && (changed.contains("http.request(") || changed.contains("https.request("))
+        && (direct_request || selected_transport)
         && changed.contains("lookup:")
 }
 
@@ -2411,6 +2461,20 @@ if (await allowed(url)) await fetch(url)\n";
             &f,
             original,
             "const response = await http.request(url)\n"
+        ));
+        assert!(replaces_ssrf_with_pinned_request(
+            &f,
+            original,
+            "const http = require('http');\n\
+             const https = require('https');\n\
+             const transport = target.protocol === 'https:' ? https : http;\n\
+             const response = await transport.request(target, { lookup: safeLookup });\n"
+        ));
+        assert!(!replaces_ssrf_with_pinned_request(
+            &f,
+            original,
+            "const transport = arbitraryClient;\n\
+             const response = await transport.request(target, { lookup: safeLookup });\n"
         ));
     }
 

@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn benign_ssrf_networks_are_public_looking_and_session_unique() {
+    let first = benign_network("session-one");
+    let second = benign_network("session-two");
+    assert!(first.subnet.starts_with("11."), "{}", first.subnet);
+    assert!(first.subnet.ends_with("/29"), "{}", first.subnet);
+    assert!(first.marker_ip.starts_with("11."), "{}", first.marker_ip);
+    assert_ne!(first.name, second.name);
+    assert_ne!(first.subnet, second.subnet);
+}
+
+#[test]
 fn file_read_evidence_names_the_exact_human_readable_canary() {
     let evidence = observed_evidence(
         &Signal::InResponse,
@@ -4200,6 +4211,7 @@ fn base64_is_shell_safe_and_round_trips() {
 /// fast.
 const FIXTURE: &str = r#"
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const url = require('url');
@@ -4249,7 +4261,11 @@ http.createServer((req, res) => {
     return;
   }
   if (u.pathname === '/fetch') {
-    try { http.get((u.query.url || '').toString(), (r) => { r.resume(); res.end('ok'); }).on('error', () => res.end('err')); }
+    try {
+      const target = (u.query.url || '').toString();
+      const client = target.startsWith('https:') ? https : http;
+      client.get(target, (r) => { r.resume(); res.end('ok'); }).on('error', () => res.end('err'));
+    }
     catch (e) { res.end('err'); }
     return;
   }
@@ -4492,6 +4508,7 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
     let false_command = session.exercise(&static_command_output);
     let false_traversal = session.exercise(&static_passwd_output);
     let forged = session.exercise(&ssrf);
+    let benign_ssrf = session.benign_status_and_value(&ssrf);
     session.teardown();
 
     assert!(
@@ -4589,6 +4606,11 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         }
         other => panic!("the SSRF should verify, got {other:?}"),
     }
+    assert_eq!(
+        benign_ssrf,
+        Some((200, true)),
+        "the harmless public-looking URL must complete inside the isolated control network"
+    );
 }
 
 /// An app whose file read sits behind login middleware: accounts are created on `/api/users`,

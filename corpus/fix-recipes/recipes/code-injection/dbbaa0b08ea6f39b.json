@@ -1,0 +1,11 @@
+{
+  "id": "dbbaa0b08ea6f39b",
+  "class": "code-injection",
+  "sink": "eval",
+  "introduces": [],
+  "before": "  const code = username?.substring(2, username.length - 1)\n  try {\n    if (!code) {\n      throw new Error('Username is null')\n    }\n    username = eval(code) // eslint-disable-line no-eval\n  } catch (err) {\n    username = '\\\\' + username\n  }\n} else {\n  username = '\\\\' + username\n  template = template.replace(/_username_/g, username)",
+  "after": "username = '\\\\' + username?.replace(/([#!])\\{/g, '\\\\$1{')\n  template = template.replace(/_username_/g, () => username as string)",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

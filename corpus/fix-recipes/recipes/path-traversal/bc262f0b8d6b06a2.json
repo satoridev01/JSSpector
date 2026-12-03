@@ -1,0 +1,20 @@
+{
+  "id": "bc262f0b8d6b06a2",
+  "class": "path-traversal",
+  "sink": "readFileSync",
+  "introduces": [
+    "$",
+    "downloadDir",
+    "isAbsolute",
+    "realpathSync",
+    "relative",
+    "resolve",
+    "return",
+    "send"
+  ],
+  "before": "const filePath = req.query.path;\nif (!filePath || !fs.existsSync(filePath)) {",
+  "after": "let filePath = req.query.path;\nif (!filePath || typeof filePath !== 'string' || !fs.existsSync(filePath)) {\nconst realRoot = fs.realpathSync(path.resolve(downloadManager.downloadDir));\nfilePath = fs.realpathSync(path.resolve(filePath));\nconst rel = path.relative(realRoot, filePath);\nif (rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {\n  return res.status(404).send('Subtitle file not found');\n}",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

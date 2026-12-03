@@ -41,6 +41,8 @@ RECIPE_ACTIONS = frozenset({"promote", "candidate", "negative_guard", "none"})
 AGENT_NAMES = frozenset({"adversarial_reviewer"})
 CIA_IMPACTS = frozenset({"confidentiality", "integrity", "availability"})
 MAX_EMBEDDED_EVIDENCE_CHARS = 1_000_000
+MAX_SOURCE_CONTEXT_BYTES = 200_000
+SOURCE_CONTEXT_RADIUS_LINES = 120
 
 # Authentication for Claude is the only long-lived capability inherited by the reviewer.  Every
 # operational credential (Satori, GitHub, Docker, clouds and package registries) is intentionally
@@ -90,6 +92,146 @@ def _is_sha256(value: Any) -> bool:
         and len(value) == 64
         and all(character in "0123456789abcdef" for character in value)
     )
+
+
+def _positive_line(value: Any) -> int | None:
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0
+        else None
+    )
+
+
+def _source_locations(
+    finding: Mapping[str, Any],
+) -> list[tuple[str, tuple[str, ...], tuple[int, ...]]]:
+    """Return unique finding/fix/sink paths and their relevant lines in review order."""
+
+    locations: dict[str, dict[str, set[Any]]] = {}
+
+    def add(path: Any, role: str, line: Any = None) -> None:
+        if not isinstance(path, str) or not path.strip():
+            return
+        entry = locations.setdefault(path, {"roles": set(), "lines": set()})
+        entry["roles"].add(role)
+        parsed_line = _positive_line(line)
+        if parsed_line is not None:
+            entry["lines"].add(parsed_line)
+
+    finding_file = finding.get("file")
+    source = finding.get("source")
+    source_line = source.get("line") if isinstance(source, Mapping) else None
+    add(finding_file, "finding", source_line)
+
+    fix = finding.get("fix")
+    if isinstance(fix, Mapping):
+        add(fix.get("file"), "fix")
+
+    sink = finding.get("sink")
+    if isinstance(sink, Mapping):
+        add(sink.get("file") or finding_file, "sink", sink.get("line"))
+
+    return [
+        (
+            path,
+            tuple(sorted(entry["roles"])),
+            tuple(sorted(entry["lines"])),
+        )
+        for path, entry in locations.items()
+    ]
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _bounded_source_contexts(
+    subject: Path, finding: Mapping[str, Any]
+) -> tuple[list[dict[str, Any]], list[dict[str, str]]]:
+    """Read bounded source evidence without allowing a finding path to escape its checkout."""
+
+    subject = subject.resolve()
+    contexts: list[dict[str, Any]] = []
+    omissions: list[dict[str, str]] = []
+    for relative, roles, relevant_lines in _source_locations(finding):
+        candidate_path = Path(relative)
+        if candidate_path.is_absolute() or ".." in candidate_path.parts:
+            omissions.append({"file": relative, "reason": "unsafe-path"})
+            continue
+        candidate = (subject / candidate_path).resolve()
+        try:
+            candidate.relative_to(subject)
+        except ValueError:
+            omissions.append({"file": relative, "reason": "outside-checkout"})
+            continue
+        if not candidate.is_file():
+            omissions.append({"file": relative, "reason": "not-a-regular-file"})
+            continue
+
+        size = candidate.stat().st_size
+        source_sha256 = _file_sha256(candidate)
+        if size <= MAX_SOURCE_CONTEXT_BYTES:
+            content = candidate.read_text(encoding="utf-8", errors="replace")
+            contexts.append(
+                {
+                    "file": relative,
+                    "roles": list(roles),
+                    "relevant_lines": list(relevant_lines),
+                    "complete": True,
+                    "first_line": 1,
+                    "last_line": max(1, len(content.splitlines())),
+                    "size_bytes": size,
+                    "source_sha256": source_sha256,
+                    "content": content,
+                }
+            )
+            continue
+
+        if relevant_lines:
+            first_line = max(1, min(relevant_lines) - SOURCE_CONTEXT_RADIUS_LINES)
+            last_line = max(relevant_lines) + SOURCE_CONTEXT_RADIUS_LINES
+        else:
+            first_line = 1
+            last_line = SOURCE_CONTEXT_RADIUS_LINES * 2 + 1
+        excerpt: list[str] = []
+        excerpt_bytes = 0
+        actual_last = first_line - 1
+        with candidate.open("r", encoding="utf-8", errors="replace") as stream:
+            for number, line in enumerate(stream, 1):
+                if number < first_line:
+                    continue
+                if number > last_line:
+                    break
+                encoded = line.encode("utf-8")
+                remaining = MAX_SOURCE_CONTEXT_BYTES - excerpt_bytes
+                if remaining <= 0:
+                    break
+                if len(encoded) > remaining:
+                    line = encoded[:remaining].decode("utf-8", errors="ignore")
+                    encoded = line.encode("utf-8")
+                excerpt.append(line)
+                excerpt_bytes += len(encoded)
+                actual_last = number
+                if excerpt_bytes >= MAX_SOURCE_CONTEXT_BYTES:
+                    break
+        contexts.append(
+            {
+                "file": relative,
+                "roles": list(roles),
+                "relevant_lines": list(relevant_lines),
+                "complete": False,
+                "first_line": first_line,
+                "last_line": actual_last,
+                "size_bytes": size,
+                "source_sha256": source_sha256,
+                "content": "".join(excerpt),
+            }
+        )
+    return contexts, omissions
 
 
 def _write_new(path: Path, content: str, *, mode: int = 0o400) -> None:
@@ -423,6 +565,11 @@ socket or files outside the staged evidence/subject contract. The session is rea
 request broader permissions or attempt to mutate the checkout.
 
 Rules:
+- `source_contexts` contains controller-read source from the pinned checkout. Use it with the exact
+  fix diff to assess whether the change addresses the vulnerable behavior without breaking the
+  surrounding handler. A context with `complete=false` is only a bounded line excerpt, not proof
+  that omitted code is absent. `source_context_omissions` records files the controller safely
+  refused or could not read; treat missing necessary context as an operational limitation.
 - A real finding needs attacker control, the planned sink, causal evidence and CIA impact.
 - Controller evidence is sufficient dynamic reproduction only when the same request records all of:
   attacker-controlled input, a concrete CIA-impact oracle, the exact planned-sink runtime marker,
@@ -514,6 +661,9 @@ def prepare_review_bundle(
     fix_diff_sha256 = (
         _text_sha256(fix_diff) if isinstance(fix_diff, str) and fix_diff else None
     )
+    source_contexts, source_context_omissions = _bounded_source_contexts(
+        subject, selected
+    )
     evidence_value = {
         "schema_version": 1,
         "policy": POLICY,
@@ -527,6 +677,8 @@ def prepare_review_bundle(
         "exploit_recipe_stage": (
             dict(exploit_recipe_stage) if exploit_recipe_stage is not None else None
         ),
+        "source_contexts": source_contexts,
+        "source_context_omissions": source_context_omissions,
         "report": filtered_report,
     }
     # The digest binds the verdict and receipt to this exact evidence.  The controller records it

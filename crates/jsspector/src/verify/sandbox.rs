@@ -317,6 +317,40 @@ struct McpCalls {
     first_rejection: Option<String>,
 }
 
+/// A second, still-internal Docker network used only for the legitimate SSRF control. Its address
+/// is drawn from a globally routable-looking range, so a correct private-address guard permits it,
+/// but `--internal` keeps every byte inside Docker. The marker is reachable there under a TLS name
+/// covered by the verifier's throwaway certificate.
+#[derive(Debug, Clone)]
+struct BenignNetwork {
+    name: String,
+    subnet: String,
+    marker_ip: String,
+}
+
+const BENIGN_SSRF_HOST: &str = "public.callback.satori.ci";
+const BENIGN_SSRF_URL: &str = "https://public.callback.satori.ci/";
+
+/// Gives each concurrent session its own tiny public-looking subnet. FNV-1a is sufficient here:
+/// this is namespace allocation, not a security boundary, and the full session id remains in the
+/// Docker network name. With 2,097,152 possible /29s and at most a few dozen live sessions, overlap
+/// is vanishingly unlikely; Docker still rejects an overlap rather than joining two sessions.
+fn benign_network(id: &str) -> BenignNetwork {
+    let mut hash = 0x811c_9dc5_u32;
+    for byte in id.bytes() {
+        hash ^= u32::from(byte);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let second = (hash >> 24) & 0xff;
+    let third = (hash >> 16) & 0xff;
+    let fourth = ((hash >> 11) & 0x1f) * 8;
+    BenignNetwork {
+        name: format!("jss-verify-public-{id}"),
+        subnet: format!("11.{second}.{third}.{fourth}/29"),
+        marker_ip: format!("11.{second}.{third}.{}", fourth + 2),
+    }
+}
+
 /// A built image, a private network, a marker service and a running app — launched fresh for one
 /// finding's own attempts, never shared with another finding's (see `acquire_http_session`, which
 /// tears down and relaunches rather than reusing a live session across findings, even on the same
@@ -325,6 +359,7 @@ pub struct Session {
     runtime: Runtime,
     tag: String,
     network: String,
+    benign_network: Option<BenignNetwork>,
     app: String,
     /// Docker runtime: the browser container a reflected XSS is loaded in, on the app's private
     /// network, started on the first reflected-XSS probe.
@@ -734,6 +769,7 @@ impl Session {
             .with_marker_host(Some(payload::MARKER_HOST.to_owned()));
         let tag = format!("jsspector-verify:{id}");
         let network = format!("jss-verify-net-{id}");
+        let benign_network = benign_network(&id);
         let app = format!("jss-verify-app-{id}");
         let marker = format!("jss-verify-marker-{id}");
         let port = 3000;
@@ -831,6 +867,19 @@ impl Session {
         // An internal network: DNS between its members, no route to the internet.
         docker(&["network", "create", "--internal", &network])
             .map_err(|e| format!("could not create the private network: {e}"))?;
+        if let Err(error) = docker(&[
+            "network",
+            "create",
+            "--internal",
+            "--subnet",
+            &benign_network.subnet,
+            &benign_network.name,
+        ]) {
+            let _ = docker(&["network", "rm", &network]);
+            return Err(format!(
+                "could not create the isolated public-control network: {error}"
+            ));
+        }
 
         // An app that drops root at startup needs a matching runtime user and the uid/gid/port
         // variables its deployment supplies; discover them from its own source so the privilege drop
@@ -879,6 +928,7 @@ impl Session {
             runtime: Runtime::Docker,
             tag,
             network,
+            benign_network: Some(benign_network),
             app,
             marker,
             db,
@@ -1178,6 +1228,7 @@ impl Session {
             },
             tag: String::new(),
             network: String::new(),
+            benign_network: None,
             app: format!("jss-local-app-{id}"),
             marker: String::new(),
             db: needs_db.then(|| "local-mongo".to_owned()),
@@ -1805,6 +1856,23 @@ impl Session {
         ]);
         let marker_args: Vec<&str> = marker_args.iter().map(String::as_str).collect();
         docker(&marker_args).map_err(|e| format!("could not start the marker service: {e}"))?;
+        if let Some(network) = &self.benign_network
+            && let Err(error) = docker(&[
+                "network",
+                "connect",
+                "--alias",
+                BENIGN_SSRF_HOST,
+                "--ip",
+                &network.marker_ip,
+                &network.name,
+                &self.marker,
+            ])
+        {
+            remove_container(&self.marker);
+            return Err(format!(
+                "could not connect the marker to the isolated public-control network: {error}"
+            ));
+        }
 
         if self.db.is_some() {
             self.start_db()?;
@@ -2062,6 +2130,14 @@ impl Session {
         }
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         docker(&args).map_err(|e| format!("could not start the app: {e}"))?;
+        if let Some(network) = &self.benign_network
+            && let Err(error) = docker(&["network", "connect", &network.name, &self.app])
+        {
+            remove_container(&self.app);
+            return Err(format!(
+                "could not connect the app to the isolated public-control network: {error}"
+            ));
+        }
         Ok(())
     }
 
@@ -2646,23 +2722,47 @@ impl Session {
         if let Some(write) = &probe.stored_write {
             return self.stored_benign_status(probe, write);
         }
-        // A fixed-upstream SSRF route can legitimately answer 4xx/5xx for a generic public URL
-        // even though it still reached its intended outbound client. Observe the exact sink around
-        // this control request: for an error response, that hit is the functional behavior a fix
-        // must preserve, and prevents a block-everything patch from passing on status alone.
+        // A fixed-upstream SSRF route can legitimately answer 4xx/5xx even though it still reached
+        // its intended outbound client. In Docker, send a per-session token to a public-looking IP
+        // on the second internal network and require that exact hit. Local verification cannot
+        // provide that network, so it retains the exact-sink observation as a weaker fallback.
         let marker_before =
             (probe.class == jss_core::VulnClass::Ssrf).then(|| self.begin_sink_observation());
-        let status = self
-            .fetch_meta(&payload::benign(probe))
-            .and_then(|(_, status, _)| status)?;
+        let isolated_token = (probe.class == jss_core::VulnClass::Ssrf
+            && self.benign_network.is_some())
+        .then(|| self.canary.service_token(u32::MAX));
+        let isolated_before = isolated_token
+            .as_deref()
+            .map(|token| marker_hit_count(&self.tail_logs(&self.marker), token));
+        let benign = if let Some(token) = &isolated_token {
+            payload::benign_with_value(probe, &format!("{BENIGN_SSRF_URL}{token}"))
+        } else {
+            payload::benign(probe)
+        };
+        let status = self.fetch_meta(&benign).and_then(|(_, status, _)| status)?;
         if let Some(marker_before) = marker_before {
             self.finish_sink_observation(marker_before);
         }
+        let isolated_reached =
+            isolated_token
+                .as_deref()
+                .zip(isolated_before)
+                .is_some_and(|(token, before)| {
+                    for _ in 0..20 {
+                        if marker_hit_count(&self.tail_logs(&self.marker), token) > before {
+                            return true;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    false
+                });
         // A socket.io event the handler never acks (204) shows no behavior a change could keep or
         // break, so it gives no control at all, the same as a route that answers nothing.
         (!(probe.method == Method::Socket && status == 204)).then_some((
             status,
-            probe.class == jss_core::VulnClass::Ssrf && status >= 500 && self.last_sink_hit.get(),
+            probe.class == jss_core::VulnClass::Ssrf
+                && (isolated_reached
+                    || (self.benign_network.is_none() && self.last_sink_hit.get())),
         ))
     }
 
@@ -5373,6 +5473,9 @@ impl Session {
                 }
                 for (container, _) in &self.sql {
                     remove_container(container);
+                }
+                if let Some(network) = &self.benign_network {
+                    let _ = docker(&["network", "rm", &network.name]);
                 }
                 let _ = docker(&["network", "rm", &self.network]);
                 let _ = docker(&["rmi", "-f", &self.tag]);

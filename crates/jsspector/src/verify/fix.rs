@@ -530,10 +530,10 @@ impl Search {
                 reason: reason.to_owned(),
             };
         };
-        if finding.class == VulnClass::Ssrf && benign.status >= 500 && benign.shows.is_none() {
+        if finding.class == VulnClass::Ssrf && benign.shows.is_none() {
             return FixOutcome::Unsupported {
                 reason: format!(
-                    "the SSRF route's harmless public-URL control returned HTTP {} without reaching the planned outbound sink, so it does not prove legitimate proxy behavior",
+                    "the SSRF route's harmless public-URL control returned HTTP {} without proving a completed outbound request, so it does not prove legitimate proxy behavior",
                     benign.status
                 ),
             };

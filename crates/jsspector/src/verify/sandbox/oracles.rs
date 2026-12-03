@@ -780,7 +780,7 @@ impl Session {
     /// already
     /// validated filesystem-safe by the planner; the token is alphanumeric. The write stays inside the
     /// isolated container, and the proof is the token name surfacing, nothing weaker.
-    pub(super) fn plant_listing_canary(&self, subdir: &str, nonce: u32) {
+    pub(super) fn plant_listing_canary(&self, subdir: &str, nonce: u32) -> Result<(), String> {
         let base = self.canary.planted_dir();
         let dir = if subdir.is_empty() {
             base
@@ -789,7 +789,75 @@ impl Session {
         };
         let entry = format!("{dir}/{}", self.canary.listing_token(nonce));
         let script = format!("mkdir -p '{entry}'");
-        let _ = self.exec(&self.app, &["sh", "-c", &script]);
+        let output = self
+            .exec(&self.app, &["sh", "-c", &script])
+            .map_err(|error| {
+                format!("could not plant the directory-listing replay fixture: {error}")
+            })?;
+        if !output.status.success() || !self.file_exists(&entry) {
+            return Err(format!(
+                "the directory-listing replay fixture was not created at `{entry}`"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Restores the exact crafted file used by a retained read differential. The effective path is
+    /// produced only by `payload::read_oracle`; still keep an explicit allowlist here because it is
+    /// interpolated into a shell command in the isolated runtime.
+    pub(super) fn plant_read_fixture(&self, effective_path: &str) -> Result<(), String> {
+        let planted_files = self.canary.planted_files();
+        let image = self.canary.planted_image_file();
+        let planted_dir = self.canary.planted_dir();
+        let allowed_file = planted_files.iter().any(|path| path == effective_path);
+        let allowed_image = effective_path == image;
+        let allowed_suffix = effective_path
+            .strip_prefix(&format!("{planted_dir}/"))
+            .is_some_and(|suffix| {
+                !suffix.is_empty()
+                    && suffix.len() <= 256
+                    && suffix.split('/').all(|part| {
+                        !part.is_empty()
+                            && part != "."
+                            && part != ".."
+                            && part.bytes().all(|byte| {
+                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
+                            })
+                    })
+            });
+        if !allowed_file && !allowed_image && !allowed_suffix {
+            return Err(format!(
+                "refusing to plant an unexpected read-oracle fixture `{effective_path}`"
+            ));
+        }
+
+        let parent = std::path::Path::new(effective_path)
+            .parent()
+            .and_then(std::path::Path::to_str)
+            .ok_or_else(|| format!("the read-oracle fixture has no parent: `{effective_path}`"))?;
+        let bytes = if allowed_image {
+            payload::PLANTED_IMAGE_PNG.to_vec()
+        } else if allowed_suffix {
+            self.canary.planted_dir_document().into_bytes()
+        } else {
+            self.canary.planted_json_string().into_bytes()
+        };
+        let encoded = base64(&bytes);
+        let script = format!(
+            "mkdir -p '{}' && echo {encoded} | base64 -d > '{}'",
+            parent, effective_path
+        );
+        let output = self
+            .exec(&self.app, &["sh", "-c", &script])
+            .map_err(|error| {
+                format!("could not plant the retained read-oracle fixture: {error}")
+            })?;
+        if !output.status.success() || !self.file_exists(effective_path) {
+            return Err(format!(
+                "the retained read-oracle fixture was not created at `{effective_path}`"
+            ));
+        }
+        Ok(())
     }
 
     /// Confirms a table-identifier SQL injection by a response differential: the tainted identifier is

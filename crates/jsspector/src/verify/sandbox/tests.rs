@@ -5380,6 +5380,114 @@ http.createServer((req, res) => {
 }).listen(process.env.PORT || 3000, '0.0.0.0');
 "#;
 
+const LISTING_FIXTURE: &str = r#"const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const url = require('url');
+const FILES = path.join(__dirname, 'files');
+fs.mkdirSync(FILES, { recursive: true });
+http.createServer((req, res) => {
+  const u = url.parse(req.url, true);
+  if (u.pathname === '/list') {
+    const name = (u.query.name || '').toString();
+    const filepath = path.join(FILES, name);
+    try { res.end(JSON.stringify(fs.readdirSync(filepath))); }
+    catch (e) { res.statusCode = 404; res.end('missing'); }
+    return;
+  }
+  res.statusCode = 404;
+  res.end('x');
+}).listen(process.env.PORT || 3000, '0.0.0.0');
+"#;
+
+#[test]
+fn exact_listing_replay_replants_a_consumed_fixture() {
+    use super::super::plan::{Entry, Method, Probe};
+    use jss_core::VulnClass;
+
+    if !available() {
+        eprintln!("listing replay end-to-end: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"listing-fixture","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    write(dir.path(), "server.js", LISTING_FIXTURE);
+    let probe = Probe {
+        method: Method::Get,
+        path: "/list".to_owned(),
+        entry: Entry::Query("name".to_owned()),
+        class: VulnClass::PathTraversal,
+        siblings: Vec::new(),
+        gate_paths: Vec::new(),
+        url_query_params: Vec::new(),
+        read_suffix: None,
+        read_filename_suffix: None,
+        envelope: None,
+        doc_envelope: None,
+        lists_dir: true,
+        removes: false,
+        removes_dir: false,
+        creates: false,
+        archive_upload: false,
+        appended_param: None,
+        path_fillers: Vec::new(),
+        body_requires: Vec::new(),
+        body_object: false,
+        body_query_override: None,
+        sql: None,
+        sql_value: None,
+        array_element: false,
+        appended_fields: Vec::new(),
+        removed_child_marker: None,
+        proto_pollution: None,
+        alt_paths: Vec::new(),
+        auth: None,
+        multipart: None,
+        cmd_quote: None,
+        cmd_dir_segment: false,
+        nosql_lookup: false,
+        nosql_inserts_before_sink: false,
+        nosql_mutates: false,
+        decode_base64: None,
+        allow_tokens: Vec::new(),
+        stored_write: None,
+        query_dispatch: Vec::new(),
+        text_wrap: None,
+        mcp: None,
+        element_body: None,
+    };
+
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    let outcome = session.exercise(&probe);
+    assert!(
+        matches!(outcome, Outcome::Verified { .. }),
+        "the unconfined listing should verify first, got {outcome:?}"
+    );
+    assert!(
+        session.last_verified_attempt.borrow().is_some(),
+        "the exact winning listing request must be retained"
+    );
+    let planted_dir = session.canary.planted_dir();
+    let removed = session
+        .exec(
+            &session.app,
+            &["sh", "-c", &format!("rm -rf '{planted_dir}'")],
+        )
+        .expect("the disposable listing fixture should be removable");
+    assert!(removed.status.success());
+    assert!(!session.file_exists(&planted_dir));
+
+    let replay = session.replay_verified_attempt(&probe);
+    assert!(
+        matches!(replay, Outcome::Verified { .. }),
+        "the retained listing replay should restore its verifier fixture, got {replay:?}"
+    );
+}
+
 #[test]
 fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
     use super::super::fix::{self, Candidate, FixOptions, FixOutcome};

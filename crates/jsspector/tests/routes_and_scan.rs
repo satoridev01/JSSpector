@@ -338,6 +338,38 @@ fn versioned_dynamic_mounts_link_anonymous_default_routers_and_class_instances()
 }
 
 #[test]
+fn commonjs_exported_class_instances_link_controller_methods_to_routes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "app.js",
+        "const express = require('express');\n\
+         const controller = require('./controller');\n\
+         express().post('/disease-detect', controller.detect);\n",
+    );
+    write(
+        root,
+        "controller.js",
+        "const axios = require('axios');\n\
+         class Controller {\n\
+           async detect(req, res) { return axios.get(req.body.imageUrl); }\n\
+         }\n\
+         module.exports = new Controller();\n",
+    );
+
+    let report = run(&["scan", "--json", root.to_str().unwrap()]);
+    let finding = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|finding| finding["class"] == "ssrf")
+        .expect("the CommonJS class-instance handler should be linked");
+    assert_eq!(finding["entry"], "POST /disease-detect");
+    assert_eq!(finding["function"], "Controller.detect");
+}
+
+#[test]
 fn an_inline_handler_on_a_prefixed_router_links_to_its_route() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

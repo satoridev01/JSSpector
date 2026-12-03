@@ -2700,6 +2700,36 @@ fn a_coarse_query_forwarded_across_a_call_resolves_the_field_by_name() {
 }
 
 #[test]
+fn a_parenthesized_coarse_query_fallback_resolves_the_field_after_the_group() {
+    let source = "module.exports = async function imageHandler(req, res) {\n\
+            const target = isSafePublicUrl((req.query || {}).url);\n\
+            return fetchWithTimeout(target.href);\n\
+        };";
+    let mut f = finding(
+        VulnClass::Ssrf,
+        Auth::NoneDetected,
+        Some("GET /api/image"),
+        "req.query",
+    );
+    f.sink.api = "fetch".to_owned();
+    f.sink.arg = "url".to_owned();
+    f.source.line = 2;
+    f.trace = vec![TraceStep {
+        file: None,
+        line: 2,
+        col: 1,
+        note: "assigned to `target`".to_owned(),
+    }];
+    let probe = Probe::from_finding_with_source(&f, Some(source)).unwrap();
+    assert_eq!(probe.entry, Entry::Query("url".to_owned()));
+
+    let nullish = source.replace("req.query || {}", "request.query ?? {}");
+    f.source.expr = "request.query".to_owned();
+    let probe = Probe::from_finding_with_source(&f, Some(&nullish)).unwrap();
+    assert_eq!(probe.entry, Entry::Query("url".to_owned()));
+}
+
+#[test]
 fn sibling_routes_of_the_same_handler_are_recovered_from_the_route_source() {
     // One controller method mounted on several paths: the literals are every registered path, and
     // the siblings are the full paths of all but the live one, sharing its mount prefix.

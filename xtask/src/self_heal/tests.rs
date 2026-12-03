@@ -844,6 +844,38 @@ fn replace_flag_value_changes_only_the_value_after_the_flag() {
 }
 
 #[test]
+fn controller_timeout_preserves_the_full_fix_budget() {
+    assert_eq!(
+        dynamic_scan_timeout(false, Duration::from_secs(1200)),
+        Duration::from_secs(2400)
+    );
+    assert_eq!(
+        dynamic_scan_timeout(true, Duration::from_secs(1200)),
+        Duration::from_secs(1800)
+    );
+}
+
+#[test]
+fn dynamic_summary_records_orchestrated_recovery_even_without_a_fix() {
+    let report = json!({
+        "findings": [{
+            "fingerprint": "finding-1",
+            "fix": {
+                "outcome": "unproven",
+                "rejected": [{
+                    "strategy": "llm-orchestrated",
+                    "reason": "the exploit still reproduces"
+                }]
+            }
+        }]
+    });
+
+    let summary = summarize_dynamic(&report, "finding-1");
+    assert!(summary.fix_orchestrated_attempted);
+    assert!(!summary.fix_proven);
+}
+
+#[test]
 fn repository_selection_accepts_head_full_revision_and_prefix() {
     let case = case();
     assert!(repository_selection_matches("OWNER/REPO", &case));

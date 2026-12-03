@@ -86,6 +86,7 @@ struct Evaluation {
     fix_proven: bool,
     fix_outcome: Option<String>,
     fix_strategy: Option<String>,
+    fix_orchestrated_attempted: bool,
     peer_review_decision: Option<String>,
     peer_review_error: Option<String>,
     review_verdict: Option<PathBuf>,
@@ -103,6 +104,7 @@ struct DynamicSummary {
     fix_outcome: Option<String>,
     fix_strategy: Option<String>,
     fix_proven: bool,
+    fix_orchestrated_attempted: bool,
     outcome: String,
 }
 
@@ -121,6 +123,7 @@ struct AuditRecord {
     fix_proven: bool,
     fix_outcome: Option<String>,
     fix_strategy: Option<String>,
+    fix_orchestrated_attempted: bool,
     peer_review_decision: Option<String>,
     peer_review_error: Option<String>,
     review_verdict: Option<String>,
@@ -1225,6 +1228,7 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                                 fix_proven: evaluation.fix_proven,
                                 fix_outcome: evaluation.fix_outcome,
                                 fix_strategy: evaluation.fix_strategy,
+                                fix_orchestrated_attempted: evaluation.fix_orchestrated_attempted,
                                 peer_review_decision: evaluation.peer_review_decision,
                                 peer_review_error: evaluation.peer_review_error,
                                 review_verdict: evaluation
@@ -1262,6 +1266,7 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                                 fix_proven: false,
                                 fix_outcome: None,
                                 fix_strategy: None,
+                                fix_orchestrated_attempted: false,
                                 peer_review_decision: None,
                                 peer_review_error: None,
                                 review_verdict: None,
@@ -1329,7 +1334,21 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
             .count()
     };
     let recipe_fixes = fix_strategy_count("replay");
-    let llm_fixes = fix_strategy_count("llm");
+    let llm_fixes = records
+        .iter()
+        .filter(|record| {
+            record
+                .fix_strategy
+                .as_deref()
+                .is_some_and(|strategy| strategy.starts_with("llm"))
+        })
+        .count();
+    let normal_llm_fixes = fix_strategy_count("llm");
+    let orchestrated_fixes = fix_strategy_count("llm-orchestrated");
+    let orchestrated_attempted = records
+        .iter()
+        .filter(|record| record.fix_orchestrated_attempted)
+        .count();
     let exploit_recipes_staged = records
         .iter()
         .filter(|record| record.exploit_stage.is_some())
@@ -1418,6 +1437,10 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         "fix_rate": ratio(fix_proven, verified),
         "recipe_fixes": recipe_fixes,
         "llm_fixes": llm_fixes,
+        "normal_llm_fixes": normal_llm_fixes,
+        "orchestrated_attempted": orchestrated_attempted,
+        "orchestrated_fixes": orchestrated_fixes,
+        "orchestrated_fix_rate": ratio(orchestrated_fixes, orchestrated_attempted),
         "fix_recipes_staged": fix_recipes_staged,
         "peer_reviewed": peer_reviewed,
         "peer_approved": peer_approved,
@@ -1441,6 +1464,7 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
             "fixes_enabled": !options.no_fix,
             "fix_attempts": if options.no_fix { 0 } else { options.fix_attempts },
             "fix_timeout_s": options.fix_timeout.as_secs(),
+            "fix_orchestrated_timeout_s": if options.no_fix { 0 } else { 600 },
             "fix_model": options.fix_model,
             "learn_fixes": options.learn_fixes,
             "stage_recipes": options.stage_recipes,
@@ -1928,6 +1952,15 @@ fn summarize_dynamic(dynamic: &Value, fingerprint: &str) -> DynamicSummary {
         .and_then(|value| value.get("strategy"))
         .and_then(Value::as_str)
         .map(str::to_owned);
+    let fix_orchestrated_attempted = fix_strategy.as_deref() == Some("llm-orchestrated")
+        || fix
+            .and_then(|value| value.get("rejected"))
+            .and_then(Value::as_array)
+            .is_some_and(|rejected| {
+                rejected
+                    .iter()
+                    .any(|attempt| at(attempt, &["strategy"]).as_str() == Some("llm-orchestrated"))
+            });
     let fix_proven = verified
         && fix_outcome.as_deref() == Some("proven")
         && fix
@@ -1940,6 +1973,7 @@ fn summarize_dynamic(dynamic: &Value, fingerprint: &str) -> DynamicSummary {
         fix_outcome,
         fix_strategy,
         fix_proven,
+        fix_orchestrated_attempted,
         outcome,
     }
 }
@@ -1993,6 +2027,19 @@ fn archive_directory(source: &Path, destination: &Path) -> Result<()> {
     })
 }
 
+fn dynamic_scan_timeout(no_fix: bool, fix_timeout: Duration) -> Duration {
+    if no_fix {
+        Duration::from_secs(1800)
+    } else {
+        // The scanner's fix budget starts only after build/start and exploitation. Keep the
+        // controller outside that budget so increasing --fix-timeout actually grants the model
+        // the requested time instead of being cut off by a shorter wrapper deadline.
+        // Ten minutes for orchestrated recovery plus ten minutes for build/start/exploitation and
+        // report finalization around the scanner-owned fixing phases.
+        fix_timeout.saturating_add(Duration::from_secs(1200))
+    }
+}
+
 fn evaluate(
     options: &Options,
     source: &Path,
@@ -2043,6 +2090,7 @@ fn evaluate(
                 fix_proven: false,
                 fix_outcome: None,
                 fix_strategy: None,
+                fix_orchestrated_attempted: false,
                 peer_review_decision: None,
                 peer_review_error: None,
                 review_verdict: None,
@@ -2063,6 +2111,7 @@ fn evaluate(
                 fix_proven: false,
                 fix_outcome: None,
                 fix_strategy: None,
+                fix_orchestrated_attempted: false,
                 peer_review_decision: None,
                 peer_review_error: None,
                 review_verdict: None,
@@ -2090,6 +2139,8 @@ fn evaluate(
             options.fix_attempts.to_string(),
             "--fix-timeout".to_owned(),
             options.fix_timeout.as_secs().to_string(),
+            "--fix-orchestrated-timeout".to_owned(),
+            "600".to_owned(),
             "--fix-model".to_owned(),
             options.fix_model.clone(),
         ]);
@@ -2130,12 +2181,13 @@ fn evaluate(
         target,
         &dynamic_report,
         std::slice::from_ref(&fingerprint),
-        Duration::from_secs(1800),
+        dynamic_scan_timeout(options.no_fix, options.fix_timeout),
         &dynamic_flags,
         &dynamic_environment,
     )?;
     let dynamic: Value = read_json(&dynamic_report)?;
     let mut summary = summarize_dynamic(&dynamic, &fingerprint);
+    let mut fix_orchestrated_attempted = summary.fix_orchestrated_attempted;
     let reason = if summary.verified {
         "structured dynamic proof captured".to_owned()
     } else {
@@ -2203,6 +2255,7 @@ fn evaluate(
 
         let retry_report = case_dir.join("dynamic-peer-retry.json");
         let mut retry_flags = dynamic_flags.clone();
+        let retry_fix_timeout = options.fix_timeout.min(Duration::from_secs(600));
         replace_flag_value(
             &mut retry_flags,
             "--fix-attempts",
@@ -2211,11 +2264,7 @@ fn evaluate(
         replace_flag_value(
             &mut retry_flags,
             "--fix-timeout",
-            options
-                .fix_timeout
-                .min(Duration::from_secs(600))
-                .as_secs()
-                .to_string(),
+            retry_fix_timeout.as_secs().to_string(),
         );
         let mut retry_environment = dynamic_environment.clone();
         if let Some((_, directory)) = retry_environment
@@ -2235,7 +2284,7 @@ fn evaluate(
             target,
             &retry_report,
             std::slice::from_ref(&fingerprint),
-            Duration::from_secs(1200),
+            retry_fix_timeout.saturating_add(Duration::from_secs(1200)),
             &retry_flags,
             &retry_environment,
         ) {
@@ -2251,6 +2300,7 @@ fn evaluate(
         if retry_succeeded {
             let retry_dynamic: Value = read_json(&retry_report)?;
             let retry_summary = summarize_dynamic(&retry_dynamic, &fingerprint);
+            fix_orchestrated_attempted |= retry_summary.fix_orchestrated_attempted;
             if retry_summary.verified {
                 summary = retry_summary;
                 dynamic_report = retry_report;
@@ -2302,6 +2352,7 @@ fn evaluate(
         fix_proven: summary.fix_proven,
         fix_outcome: summary.fix_outcome,
         fix_strategy: summary.fix_strategy,
+        fix_orchestrated_attempted,
         peer_review_decision,
         peer_review_error,
         review_verdict,

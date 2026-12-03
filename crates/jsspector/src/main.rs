@@ -228,6 +228,12 @@ struct ScanArgs {
     /// Time budget in seconds to prove a fix for one finding [default: 1200].
     #[arg(long, value_name = "SECONDS", requires = "verify")]
     fix_timeout: Option<u64>,
+    /// Extra seconds for orchestrated recovery after ordinary fix candidates fail [default: 600].
+    #[arg(long, value_name = "SECONDS", requires = "verify")]
+    fix_orchestrated_timeout: Option<u64>,
+    /// Orchestrated recovery candidates per verified finding [default: 3].
+    #[arg(long, value_name = "N", requires = "verify")]
+    fix_orchestrated_attempts: Option<usize>,
     /// Model for the LLM fix fallback [default: the `claude` CLI's own].
     #[arg(long, value_name = "MODEL", requires = "verify")]
     fix_model: Option<String>,
@@ -424,6 +430,9 @@ struct OnlineArgs {
     /// Maximum seconds spent proving a fix after exploitation succeeds.
     #[arg(long, default_value_t = 1200)]
     fix_timeout: usize,
+    /// Additional seconds for orchestrated recovery after ordinary fixing fails.
+    #[arg(long, default_value_t = 600)]
+    fix_orchestrated_timeout: usize,
     /// Maximum seconds for the adversarial Opus gate after exploitation and fixing.
     #[arg(long, default_value_t = 600)]
     peer_review_timeout: usize,
@@ -1306,6 +1315,7 @@ mod repository_input_tests {
         assert_eq!(args.verify_timeout, 900);
         assert_eq!(args.verify_extended_timeout, 1800);
         assert_eq!(args.fix_timeout, 1200);
+        assert_eq!(args.fix_orchestrated_timeout, 600);
         assert_eq!(args.peer_review_timeout, 600);
         assert_eq!(args.parallel_peer_review, 1);
         assert_eq!(args.peer_review_model, "claude-opus-5-5");
@@ -2318,6 +2328,8 @@ fn online_arguments(args: &OnlineArgs, scanner: &Path) -> Vec<OsString> {
             OsString::from("1"),
             OsString::from("--fix-timeout"),
             OsString::from(args.fix_timeout.to_string()),
+            OsString::from("--fix-orchestrated-timeout"),
+            OsString::from(args.fix_orchestrated_timeout.to_string()),
             OsString::from("--fix-model"),
             OsString::from("claude-sonnet-5-5"),
         ]);
@@ -2684,6 +2696,13 @@ fn scan(args: &ScanArgs) -> ExitCode {
                 timeout: args
                     .fix_timeout
                     .map_or(defaults.timeout, std::time::Duration::from_secs),
+                orchestrated_timeout: args.fix_orchestrated_timeout.map_or(
+                    defaults.orchestrated_timeout,
+                    std::time::Duration::from_secs,
+                ),
+                orchestrated_attempts: args
+                    .fix_orchestrated_attempts
+                    .unwrap_or(defaults.orchestrated_attempts),
                 recipes: private_fix_recipes(),
                 learn: args.learn_fixes,
                 publish: args.publish_fixes,

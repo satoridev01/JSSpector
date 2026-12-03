@@ -1099,6 +1099,7 @@ class ControllerTests(unittest.TestCase):
                 verify_extended_timeout=1800,
                 fix_attempts=1,
                 fix_timeout=600,
+                fix_orchestrated_timeout=600,
                 fix_model="claude-sonnet-5-5",
                 learn_fixes=True,
                 peer_review=True,
@@ -1115,7 +1116,10 @@ class ControllerTests(unittest.TestCase):
                 budgets = kwargs["budgets"]
                 self.assertEqual(budgets.normal_s, 900)
                 self.assertEqual(budgets.extended_s, 1800)
-                self.assertEqual(budgets.fix_s, 600)
+                self.assertEqual(budgets.fix_s, 1200)
+                self.assertEqual(
+                    command[command.index("--fix-orchestrated-timeout") + 1], "600"
+                )
                 output = Path(command[command.index("--output") + 1])
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_text(
@@ -1300,6 +1304,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(args.ai_attempts, 1)
         self.assertEqual(args.ai_timeout, 60)
         self.assertEqual(args.fix_timeout, 1200)
+        self.assertEqual(args.fix_orchestrated_timeout, 600)
         self.assertTrue(args.peer_review)
         self.assertEqual(args.peer_review_mode, "enforce")
         self.assertEqual(args.peer_review_timeout, 600)

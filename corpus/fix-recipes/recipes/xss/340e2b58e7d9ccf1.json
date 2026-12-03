@@ -1,0 +1,15 @@
+{
+  "id": "340e2b58e7d9ccf1",
+  "class": "xss",
+  "sink": "innerHTML",
+  "introduces": [
+    "String",
+    "replace",
+    "return"
+  ],
+  "before": "document.getElementById('route-number').innerHTML = 'Route Number: ' + (routeNumber || 'Please go back to previous page and check your portals first.');\ndocument.getElementById('location').innerHTML = 'Location: ' + (urlParams.get('loc') || 'Please go back to previous page and check your portals first.');",
+  "after": "document.getElementById('route-number').innerHTML = 'Route Number: ' + escapeHtml(routeNumber || 'Please go back to previous page and check your portals first.');\ndocument.getElementById('location').innerHTML = 'Location: ' + escapeHtml(urlParams.get('loc') || 'Please go back to previous page and check your portals first.');\nfunction escapeHtml(s) { return String(s).replace(/[&<>\"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&#39;'}[c])); }",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

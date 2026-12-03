@@ -1,0 +1,15 @@
+{
+  "id": "6efad555710d1ccf",
+  "class": "ssrf",
+  "sink": "fetch",
+  "introduces": [
+    "Error",
+    "new",
+    "throw"
+  ],
+  "before": "const base = String(relayUrl ?? config.relay?.url ?? RELAY_DEFAULT_URL ?? '').replace(/\\/$/, '');",
+  "after": "const base = String(config.relay?.url ?? RELAY_DEFAULT_URL ?? '').replace(/\\/$/, '');\nif (relayUrl && String(relayUrl).replace(/\\/$/, '') !== base)\n  throw new Error('the invite link names a relay other than the one configured on this host');",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

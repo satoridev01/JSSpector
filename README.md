@@ -83,6 +83,27 @@ Dynamic verification executes the target project. Docker is the default isolatio
 `--local` is intended only for an already disposable worker with no reusable credentials or host
 filesystem access.
 
+When no recorded fix applies, JSSpector asks the `claude` CLI for candidates; each one still has to
+pass the same exploit and benign controls. By default it uses your Claude login. To use an API key
+instead, set it in the environment, never on the command line:
+
+| Variable | Purpose |
+|---|---|
+| `LLM_API_KEY` | Key for an Anthropic-compatible API |
+| `LLM_BASE_URL` | That API's base URL; Anthropic's own when unset |
+
+```sh
+# OpenRouter
+LLM_BASE_URL=https://openrouter.ai/api LLM_API_KEY=sk-or-... \
+  jsspector scan . --verify --fix-model z-ai/glm-5.3-flash --format json
+# A gateway or proxy that holds the real key
+LLM_BASE_URL=https://llm.example.internal LLM_API_KEY=token jsspector scan . --verify
+```
+
+They replace `OPENROUTER`, which is no longer read. When the endpoint answers HTTP 402 (no budget
+or credit left), JSSpector stops asking for candidates and finishes with its deterministic results;
+the affected fixes say `the AI budget is exhausted`. `--no-fix-llm` never asks.
+
 | Command | Purpose |
 |---|---|
 | `jsspector scan` | Find source-to-sink attack paths and optionally verify them |

@@ -36,6 +36,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use jss_core::{Finding, VulnClass};
@@ -586,7 +587,7 @@ impl Search {
         let llm = options.llm && claude_available();
         if llm {
             for _ in 0..options.attempts {
-                if Instant::now() >= deadline {
+                if Instant::now() >= deadline || ai_budget_exhausted() {
                     break;
                 }
                 self.llm_attempts += 1;
@@ -624,6 +625,7 @@ impl Search {
             if options.orchestrated_attempts > 0
                 && !options.orchestrated_timeout.is_zero()
                 && !self.trial.rejected.is_empty()
+                && !ai_budget_exhausted()
             {
                 let orchestrated_deadline = Instant::now() + options.orchestrated_timeout;
                 let parallel = options.orchestrated_attempts.min(2);
@@ -695,6 +697,7 @@ impl Search {
 
                 if options.orchestrated_attempts > parallel
                     && Instant::now() < orchestrated_deadline
+                    && !ai_budget_exhausted()
                 {
                     self.llm_attempts += 1;
                     let candidate = llm_candidate(
@@ -737,6 +740,8 @@ impl Search {
         if self.trial.rejected.is_empty() {
             let why = if !options.llm {
                 "the LLM is disabled (--no-fix-llm)"
+            } else if llm && ai_budget_exhausted() {
+                BUDGET_EXHAUSTED
             } else if !llm {
                 "proposing one needs the `claude` CLI on PATH"
             } else {
@@ -1488,8 +1493,8 @@ impl OrchestratedBranch {
     }
 }
 
-/// Whether the `claude` CLI is on PATH. OpenRouter is an authentication transport for the same
-/// executable, not a substitute executable.
+/// Whether the `claude` CLI is on PATH. `LLM_BASE_URL`/`LLM_API_KEY` only point that executable at
+/// another endpoint; they are not a substitute for it.
 fn claude_available() -> bool {
     std::env::var_os("PATH")
         .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join("claude").is_file()))
@@ -1882,7 +1887,11 @@ fn run_with_timeout(
     input: &str,
     timeout: Duration,
 ) -> Result<String, String> {
-    configure_llm_environment(&mut command, std::env::var_os("OPENROUTER").as_deref());
+    configure_llm_environment(
+        &mut command,
+        std::env::var_os("LLM_BASE_URL").as_deref(),
+        std::env::var_os("LLM_API_KEY").as_deref(),
+    );
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -1891,7 +1900,7 @@ fn run_with_timeout(
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start the LLM: {e}"))?;
     let group = child.id();
@@ -1902,6 +1911,13 @@ fn run_with_timeout(
     let reader = std::thread::spawn(move || {
         let mut text = String::new();
         let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    // Only read for an endpoint's refusal; never reported, it may echo request details
+    let mut stderr = child.stderr.take().ok_or("the LLM gave no error stream")?;
+    let errors = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = (&mut stderr).take(64 * 1024).read_to_string(&mut text);
         text
     });
     let started = Instant::now();
@@ -1921,33 +1937,63 @@ fn run_with_timeout(
             Err(e) => return Err(format!("waiting for the LLM: {e}")),
         }
     }
-    reader
+    let reply = reader
         .join()
-        .map_err(|_| "could not read the LLM reply".to_owned())
+        .map_err(|_| "could not read the LLM reply".to_owned())?;
+    let errors = errors.join().unwrap_or_default();
+    if budget_exhausted_reply(&reply) || budget_exhausted_reply(&errors) {
+        AI_BUDGET_EXHAUSTED.store(true, Ordering::Relaxed);
+        return Err(BUDGET_EXHAUSTED.to_owned());
+    }
+    Ok(reply)
 }
 
-/// Configure Claude Code for either its own authenticated session or the explicit OpenRouter BYOK
-/// transport used by Satori jobs. The generic `OPENROUTER` input itself is removed from the child;
-/// only the provider variables Claude Code consumes are present. No value is ever placed in an
-/// argument, diagnostic, or report.
-fn configure_llm_environment(command: &mut Command, openrouter: Option<&std::ffi::OsStr>) {
-    command.env_remove("OPENROUTER");
+/// Configure Claude Code for either its own authenticated session or an explicit endpoint:
+/// `LLM_API_KEY` for any Anthropic-compatible API at `LLM_BASE_URL` (Anthropic's own when unset;
+/// OpenRouter at `https://openrouter.ai/api`, a gateway, or a proxy that holds the real key).
+/// The generic inputs are removed from the child; only the provider variables Claude Code consumes
+/// are present. No value is ever placed in an argument, diagnostic, or report.
+fn configure_llm_environment(
+    command: &mut Command,
+    base_url: Option<&std::ffi::OsStr>,
+    api_key: Option<&std::ffi::OsStr>,
+) {
+    command.env_remove("LLM_BASE_URL");
+    command.env_remove("LLM_API_KEY");
     command.env_remove("ANTHROPIC_MODEL");
-    if let Some(key) = openrouter.filter(|key| !key.is_empty()) {
+    if let Some(key) = api_key.filter(|key| !key.is_empty()) {
         command
-            .env("ANTHROPIC_BASE_URL", "https://openrouter.ai/api")
             .env("ANTHROPIC_AUTH_TOKEN", key)
             .env("ANTHROPIC_API_KEY", key)
             .env("DISABLE_TELEMETRY", "1")
             .env("DISABLE_AUTOUPDATER", "1")
             .env("DISABLE_ERROR_REPORTING", "1")
             .env("IS_SANDBOX", "1");
+        match base_url.filter(|url| !url.is_empty()) {
+            Some(url) => command.env("ANTHROPIC_BASE_URL", url),
+            None => command.env_remove("ANTHROPIC_BASE_URL"),
+        };
     } else {
         // A developer's authenticated Claude session remains usable, but stale API overrides must
-        // not shadow it when BYOK was not explicitly supplied.
+        // not shadow it when no key was explicitly supplied.
         command.env_remove("ANTHROPIC_API_KEY");
         command.env_remove("ANTHROPIC_BASE_URL");
     }
+}
+
+/// Set once an endpoint answers 402: its budget (or credit) for this run is spent. No further
+/// candidate is asked for, in any finding, so the scan finishes with its deterministic results.
+static AI_BUDGET_EXHAUSTED: AtomicBool = AtomicBool::new(false);
+const BUDGET_EXHAUSTED: &str = "the AI budget is exhausted";
+
+fn ai_budget_exhausted() -> bool {
+    AI_BUDGET_EXHAUSTED.load(Ordering::Relaxed)
+}
+
+/// Whether the `claude` CLI reported an HTTP 402 from its endpoint: Anthropic-shaped errors print
+/// as `API Error: 402 {...}`; Satori's proxy names the error type `budget_exhausted`.
+fn budget_exhausted_reply(output: &str) -> bool {
+    output.contains("API Error: 402") || output.contains("\"budget_exhausted\"")
 }
 
 fn stop_llm_process_group(group: u32) {
@@ -2525,11 +2571,17 @@ if (await allowed(url)) await fetch(url)\n";
         );
     }
 
-    #[test]
-    fn openrouter_byok_is_mapped_only_to_claude_provider_environment() {
+    fn llm_env(
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+    ) -> std::collections::BTreeMap<String, Option<String>> {
         let mut command = Command::new("claude");
-        configure_llm_environment(&mut command, Some(std::ffi::OsStr::new("secret-test-key")));
-        let env = command
+        configure_llm_environment(
+            &mut command,
+            base_url.map(std::ffi::OsStr::new),
+            api_key.map(std::ffi::OsStr::new),
+        );
+        command
             .get_envs()
             .map(|(name, value)| {
                 (
@@ -2537,11 +2589,17 @@ if (await allowed(url)) await fetch(url)\n";
                     value.map(|value| value.to_string_lossy().into_owned()),
                 )
             })
-            .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(env.get("OPENROUTER"), Some(&None));
+            .collect()
+    }
+
+    #[test]
+    fn an_endpoint_and_key_are_mapped_only_to_claude_provider_environment() {
+        let env = llm_env(Some("https://proxy.example/llm"), Some("secret-test-key"));
+        assert_eq!(env.get("LLM_BASE_URL"), Some(&None));
+        assert_eq!(env.get("LLM_API_KEY"), Some(&None));
         assert_eq!(
             env.get("ANTHROPIC_BASE_URL"),
-            Some(&Some("https://openrouter.ai/api".to_owned()))
+            Some(&Some("https://proxy.example/llm".to_owned()))
         );
         assert_eq!(
             env.get("ANTHROPIC_AUTH_TOKEN"),
@@ -2552,21 +2610,69 @@ if (await allowed(url)) await fetch(url)\n";
             Some(&Some("secret-test-key".to_owned()))
         );
         assert_eq!(env.get("ANTHROPIC_MODEL"), Some(&None));
+        assert_eq!(env.get("IS_SANDBOX"), Some(&Some("1".to_owned())));
     }
 
     #[test]
-    fn absent_byok_preserves_cli_login_but_removes_stale_api_overrides() {
-        let mut command = Command::new("claude");
-        configure_llm_environment(&mut command, None);
-        let env = command
-            .get_envs()
-            .map(|(name, value)| (name.to_string_lossy().into_owned(), value.is_some()))
-            .collect::<std::collections::BTreeMap<_, _>>();
-        assert_eq!(env.get("OPENROUTER"), Some(&false));
-        assert_eq!(env.get("ANTHROPIC_API_KEY"), Some(&false));
-        assert_eq!(env.get("ANTHROPIC_BASE_URL"), Some(&false));
-        assert_eq!(env.get("ANTHROPIC_MODEL"), Some(&false));
-        assert!(!env.contains_key("ANTHROPIC_AUTH_TOKEN"));
+    fn a_key_without_an_endpoint_uses_anthropics_api() {
+        let env = llm_env(None, Some("secret-test-key"));
+        // Unset, so no stale override from the parent can redirect the key
+        assert_eq!(env.get("ANTHROPIC_BASE_URL"), Some(&None));
+        assert_eq!(
+            env.get("ANTHROPIC_AUTH_TOKEN"),
+            Some(&Some("secret-test-key".to_owned()))
+        );
+        let env = llm_env(Some(""), Some("secret-test-key"));
+        assert_eq!(env.get("ANTHROPIC_BASE_URL"), Some(&None));
+    }
+
+    #[test]
+    fn without_a_key_the_cli_login_stays_and_overrides_go() {
+        for base_url in [None, Some("https://proxy.example/llm")] {
+            let env = llm_env(base_url, None);
+            assert_eq!(env.get("LLM_BASE_URL"), Some(&None));
+            assert_eq!(env.get("LLM_API_KEY"), Some(&None));
+            assert_eq!(env.get("ANTHROPIC_API_KEY"), Some(&None));
+            assert_eq!(env.get("ANTHROPIC_BASE_URL"), Some(&None));
+            assert_eq!(env.get("ANTHROPIC_MODEL"), Some(&None));
+            assert!(!env.contains_key("ANTHROPIC_AUTH_TOKEN"));
+        }
+        // An empty key is no key
+        assert!(!llm_env(None, Some("")).contains_key("ANTHROPIC_AUTH_TOKEN"));
+    }
+
+    #[test]
+    fn the_openrouter_variable_is_no_longer_read() {
+        let source = include_str!("fix.rs");
+        let needle = ["var_os(\"", "OPENROUTER", "\")"].concat();
+        assert!(!source.contains(&needle));
+    }
+
+    #[test]
+    fn a_402_from_the_endpoint_means_the_budget_is_exhausted() {
+        assert!(budget_exhausted_reply(
+            "API Error: 402 {\"type\":\"error\",\"error\":{\"type\":\"budget_exhausted\"}}"
+        ));
+        assert!(budget_exhausted_reply(
+            "{\"type\":\"error\",\"error\":{\"type\":\"budget_exhausted\",\"message\":\"x\"}}"
+        ));
+        assert!(!budget_exhausted_reply("API Error: 401 unauthorized"));
+        assert!(!budget_exhausted_reply(
+            "<<<JSSPECTOR_FILE\nconst budget_exhausted = 1;\nJSSPECTOR_FILE>>>"
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_402_stops_every_later_llm_candidate() {
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            "cat >/dev/null; echo 'API Error: 402 {\"type\":\"error\",\"error\":{\"type\":\"budget_exhausted\"}}' >&2; exit 1",
+        ]);
+        let reply = run_with_timeout(command, "prompt", Duration::from_secs(10));
+        assert_eq!(reply, Err(BUDGET_EXHAUSTED.to_owned()));
+        assert!(ai_budget_exhausted());
     }
 
     #[test]

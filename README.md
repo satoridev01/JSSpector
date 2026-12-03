@@ -135,13 +135,17 @@ The online proof pipeline is deliberately ordered:
 3. one bounded Sonnet alternative on the AI lane;
 4. an Opus rescue only after positive sink or canary evidence;
 5. deterministic exploit proof with negative controls;
-6. a separate fix attempt and exploit/control replay;
+6. a separate fix search and exploit/control replay, followed only on failure by an orchestrated
+   recovery phase with independent repair strategies;
 7. restricted Opus peer review;
 8. private Satori synchronization and recipe promotion.
 
 Normal exploitation gets 15 minutes and may extend to 30 only after positive evidence. Building and
 starting the application has its own three-minute budget, and a verified exploit receives a separate
-twenty-minute fix budget. A real exploit can still be reported when no correct fix is found.
+twenty-minute fix budget. If normal fixing fails, two differently directed Sonnet candidates share
+an additional ten-minute recovery budget; their changes are proved independently and a final
+synthesis may use both rejection histories. A real exploit can still be reported when no correct
+fix is found.
 
 ## Verified self-improvement
 

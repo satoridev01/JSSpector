@@ -3115,23 +3115,33 @@ impl Session {
         self.probe_setup.borrow_mut().clear();
         self.prepare_probe_resources(probe);
         let outcome = match (attempt, read_oracle) {
-            (Some(attempt), _) => match self.send(&attempt) {
-                Some(poc) => Outcome::Verified {
-                    how: format!("{} {}", poc.method, poc.target),
-                    poc,
-                },
-                None => Outcome::NotReproduced { tried: 1 },
-            },
-            (None, Some(oracle)) => match self.credential_for(probe) {
-                Ok(credential) => match self.try_read_oracle(&oracle, credential.as_ref()) {
+            (Some(attempt), _) => match self.prepare_exact_replay_fixture(probe, &attempt, None) {
+                Ok(()) => match self.send(&attempt) {
                     Some(poc) => Outcome::Verified {
                         how: format!("{} {}", poc.method, poc.target),
                         poc,
                     },
-                    None => Outcome::NotReproduced { tried: 3 },
+                    None => Outcome::NotReproduced { tried: 1 },
                 },
-                Err(outcome) => *outcome,
+                Err(reason) => Outcome::Skipped { reason },
             },
+            (None, Some(oracle)) => {
+                match self.prepare_exact_replay_fixture(probe, &oracle.present, Some(&oracle)) {
+                    Ok(()) => match self.credential_for(probe) {
+                        Ok(credential) => {
+                            match self.try_read_oracle(&oracle, credential.as_ref()) {
+                                Some(poc) => Outcome::Verified {
+                                    how: format!("{} {}", poc.method, poc.target),
+                                    poc,
+                                },
+                                None => Outcome::NotReproduced { tried: 3 },
+                            }
+                        }
+                        Err(outcome) => *outcome,
+                    },
+                    Err(reason) => Outcome::Skipped { reason },
+                }
+            }
             (None, None) => unreachable!("checked above"),
         };
         let outcome = qualify_driver_health(
@@ -3140,6 +3150,44 @@ impl Session {
             self.driver_successes.get(),
         );
         self.qualify_sink_binding(outcome)
+    }
+
+    /// Re-establishes the verifier-owned filesystem precondition used by the exact winning proof.
+    /// Candidate relaunches preserve the container, but an application may consume, replace or
+    /// remove a fixture while handling an earlier request. Treating a missing fixture as a fixed
+    /// exploit makes the source-change sandwich unsound, so an exact replay must both plant and
+    /// observe its fixture before sending the request again.
+    fn prepare_exact_replay_fixture(
+        &self,
+        probe: &Probe,
+        attempt: &Attempt,
+        read_oracle: Option<&payload::ReadOracle>,
+    ) -> Result<(), String> {
+        if let Signal::ResponseContains(expected) = &attempt.signal
+            && expected == &self.canary.listing_token(self.nonce)
+        {
+            let subdirs = probe
+                .appended_param
+                .as_ref()
+                .map(|param| param.values.as_slice())
+                .unwrap_or(&[]);
+            if subdirs.is_empty() {
+                self.plant_listing_canary("", self.nonce)?;
+            } else {
+                for subdir in subdirs {
+                    self.plant_listing_canary(subdir, self.nonce)?;
+                }
+            }
+        }
+
+        let Some(payload::ReadOracle {
+            proof: payload::ReadOracleProof::CraftedFixture { effective_path, .. },
+            ..
+        }) = read_oracle
+        else {
+            return Ok(());
+        };
+        self.plant_read_fixture(effective_path)
     }
 
     /// Some evaluator routes operate on an existing resource and honestly reject an empty store.
@@ -3486,10 +3534,12 @@ impl Session {
             match &probe.appended_param {
                 Some(ap) => {
                     for value in &ap.values {
-                        self.plant_listing_canary(value, self.nonce);
+                        let _ = self.plant_listing_canary(value, self.nonce);
                     }
                 }
-                None => self.plant_listing_canary("", self.nonce),
+                None => {
+                    let _ = self.plant_listing_canary("", self.nonce);
+                }
             }
         }
         // Try the three-leg read differential before the broad reflected-content payload matrix for

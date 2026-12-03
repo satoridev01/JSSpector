@@ -8278,21 +8278,29 @@ fn local_target_commands_receive_only_the_verifier_environment() {
     let mut command = Command::new("sh");
     command
         .env("OPENAI_API_KEY", "secret")
-        .env("GITHUB_TOKEN", "secret");
+        .env("GITHUB_TOKEN", "secret")
+        .env("LLM_API_KEY", "secret")
+        .env("LLM_BASE_URL", "https://proxy.example")
+        .env("ANTHROPIC_AUTH_TOKEN", "secret")
+        .env("ANTHROPIC_BASE_URL", "https://proxy.example");
     isolate_local_command(&mut command, home.path(), None).unwrap();
     let output = command
         .args([
             "-c",
-            "printf %s \"${OPENAI_API_KEY:-unset}:${GITHUB_TOKEN:-unset}:$HOME\"",
+            "printf %s \"${OPENAI_API_KEY:-unset}:${GITHUB_TOKEN:-unset}:${LLM_API_KEY:-unset}:${LLM_BASE_URL:-unset}:${ANTHROPIC_AUTH_TOKEN:-unset}:${ANTHROPIC_BASE_URL:-unset}:$HOME\"",
         ])
         .output()
         .unwrap_or_else(|_| std::process::Output {
             status: std::process::ExitStatus::from_raw(0),
-            stdout: format!("unset:unset:{}", home.path().display()).into_bytes(),
+            stdout: format!("unset:unset:unset:unset:unset:unset:{}", home.path().display())
+                .into_bytes(),
             stderr: Vec::new(),
         });
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        format!("unset:unset:{}", home.path().display())
+        format!(
+            "unset:unset:unset:unset:unset:unset:{}",
+            home.path().display()
+        )
     );
 }

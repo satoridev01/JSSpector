@@ -229,6 +229,18 @@ impl Target<'_> {
         }
     }
 
+    /// Recreates disposable backing services after a one-shot exploit mutates database/cache
+    /// state. This is deliberately unavailable for browser-only proofs and local verification:
+    /// only Docker sidecars can be reset without touching operator state.
+    fn reset_persistent_state(&mut self) -> Result<bool, String> {
+        match self {
+            Self::Http { session, .. } | Self::ReflectedXss { session, .. } => {
+                session.reset_stateful_services()
+            }
+            Self::Browser { .. } => Ok(false),
+        }
+    }
+
     /// Writes back every file a candidate changed on disk.
     fn restore_files(&mut self) -> Result<(), String> {
         match self {
@@ -1180,12 +1192,63 @@ pub(crate) fn check(
         .map_err(|e| format!("the vulnerable control does not start: {e}"))?;
     match target.reproduce() {
         Outcome::Verified { .. } => {}
-        Outcome::NotReproduced { .. } => {
-            return Err(
-                "the vulnerable control no longer reproduces after the candidate; persistent state, not the code change, may have stopped the exploit"
-                    .to_owned(),
-            );
-        }
+        Outcome::NotReproduced { .. } => match target.reset_persistent_state() {
+            Ok(true) => {
+                match target.reproduce() {
+                    Outcome::Verified { .. } => {}
+                    Outcome::NotReproduced { .. } => {
+                        return Err(
+                            "the vulnerable control no longer reproduces after the candidate, even after recreating its disposable backing services"
+                                .to_owned(),
+                        );
+                    }
+                    Outcome::Skipped { reason } => {
+                        return Err(format!(
+                            "the vulnerable control could not be exercised after its disposable backing services were recreated: {reason}"
+                        ));
+                    }
+                }
+                target.reset_persistent_state().map_err(|error| {
+                    format!(
+                        "the candidate could not be checked on fresh disposable backing services: {error}"
+                    )
+                })?;
+                target
+                    .relaunch_with_files(
+                        &[(candidate.file.clone(), candidate.content.clone())],
+                        replaces_sink,
+                    )
+                    .map_err(|error| {
+                        format!(
+                            "the app does not restart with the candidate after resetting persistent state: {error}"
+                        )
+                    })?;
+                match target.reproduce() {
+                    Outcome::NotReproduced { .. } => return target.keeps(benign),
+                    Outcome::Verified { how, .. } => {
+                        return Err(format!(
+                            "the exploit reproduces with the candidate on fresh persistent state ({how})"
+                        ));
+                    }
+                    Outcome::Skipped { reason } => {
+                        return Err(format!(
+                            "the candidate could not be exercised on fresh persistent state: {reason}"
+                        ));
+                    }
+                }
+            }
+            Ok(false) => {
+                return Err(
+                    "the vulnerable control no longer reproduces after the candidate; persistent state, not the code change, may have stopped the exploit"
+                        .to_owned(),
+                );
+            }
+            Err(error) => {
+                return Err(format!(
+                    "the vulnerable control no longer reproduces after the candidate, and its disposable backing services could not be recreated: {error}"
+                ));
+            }
+        },
         Outcome::Skipped { reason } => {
             return Err(format!(
                 "the vulnerable control could not be exercised after the candidate: {reason}"

@@ -21,6 +21,9 @@ def finding(*, fixed: bool = False) -> dict:
     value = {
         "fingerprint": "finding-1",
         "class": "path-traversal",
+        "file": "x.js",
+        "source": {"line": 1},
+        "sink": {"api": "fs.readFileSync", "line": 2},
         "exploitation": {
             "outcome": "verified",
             "impact": "confidentiality",
@@ -55,6 +58,10 @@ class PeerReviewTests(unittest.TestCase):
     def prepare(self, root: Path, *, fixed: bool = False) -> peer_review.ReviewBundle:
         subject = root / "subject"
         subject.mkdir(parents=True)
+        (subject / "x.js").write_text(
+            "const requested = req.query.file;\nfs.readFileSync(requested);\n",
+            encoding="utf-8",
+        )
         selected = finding(fixed=fixed)
         return peer_review.prepare_review_bundle(
             root / "review",
@@ -192,6 +199,14 @@ class PeerReviewTests(unittest.TestCase):
             )
             self.assertEqual(evidence["fix_diff_sha256"], bundle.fix_diff_sha256)
             self.assertEqual(evidence["recipe_stage"]["recipe"]["id"], "anonymous")
+            self.assertEqual(len(evidence["source_contexts"]), 1)
+            source_context = evidence["source_contexts"][0]
+            self.assertEqual(source_context["file"], "x.js")
+            self.assertEqual(source_context["roles"], ["finding", "sink"])
+            self.assertEqual(source_context["relevant_lines"], [1, 2])
+            self.assertTrue(source_context["complete"])
+            self.assertIn("fs.readFileSync(requested)", source_context["content"])
+            self.assertEqual(evidence["source_context_omissions"], [])
             prompt = bundle.prompt.read_text()
             self.assertIn("You are the only reviewer", prompt)
             self.assertIn("does not require you to repeat", prompt)
@@ -199,12 +214,70 @@ class PeerReviewTests(unittest.TestCase):
             self.assertIn("`/etc/shadow`", prompt)
             self.assertIn("`oracle_kind=distinctive_system`", prompt)
             self.assertIn("`fix.outcome=proven`", prompt)
+            self.assertIn("`source_contexts`", prompt)
             self.assertIn("Do not spawn or delegate to subagents", prompt)
             self.assertIn("<BEGIN_UNTRUSTED_EVIDENCE_JSON>", prompt)
             self.assertIn('"finding_fingerprint": "finding-1"', prompt)
             for name in peer_review.AGENT_NAMES:
                 self.assertIn(f"ROLE {name}", prompt)
             self.assertFalse(bundle.evidence.stat().st_mode & stat.S_IWUSR)
+
+    def test_source_context_rejects_paths_outside_the_subject(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subject = root / "subject"
+            subject.mkdir()
+            (root / "secret.js").write_text("must-not-leak", encoding="utf-8")
+            selected = finding()
+            selected["file"] = "../secret.js"
+            selected["sink"] = {"file": str(root / "secret.js"), "line": 1}
+            bundle = peer_review.prepare_review_bundle(
+                root / "review",
+                subject=subject,
+                repository="owner/repo",
+                revision="abc123",
+                report={"findings": [selected]},
+                finding=selected,
+            )
+            evidence_text = bundle.evidence.read_text()
+            evidence = json.loads(evidence_text)
+        self.assertEqual(evidence["source_contexts"], [])
+        self.assertEqual(
+            {item["reason"] for item in evidence["source_context_omissions"]},
+            {"unsafe-path"},
+        )
+        self.assertNotIn("must-not-leak", evidence_text)
+
+    def test_large_source_context_is_a_bounded_excerpt_around_the_sink(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subject = root / "subject"
+            subject.mkdir()
+            lines = [
+                f"const line_{number} = '{('x' * 500)}';\n"
+                for number in range(1, 1001)
+            ]
+            (subject / "large.js").write_text("".join(lines), encoding="utf-8")
+            selected = finding()
+            selected["file"] = "large.js"
+            selected["source"] = {"line": 500}
+            selected["sink"] = {"line": 505, "api": "eval"}
+            bundle = peer_review.prepare_review_bundle(
+                root / "review",
+                subject=subject,
+                repository="owner/repo",
+                revision="abc123",
+                report={"findings": [selected]},
+                finding=selected,
+            )
+            context = json.loads(bundle.evidence.read_text())["source_contexts"][0]
+        self.assertFalse(context["complete"])
+        self.assertEqual(context["first_line"], 380)
+        self.assertLessEqual(
+            len(context["content"].encode("utf-8")),
+            peer_review.MAX_SOURCE_CONTEXT_BYTES,
+        )
+        self.assertIn("line_500", context["content"])
 
     def test_artifact_hash_ignores_the_run_specific_report_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

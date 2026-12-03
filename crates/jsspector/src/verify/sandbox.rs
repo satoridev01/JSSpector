@@ -3203,6 +3203,14 @@ impl Session {
     /// used a multi-request differential oracle, no single attempt is recorded and the caller falls
     /// back to the full probe.
     pub fn replay_verified_attempt(&mut self, probe: &Probe) -> Outcome {
+        // A stored/second-order proof is not one request: it authenticates, writes the payload, may
+        // receive a rotated session cookie, and only then reads the value through the sink. The
+        // recorded winner is the final read request, whose credential belongs to the previous app
+        // instance after a fix relaunch. Replaying that request alone would make every candidate
+        // appear to stop the exploit. Rebuild the complete sequence instead.
+        if probe.stored_write.is_some() {
+            return self.exercise(probe);
+        }
         let attempt = self.last_verified_attempt.borrow().clone();
         let read_oracle = self.last_verified_read_oracle.borrow().clone();
         if attempt.is_none() && read_oracle.is_none() {

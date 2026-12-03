@@ -1180,6 +1180,150 @@ fn a_stored_poc_writes_then_carries_the_rotated_cookie_into_the_read() {
 }
 
 #[test]
+fn a_stored_replay_reauthenticates_and_replants_after_relaunch() {
+    use super::super::Outcome;
+    use super::super::plan::{AuthBootstrap, Entry, Method, Probe, StoredWrite, TextWrap};
+    use jss_core::VulnClass;
+
+    if !available() {
+        eprintln!("verify stored replay end-to-end: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let source = r#"const http = require('http');
+const crypto = require('crypto');
+const users = new Map();
+const sessions = new Set();
+let stored = '';
+function body(req, done) {
+  let raw = '';
+  req.on('data', c => raw += c);
+  req.on('end', () => {
+    try { done(JSON.parse(raw || '{}')); }
+    catch (_) { done(Object.fromEntries(new URLSearchParams(raw))); }
+  });
+}
+function session(req) {
+  return ((req.headers.cookie || '').match(/(?:^|; )token=([^;]+)/) || [])[1];
+}
+http.createServer((req, res) => {
+  if (req.method === 'POST' && req.url === '/register') {
+    return body(req, b => { users.set(b.email, b.password); res.end('ok'); });
+  }
+  if (req.method === 'POST' && req.url === '/login') {
+    return body(req, b => {
+      if (!b.email || users.get(b.email) !== b.password) { res.statusCode = 401; return res.end('no'); }
+      const sid = crypto.randomBytes(8).toString('hex');
+      sessions.add(sid);
+      res.setHeader('Set-Cookie', 'token=' + sid + '; HttpOnly; Path=/');
+      res.end('ok');
+    });
+  }
+  if (req.url === '/profile' && !sessions.has(session(req))) {
+    res.statusCode = 401; return res.end('Unauthorized');
+  }
+  if (req.method === 'POST' && req.url === '/profile') {
+    return body(req, b => {
+      sessions.delete(session(req));
+      const sid = crypto.randomBytes(8).toString('hex');
+      sessions.add(sid);
+      stored = String(b.username || '');
+      res.setHeader('Set-Cookie', 'token=' + sid + '; HttpOnly; Path=/');
+      res.end('saved');
+    });
+  }
+  if (req.method === 'GET' && req.url === '/profile') {
+    const match = stored.match(/^#\{(.*)\}$/);
+    if (!match) return res.end(stored);
+    return res.end(String(eval(match[1])));
+  }
+  res.statusCode = 404; res.end('missing');
+}).listen(process.env.PORT || 3000, '0.0.0.0');
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"stored-replay-fixture","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    write(dir.path(), "server.js", source);
+    let probe = Probe {
+        method: Method::Get,
+        path: "/profile".to_owned(),
+        entry: Entry::Body(Some("username".to_owned())),
+        class: VulnClass::CodeInjection,
+        siblings: Vec::new(),
+        gate_paths: Vec::new(),
+        url_query_params: Vec::new(),
+        read_suffix: None,
+        read_filename_suffix: None,
+        envelope: None,
+        doc_envelope: None,
+        lists_dir: false,
+        removes: false,
+        removes_dir: false,
+        creates: false,
+        archive_upload: false,
+        appended_param: None,
+        path_fillers: Vec::new(),
+        body_requires: Vec::new(),
+        body_object: false,
+        body_query_override: None,
+        sql: None,
+        sql_value: None,
+        array_element: false,
+        appended_fields: Vec::new(),
+        removed_child_marker: None,
+        proto_pollution: None,
+        alt_paths: Vec::new(),
+        auth: Some(AuthBootstrap {
+            cookie: "token".to_owned(),
+            register_paths: vec!["/register".to_owned()],
+            login_paths: vec!["/login".to_owned()],
+            default_credentials: false,
+            route_gate: true,
+        }),
+        multipart: None,
+        cmd_quote: None,
+        cmd_dir_segment: false,
+        nosql_lookup: false,
+        nosql_inserts_before_sink: false,
+        nosql_mutates: false,
+        decode_base64: None,
+        allow_tokens: Vec::new(),
+        stored_write: Some(StoredWrite {
+            method: Method::Post,
+            path: "/profile".to_owned(),
+            entry: Entry::Body(Some("username".to_owned())),
+        }),
+        query_dispatch: Vec::new(),
+        text_wrap: Some(TextWrap {
+            prefix: "#{".to_owned(),
+            suffix: "}".to_owned(),
+        }),
+        mcp: None,
+        element_body: None,
+    };
+    let mut session = Session::start(dir.path()).expect("the stored fixture should start");
+    let initial = session.exercise(&probe);
+    assert!(
+        matches!(initial, Outcome::Verified { .. }),
+        "the stored exploit should verify first, got {initial:?}"
+    );
+    session
+        .relaunch_with_files_allowing_removed_sink(
+            &[("server.js".to_owned(), source.to_owned())],
+            false,
+        )
+        .expect("the fixture should relaunch and invalidate its in-memory sessions");
+    let replay = session.replay_verified_attempt(&probe);
+    session.teardown();
+    assert!(
+        matches!(replay, Outcome::Verified { .. }),
+        "the stored replay must reauthenticate and repeat write plus read, got {replay:?}"
+    );
+}
+
+#[test]
 fn a_file_read_poc_decodes_only_the_returned_container_file() {
     let signal = Signal::Base64FileRead {
         path: "/etc/shadow".to_owned(),

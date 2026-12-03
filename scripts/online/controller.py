@@ -2340,6 +2340,8 @@ def verify_repository(
                 str(fix_attempts),
                 "--fix-timeout",
                 str(args.fix_timeout),
+                "--fix-orchestrated-timeout",
+                str(args.fix_orchestrated_timeout),
                 "--fix-model",
                 args.fix_model,
             )
@@ -2365,7 +2367,8 @@ def verify_repository(
         f"candidate_hard_budget={candidate_hard_timeout}s "
         f"exploit_budget={args.verify_timeout}s "
         f"extended_budget={extended_timeout}s fix_budget="
-        f"{args.fix_timeout if fix_attempts > 0 else 0}s"
+        f"{(args.fix_timeout + args.fix_orchestrated_timeout) if fix_attempts > 0 else 0}s "
+        f"(base={args.fix_timeout}s orchestrated={args.fix_orchestrated_timeout}s)"
     )
     budgets = VerificationBudgetState(
         started=time.monotonic(),
@@ -2374,7 +2377,7 @@ def verify_repository(
         candidate_hard_s=candidate_hard_timeout,
         normal_s=args.verify_timeout,
         extended_s=extended_timeout,
-        fix_s=args.fix_timeout,
+        fix_s=args.fix_timeout + args.fix_orchestrated_timeout,
     )
     with docker_slots:
         slot_started = time.monotonic()
@@ -3796,6 +3799,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=positive,
         default=1200,
         help="LLM fix budget after verified exploitation (default: 1200s)",
+    )
+    parser.add_argument(
+        "--fix-orchestrated-timeout",
+        type=non_negative,
+        default=600,
+        help=(
+            "additional orchestrated recovery budget after ordinary fixing fails "
+            "(default: 600s)"
+        ),
     )
     parser.add_argument("--fix-model", default="claude-sonnet-5-5")
     parser.add_argument(
@@ -5998,6 +6010,7 @@ def main(argv: list[str] | None = None) -> int:
             "ai_model": args.ai_model,
             "fix_attempts": args.fix_attempts,
             "fix_timeout": args.fix_timeout,
+            "fix_orchestrated_timeout": args.fix_orchestrated_timeout,
             "fix_model": args.fix_model,
             "learn_fixes": args.learn_fixes,
             "peer_review": args.peer_review,

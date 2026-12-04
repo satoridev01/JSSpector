@@ -87,7 +87,7 @@ PROFILE_TARGETS: dict[str, dict[str, frozenset[str]]] = {
     },
     "xss/contextual-output": {
         "ids": frozenset({"guidance-contextual-output-encoding"}),
-        "operators": frozenset(),
+        "operators": frozenset({"escape-html-text-expression"}),
     },
 }
 

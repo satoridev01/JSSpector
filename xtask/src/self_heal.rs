@@ -630,6 +630,7 @@ enum PublicFixOperator {
     ConstrainPathToCanonicalRoot,
     ConstrainArchiveEntryToCanonicalRoot,
     ReplaceShellTemplateWithExecFile,
+    EscapeHtmlTextExpression,
     PinSsrfSocketLookup,
     EnforceExactHostAllowlist,
     EnableCloudflareStrictPublicFetch,
@@ -1079,6 +1080,7 @@ fn valid_public_fix_v2(recipe: &PublicFixRecipeV2, class: &str, file_id: &str) -
         | PublicFixOperator::ConstrainPathToCanonicalRoot
         | PublicFixOperator::ConstrainArchiveEntryToCanonicalRoot => "path-traversal",
         PublicFixOperator::ReplaceShellTemplateWithExecFile => "command-injection",
+        PublicFixOperator::EscapeHtmlTextExpression => "xss",
         PublicFixOperator::PinSsrfSocketLookup
         | PublicFixOperator::EnforceExactHostAllowlist
         | PublicFixOperator::EnableCloudflareStrictPublicFetch => "ssrf",

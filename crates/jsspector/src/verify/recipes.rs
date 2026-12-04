@@ -188,6 +188,7 @@ pub enum FixOperator {
     ConstrainPathToCanonicalRoot,
     ConstrainArchiveEntryToCanonicalRoot,
     ReplaceShellTemplateWithExecFile,
+    EscapeHtmlTextExpression,
     PinSsrfSocketLookup,
     EnforceExactHostAllowlist,
     EnableCloudflareStrictPublicFetch,
@@ -1031,6 +1032,7 @@ fn valid_recipe(recipe: &Recipe, class: &str) -> bool {
                 recipe.class == "path-traversal"
             }
             FixOperator::ReplaceShellTemplateWithExecFile => recipe.class == "command-injection",
+            FixOperator::EscapeHtmlTextExpression => recipe.class == "xss",
             FixOperator::PinSsrfSocketLookup
             | FixOperator::EnforceExactHostAllowlist
             | FixOperator::EnableCloudflareStrictPublicFetch => recipe.class == "ssrf",
@@ -1095,6 +1097,7 @@ fn operator_name(operator: FixOperator) -> &'static str {
             "constrain-archive-entry-to-canonical-root"
         }
         FixOperator::ReplaceShellTemplateWithExecFile => "replace-shell-template-with-exec-file",
+        FixOperator::EscapeHtmlTextExpression => "escape-html-text-expression",
         FixOperator::PinSsrfSocketLookup => "pin-ssrf-socket-lookup",
         FixOperator::EnforceExactHostAllowlist => "enforce-exact-host-allowlist",
         FixOperator::EnableCloudflareStrictPublicFetch => "enable-cloudflare-strict-public-fetch",
@@ -1529,6 +1532,16 @@ fn operator_schema(
                 "no-shell-grammar",
             ],
         ),
+        FixOperator::EscapeHtmlTextExpression => (
+            "tainted-html-text-expression",
+            "unique-html-text-sink-expression",
+            &[
+                "known-html-output-sink",
+                "unique-source-occurrence",
+                "html-text-context",
+                "no-script-style-or-attribute-context",
+            ],
+        ),
         FixOperator::PinSsrfSocketLookup => (
             "direct-url-input",
             "generic-public-url-proxy",
@@ -1582,6 +1595,7 @@ fn operator_note(operator: FixOperator) -> String {
         FixOperator::ConstrainPathToCanonicalRoot => "When nested paths are part of the route contract, resolve the requested path below the local root captured from the current path construction and reject candidates whose relative path escapes it. Prove legitimate nested access remains available.".to_owned(),
         FixOperator::ConstrainArchiveEntryToCanonicalRoot => "For an uploaded archive, capture the literal extraction root and entry-name expression from the current write sink, normalize separators, resolve the candidate below that root, and reject NUL, absolute, or parent-relative escapes before opening the validated target. Prove the exact ZIP Slip is blocked and an ordinary archive entry is still extracted.".to_owned(),
         FixOperator::ReplaceShellTemplateWithExecFile => "When a shell template consists only of fixed tokens plus one request member, pass the fixed executable and arguments separately through execFile with the shell disabled. Capture every token from the current checkout.".to_owned(),
+        FixOperator::EscapeHtmlTextExpression => "When one simple tainted expression is inserted into an HTML text position, encode ampersand, angle brackets and both quote characters at that exact occurrence. Decline attribute, script, style, comment, ambiguous and already-encoded contexts, then require the browser exploit sandwich to prove closure and preserved visible text.".to_owned(),
         FixOperator::PinSsrfSocketLookup => "For a generic URL proxy, bind public-address validation to the socket lookup used by the HTTP request and repeat validation across redirects. The compiled operator supplies the guard; the public recipe contains no host, route, or payload.".to_owned(),
         FixOperator::EnforceExactHostAllowlist => "When the current checkout contains a finite set of literal HTTPS upstreams, derive an exact hostname allowlist locally, reject credentials and non-default ports, and validate every redirect.".to_owned(),
         FixOperator::EnableCloudflareStrictPublicFetch => "For a Cloudflare Worker accepting arbitrary public URLs, enable the platform strict-public-fetch guarantee in the nearest Wrangler configuration and validate that configuration with Wrangler.".to_owned(),

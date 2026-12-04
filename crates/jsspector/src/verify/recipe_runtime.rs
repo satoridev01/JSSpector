@@ -107,7 +107,7 @@ fn parameterize_sequelize_query_template(finding: &Finding, source: &str) -> Opt
     if arguments.is_empty() || arguments.len() > 2 {
         return None;
     }
-    let (query, binds) = parameterized_sql_template(arguments[0].trim())?;
+    let (query, binds) = parameterized_sql_template(arguments.first()?.trim())?;
     if binds.is_empty() {
         return None;
     }
@@ -171,11 +171,10 @@ fn parameterized_sql_template(template: &str) -> Option<(String, Vec<String>)> {
 
     let mut query = String::from("`");
     let mut binds = Vec::with_capacity(expressions.len());
-    for index in 0..expressions.len() {
+    for (index, expression) in expressions.iter().enumerate() {
         let (left, right) = literals.split_at_mut(index + 1);
         let before = left.get_mut(index)?;
         let after = right.first_mut()?;
-        let expression = &expressions[index];
         let bind = if before.ends_with("'%") && after.starts_with("%'") {
             before.truncate(before.len() - 2);
             after.drain(..2);

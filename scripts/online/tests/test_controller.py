@@ -2047,7 +2047,34 @@ class ControllerTests(unittest.TestCase):
             {"security@owner.dev", "maintainer@owner.dev"},
         )
 
-    def test_contact_extraction_rejects_noreply_and_your_email_placeholders(self) -> None:
+    def test_contact_extraction_ignores_nested_framework_readmes(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            tracked = {
+                "README.md": "## Contact\nowner@project.dev\n",
+                "frontend/README.md": (
+                    "## Security Vulnerabilities\n"
+                    "Please contact framework-maintainer@example.dev\n"
+                ),
+            }
+            for relative, content in tracked.items():
+                path = checkout / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(content, encoding="utf-8")
+            subprocess.run(
+                ["git", "-C", str(checkout), "add", *tracked], check=True
+            )
+            contacts = controller.contact_emails_from_checkout(checkout, "owner/repo")
+
+        self.assertEqual(
+            contacts,
+            (("owner@project.dev", "README.md: Contact", "general"),),
+        )
+
+    def test_contact_extraction_rejects_noreply_and_your_email_placeholders(
+        self,
+    ) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             checkout = Path(temporary)
             subprocess.run(["git", "init", "-q", str(checkout)], check=True)

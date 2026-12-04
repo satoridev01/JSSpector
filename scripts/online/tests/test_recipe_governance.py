@@ -92,6 +92,28 @@ class RecipeGovernanceTests(unittest.TestCase):
         self.assertTrue(any("forbidden public field" in error for error in errors))
         self.assertTrue(any("canonical" in error for error in errors))
 
+    def test_fix_validation_mirrors_compiled_metadata_bounds(self) -> None:
+        recipe = json.loads(
+            (
+                ROOT
+                / "corpus/fix-recipes/recipes/xss/80522f4d7c673af6.json"
+            ).read_text(encoding="utf-8")
+        )
+        recipe["note"] = "x" * 801
+        self.assertIn(
+            "fix recipe note must be at most 800 characters",
+            governance.validate_recipe(recipe),
+        )
+
+        recipe["note"] = "bounded"
+        recipe["introduces"] = [f"symbol{index}" for index in range(8)]
+        self.assertEqual(governance.validate_recipe(recipe), [])
+        recipe["introduces"].append("symbol8")
+        self.assertIn(
+            "fix recipe introduces must contain at most eight bounded strings",
+            governance.validate_recipe(recipe),
+        )
+
     def test_privacy_rejects_identity_payload_credentials_and_exact_evidence(
         self
     ) -> None:
@@ -270,6 +292,43 @@ class RecipeGovernanceTests(unittest.TestCase):
         )
         self.assertEqual(result["maturity"], "candidate")
         self.assertEqual(result["evidence"]["positive_passes"], 1)
+
+    def test_review_must_bind_the_implementation_used_by_negative_fixtures(self) -> None:
+        recipe = exploit_recipe()
+        evidence = [
+            {
+                "recipe_id": recipe["id"],
+                "repository": "train/one",
+                "shape": "shape-a",
+                "partition": "train",
+                "label": "positive",
+                "sink_reached": True,
+                "oracle_verified": True,
+            },
+            {
+                "recipe_id": recipe["id"],
+                "shape": "near-miss",
+                "partition": "train",
+                "label": "negative",
+                "proof_rejected": True,
+                "fixture": {"implementation_sha256": "current-runtime"},
+            },
+        ]
+        stale = approved_review(recipe)
+        stale["implementation_sha256"] = "old-runtime"
+        result = governance.evaluate_promotion(recipe, evidence, stale)
+        self.assertEqual(result["maturity"], "guidance")
+        self.assertIn(
+            "peer review is not bound to the compiled implementation used by negative fixtures",
+            result["peer_review_errors"],
+        )
+
+        current = approved_review(recipe)
+        current["implementation_sha256"] = "current-runtime"
+        self.assertEqual(
+            governance.evaluate_promotion(recipe, evidence, current)["maturity"],
+            "candidate",
+        )
 
     def test_any_regression_or_negative_success_quarantines(self) -> None:
         recipe = exploit_recipe()

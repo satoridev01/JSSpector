@@ -1,4 +1,5 @@
 import importlib.util
+import json
 import os
 import tempfile
 import unittest
@@ -156,6 +157,56 @@ class RecipeBacktestTests(unittest.TestCase):
         self.assertEqual(events[0]["label"], "positive")
         self.assertEqual(events[0]["partition"], "holdout")
         self.assertEqual(events[0]["repository"], "owner/repo")
+
+    def test_runtime_report_hydrates_anonymous_recipe_shape(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            dynamic = Path(temporary) / "dynamic.json"
+            dynamic.write_text(
+                json.dumps(
+                    {
+                        "findings": [
+                            {
+                                "fingerprint": "fingerprint",
+                                "source": {"kind": "http"},
+                                "sink": {"api": "fs.readFile"},
+                                "trace": [{"note": "passed to helper"}],
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            report = {
+                "results": [
+                    {
+                        "finding_id": "finding",
+                        "fingerprint": "fingerprint",
+                        "dynamic_report": str(dynamic),
+                        "recipe_events": [
+                            {
+                                "recipe_kind": "fix",
+                                "recipe_id": "recipe",
+                                "recipe_event": "fix_proven",
+                            }
+                        ],
+                    }
+                ]
+            }
+            cases = {
+                "finding": {
+                    "finding_id": "finding",
+                    "repository": "owner/repo",
+                    "revision": "a" * 40,
+                    "class": "path-traversal",
+                    "expected_outcome": "verified",
+                }
+            }
+
+            events = backtest.recipe_evidence(report, cases, "both")
+
+            self.assertEqual(
+                events[0]["shape"], "path-traversal:http:fs.readFile:traced"
+            )
 
     def test_acceptance_separates_safety_from_observed_lift(self) -> None:
         results = {

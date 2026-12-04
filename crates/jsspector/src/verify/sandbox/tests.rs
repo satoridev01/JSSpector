@@ -5994,6 +5994,7 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
         status: 200,
         shows: None,
         at: None,
+        path_value: None,
     };
     let crashed = fix::check(
         &mut fix::Target::Http {
@@ -6325,6 +6326,7 @@ fn a_socket_io_fix_is_proven_only_when_the_event_keeps_acking() {
         status: 200,
         shows: None,
         at: None,
+        path_value: None,
     };
     let gone = Candidate {
         strategy: "test:event-gone".to_owned(),
@@ -6965,6 +6967,7 @@ fn an_mcp_fix_is_proven_only_when_the_tool_keeps_answering() {
         status: before,
         shows: None,
         at: None,
+        path_value: None,
     };
     let gone = Candidate {
         strategy: "test:tool-gone".to_owned(),
@@ -7586,6 +7589,7 @@ fn a_reflected_xss_fix_is_proven_only_when_it_keeps_showing_the_value() {
         status: 200,
         shows: Some("showing the plain value `jsspectorbenign` in a page".to_owned()),
         at: None,
+        path_value: None,
     };
     let mut state = fix::ProofState::default();
     // A change that stops echoing the value stops the exploit too, but the benign value no
@@ -7774,6 +7778,7 @@ fn a_dom_xss_fix_is_proven_only_when_the_page_keeps_showing_the_value() {
         status: 200,
         shows: Some("showing the plain value `jsspectorbenign` in a page".to_owned()),
         at: None,
+        path_value: None,
     };
     let silent = Candidate {
         strategy: "test:silent".to_owned(),
@@ -7916,6 +7921,7 @@ fn a_dom_navigation_fix_is_proven_only_when_ordinary_urls_still_navigate() {
         status: 200,
         shows: Some("navigating to an ordinary http URL".to_owned()),
         at: None,
+        path_value: None,
     };
     let never = Candidate {
         strategy: "test:never".to_owned(),
@@ -8150,6 +8156,7 @@ fn a_reflected_xss_fix_is_proven_in_docker_with_a_browser_on_the_app_network() {
         status: 200,
         shows: Some("showing the plain value `jsspectorbenign` in a page".to_owned()),
         at: None,
+        path_value: None,
     };
     let plain = Candidate {
         strategy: "test:plain-text".to_owned(),
@@ -8274,6 +8281,7 @@ fn a_dom_xss_fix_is_proven_in_docker_by_serving_the_change_in_the_container() {
         status: 200,
         shows: Some("showing the plain value `jsspectorbenign` in a page".to_owned()),
         at: Some(0),
+        path_value: None,
     };
     let silent = Candidate {
         strategy: "test:silent".to_owned(),

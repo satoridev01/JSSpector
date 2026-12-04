@@ -396,6 +396,26 @@ def validate_recipe(recipe: Mapping[str, Any]) -> list[str]:
         allowlist = FIX_OPERATORS
         if not _strings(recipe.get("preconditions")):
             errors.append("fix recipes require typed preconditions")
+        note = recipe.get("note")
+        if note is not None and (not isinstance(note, str) or len(note) > 800):
+            errors.append("fix recipe note must be at most 800 characters")
+        sink = recipe.get("sink", "")
+        if not isinstance(sink, str) or len(sink) > 256:
+            errors.append("fix recipe sink must be at most 256 characters")
+        introduces = recipe.get("introduces", [])
+        if (
+            not isinstance(introduces, list)
+            or len(introduces) > 8
+            or any(not isinstance(value, str) or len(value) > 128 for value in introduces)
+        ):
+            errors.append("fix recipe introduces must contain at most eight bounded strings")
+        for field in ("preconditions", "proof"):
+            values = recipe.get(field)
+            if isinstance(values, list) and (
+                len(values) > 16
+                or any(not isinstance(value, str) or len(value) > 128 for value in values)
+            ):
+                errors.append(f"fix recipe {field} must contain at most 16 bounded strings")
     elif kind == "exploit":
         raw_operators = recipe.get("operators")
         categories: set[str] = set()
@@ -732,12 +752,26 @@ def evaluate_promotion(
     errors = validate_recipe(recipe)
     recipe_sha = canonical_sha256(recipe)
     review_errors = peer_review_errors(peer_review, recipe_sha)
-    review_bound = not review_errors
     kind = str(recipe.get("kind", ""))
     collapsed = collapse_evidence(evidence)
     relevant = [
         event for event in collapsed if event.get("recipe_id") == recipe.get("id")
     ]
+    fixture_implementations = {
+        fixture.get("implementation_sha256")
+        for event in relevant
+        if isinstance((fixture := event.get("fixture")), Mapping)
+        and isinstance(fixture.get("implementation_sha256"), str)
+    }
+    if fixture_implementations and (
+        len(fixture_implementations) != 1
+        or not isinstance(peer_review, Mapping)
+        or peer_review.get("implementation_sha256") not in fixture_implementations
+    ):
+        review_errors.append(
+            "peer review is not bound to the compiled implementation used by negative fixtures"
+        )
+    review_bound = not review_errors
     regressions = [event for event in relevant if _regression(event)]
     positive = [event for event in relevant if event.get("label") == "positive"]
     negative = [event for event in relevant if event.get("label") == "negative"]

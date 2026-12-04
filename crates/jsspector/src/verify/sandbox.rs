@@ -2806,6 +2806,29 @@ impl Session {
         ))
     }
 
+    /// Drive a concrete existing in-root path and require the exact planned sink to run. This is
+    /// the functional control for a deterministic path-read fix; a generic missing placeholder
+    /// returning HTTP 500 is deliberately insufficient.
+    pub fn path_read_benign_status_and_value(
+        &mut self,
+        probe: &Probe,
+        value: &str,
+    ) -> Option<(u16, bool)> {
+        let credential = self.credential_for(probe).ok()?;
+        let request = self.with_credential(
+            &payload::benign_with_value(probe, value),
+            credential.as_ref(),
+        );
+        let marker_before = self.begin_sink_observation();
+        let (_, status, _) = self.fetch_meta(&request)?;
+        self.finish_sink_observation(marker_before);
+        let status = status?;
+        Some((
+            status,
+            (200..400).contains(&status) && self.last_sink_hit.get(),
+        ))
+    }
+
     /// Exercises the legitimate two-request behavior of a stored finding. A plain value must be
     /// accepted by the write route and the authenticated read route must still answer after a fix.
     /// Checking only the read route anonymously would preserve an auth rejection (often HTTP 400)

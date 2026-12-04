@@ -5,6 +5,7 @@
 //! and every candidate is still untrusted until the ordinary dynamic fix proof accepts it.
 
 use std::ops::Range;
+use std::path::Path;
 
 use jss_core::{Finding, VulnClass};
 
@@ -21,6 +22,107 @@ pub(super) fn materialize_fix(
         return None;
     }
     materialize_operator(finding, original, recipe.executable_operator()?)
+}
+
+/// Choose one real, ordinary file below the serving root captured by the canonical path-read
+/// operator. Fix proof uses this value instead of a made-up filename: an error response is not
+/// evidence that a path fix preserved the route's useful behavior.
+pub(super) fn canonical_path_benign_value(
+    finding: &Finding,
+    original: &str,
+    checkout: &Path,
+) -> Option<String> {
+    if finding.class != VulnClass::PathTraversal
+        || !matches!(
+            sink_callee(finding).as_str(),
+            "readFile" | "readFileSync" | "createReadStream" | "readdir" | "readdirSync"
+        )
+    {
+        return None;
+    }
+    let expression = finding.source.expr.trim();
+    if !direct_request_path_expression(expression) || !path_flow_is_structurally_linked(finding) {
+        return None;
+    }
+    let at = line_range(original, finding.source.line as usize)?;
+    let line = original.get(at)?;
+    let (_, root) = path_call_with_request(original, line, expression)
+        .or_else(|| literal_path_template_with_request(line, expression))?;
+    let root = static_path_root(original, &root, checkout, &finding.file)?;
+    let mut candidates = Vec::new();
+    collect_regular_files(&root, &root, 0, &mut candidates);
+    candidates.sort_by_key(|value| (value.matches('/').count(), value.len(), value.clone()));
+    candidates.into_iter().next()
+}
+
+fn static_path_root(
+    source: &str,
+    root: &str,
+    checkout: &Path,
+    file: &str,
+) -> Option<std::path::PathBuf> {
+    let value = if root == "process.cwd()" {
+        return Some(checkout.to_path_buf());
+    } else if root == "__dirname" {
+        return Some(checkout.join(Path::new(file).parent()?));
+    } else if let Some(value) = parse_js_string(root) {
+        value
+    } else {
+        let prefix = format!("const {root} =");
+        let assignments = source
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix(&prefix).map(str::trim))
+            .map(|value| value.trim_end_matches(';').trim())
+            .collect::<Vec<_>>();
+        let [value] = assignments.as_slice() else {
+            return None;
+        };
+        parse_js_string(value)?
+    };
+    let path = Path::new(&value);
+    Some(if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        checkout.join(path)
+    })
+}
+
+fn parse_js_string(value: &str) -> Option<String> {
+    serde_json::from_str::<String>(value).ok().or_else(|| {
+        value
+            .strip_prefix('\'')?
+            .strip_suffix('\'')
+            .filter(|value| !value.contains(['\'', '\\', '\n', '\r']))
+            .map(str::to_owned)
+    })
+}
+
+fn collect_regular_files(root: &Path, at: &Path, depth: usize, out: &mut Vec<String>) {
+    if depth > 5 || out.len() >= 128 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(at) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_symlink() {
+            continue;
+        }
+        if kind.is_dir() {
+            collect_regular_files(root, &path, depth + 1, out);
+        } else if kind.is_file()
+            && let Ok(relative) = path.strip_prefix(root)
+        {
+            let value = relative.to_string_lossy().replace('\\', "/");
+            if !value.is_empty() {
+                out.push(value);
+            }
+        }
+    }
 }
 
 fn materialize_operator(
@@ -394,17 +496,17 @@ fn constrain_path_to_canonical_root(finding: &Finding, source: &str) -> Option<S
         return None;
     }
     let expression = finding.source.expr.trim();
-    if !simple_member_expression(expression) {
+    if !direct_request_path_expression(expression) || !path_flow_is_structurally_linked(finding) {
         return None;
     }
     let at = line_range(source, finding.source.line as usize)?;
     let line = source.get(at.clone())?;
-    let (call, root) = path_call_with_request(line, expression)
+    let (call, root) = path_call_with_request(source, line, expression)
         .or_else(|| literal_path_template_with_request(line, expression))?;
     let (path_namespace, path_binding) = path_namespace_for_operator(source)?;
     let (fs_namespace, fs_binding) = fs_namespace_for_operator(source)?;
     let replacement = format!(
-        "(() => {{ const __jssRoot = {fs_namespace}.realpathSync({path_namespace}.resolve({root})); const __jssTarget = {fs_namespace}.realpathSync({path_namespace}.resolve(__jssRoot, String({expression}).replace(/^[\\\\/]+/, ''))); const __jssRelative = {path_namespace}.relative(__jssRoot, __jssTarget); if (__jssRelative === '..' || __jssRelative.startsWith('..' + {path_namespace}.sep) || {path_namespace}.isAbsolute(__jssRelative)) throw new Error('invalid path'); return __jssTarget; }})()"
+        "(() => {{ const __jssRoot = {fs_namespace}.realpathSync({path_namespace}.resolve({root})); const __jssDenied = {path_namespace}.join(__jssRoot, '.__jsspector_denied_path__'); const __jssCandidate = {path_namespace}.resolve(__jssRoot, String({expression}).replace(/^[\\\\/]+/, '')); const __jssCandidateRelative = {path_namespace}.relative(__jssRoot, __jssCandidate); if (__jssCandidateRelative === '..' || __jssCandidateRelative.startsWith('..' + {path_namespace}.sep) || {path_namespace}.isAbsolute(__jssCandidateRelative)) return __jssDenied; let __jssTarget; try {{ __jssTarget = {fs_namespace}.realpathSync(__jssCandidate); }} catch (__jssError) {{ return __jssCandidate; }} const __jssRelative = {path_namespace}.relative(__jssRoot, __jssTarget); if (__jssRelative === '..' || __jssRelative.startsWith('..' + {path_namespace}.sep) || {path_namespace}.isAbsolute(__jssRelative)) return __jssDenied; return __jssTarget; }})()"
     );
     let mut changed_line = line.to_owned();
     changed_line.replace_range(call, &replacement);
@@ -658,12 +760,16 @@ fn replace_shell_template_with_exec_file(finding: &Finding, source: &str) -> Opt
 /// JavaScript, CSS, URL or attribute contexts. Ambiguous and already encoded expressions are
 /// declined, and the ordinary browser proof still has to show exploit closure and preserved text.
 fn escape_html_text_expression(finding: &Finding, source: &str) -> Option<String> {
-    if finding.class != VulnClass::Xss
-        || !matches!(
-            sink_callee(finding).as_str(),
-            "innerHTML" | "outerHTML" | "insertAdjacentHTML" | "send" | "end" | "write" | "html"
-        )
-    {
+    let sink = sink_callee(finding);
+    let explicit_html_sink = matches!(
+        sink.as_str(),
+        "innerHTML" | "outerHTML" | "insertAdjacentHTML" | "html"
+    );
+    let generic_response_sink = matches!(sink.as_str(), "send" | "end" | "write");
+    if finding.class != VulnClass::Xss || (!explicit_html_sink && !generic_response_sink) {
+        return None;
+    }
+    if sink == "html" && !request_context_html_response_sink(finding) {
         return None;
     }
     let source_expression = finding.source.expr.trim();
@@ -680,7 +786,12 @@ fn escape_html_text_expression(finding: &Finding, source: &str) -> Option<String
         .flatten();
     let (at, target) = direct.or_else(|| traced_html_template_expression(finding, source))?;
     let line = source.get(at.clone())?;
-    if !unambiguous_html_text_context(line, target.clone()) {
+    let absolute_target = at.start + target.start..at.start + target.end;
+    // This operator is deliberately limited to a complete, sink-anchored template.  Bare values,
+    // string concatenations, and helper-wrapped expressions do not expose their final HTML context,
+    // even when the API itself consumes HTML.
+    let context = template_context_at_sink(source, finding, absolute_target)?;
+    if !unambiguous_html_text_context(&context.before, &context.after, generic_response_sink) {
         return None;
     }
     let expression = line.get(target.clone())?.trim();
@@ -696,13 +807,30 @@ fn escape_html_text_expression(finding: &Finding, source: &str) -> Option<String
         return None;
     }
     let replacement = format!(
-        "String({expression}).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;')"
+        "String(({expression})).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;')"
     );
     let mut changed_line = line.to_owned();
     changed_line.replace_range(target.clone(), &replacement);
     let mut changed = source.to_owned();
     changed.replace_range(at, &changed_line);
     (changed != source).then_some(changed)
+}
+
+/// Distinguish response-level context methods such as Hono's `c.html(...)` from DOM, jQuery, and
+/// Cheerio `.html(...)` calls.  The receiver must be the same simple context whose request member
+/// produced the tainted HTTP value; names are recovered from the current finding, never a recipe.
+fn request_context_html_response_sink(finding: &Finding) -> bool {
+    if finding.source.kind != "http" {
+        return false;
+    }
+    let api = finding.sink.api.trim().trim_end_matches(" =");
+    let Some(receiver) = api.strip_suffix(".html") else {
+        return false;
+    };
+    simple_identifier(receiver)
+        && [format!("{receiver}.req."), format!("{receiver}.request.")]
+            .iter()
+            .any(|prefix| finding.source.expr.trim().starts_with(prefix))
 }
 
 /// Resolve a source that was assigned to one local and then interpolated into one template. The
@@ -746,8 +874,141 @@ fn traced_html_template_expression(
         return None;
     };
     let expression = enclosing_template_expression(line, occurrence.clone())?;
-    (expression_matches(line.get(expression.clone())?, identifier).len() == 1)
-        .then_some((at, expression))
+    let value = line.get(expression.clone())?;
+    (expression_matches(value, identifier).len() == 1
+        && safe_traced_html_text_fallback(value, identifier, finding, source))
+    .then_some((at, expression))
+}
+
+/// A traced interpolation may preserve a scalar fallback chain, but it may not wrap the tainted
+/// value in a helper or combine it with trusted markup. Encoding the whole result of such an
+/// expression would double-encode an existing sanitizer or turn intentionally rendered HTML into
+/// visible text. Additional fallback identifiers are accepted only when the current file proves
+/// that they are values read from the same HTTP request context.
+fn safe_traced_html_text_fallback(
+    expression: &str,
+    tainted: &str,
+    finding: &Finding,
+    source: &str,
+) -> bool {
+    let Some(operands) = split_scalar_fallback_chain(expression) else {
+        return false;
+    };
+    operands.first().is_some_and(|value| *value == tainted)
+        && operands.iter().all(|operand| {
+            *operand == tainted
+                || safe_html_text_literal(operand)
+                || (simple_identifier(operand)
+                    && request_context_assignment(source, operand, finding))
+        })
+}
+
+fn split_scalar_fallback_chain(expression: &str) -> Option<Vec<&str>> {
+    let bytes = expression.as_bytes();
+    let mut quote = None;
+    let mut escaped = false;
+    let mut operator = None;
+    let mut start = 0usize;
+    let mut operands = Vec::new();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let byte = *bytes.get(index)?;
+        if let Some(active) = quote {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(byte, b'\'' | b'"') {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
+        let found = match bytes.get(index..index + 2) {
+            Some(b"||") => Some("||"),
+            Some(b"??") => Some("??"),
+            _ => None,
+        };
+        if let Some(found) = found {
+            if operator.is_some_and(|operator| operator != found) {
+                return None;
+            }
+            operator = Some(found);
+            let operand = expression.get(start..index)?.trim();
+            if operand.is_empty() {
+                return None;
+            }
+            operands.push(operand);
+            index += 2;
+            start = index;
+            continue;
+        }
+        // Anything beyond identifiers, quoted scalars and a fallback operator is ambiguous here.
+        if !byte.is_ascii_alphanumeric() && !matches!(byte, b'_' | b'$' | b'.' | b' ' | b'\t') {
+            return None;
+        }
+        index += 1;
+    }
+    if quote.is_some() || escaped {
+        return None;
+    }
+    let operand = expression.get(start..)?.trim();
+    if operand.is_empty() {
+        return None;
+    }
+    operands.push(operand);
+    Some(operands)
+}
+
+fn safe_html_text_literal(value: &str) -> bool {
+    parse_js_string(value).is_some_and(|value| !value.contains(['<', '>', '&', '"', '\'']))
+}
+
+fn request_context_assignment(source: &str, identifier: &str, finding: &Finding) -> bool {
+    let expression = finding.source.expr.trim();
+    let prefix = if let Some(at) = expression.find(".req.") {
+        expression.get(..at + ".req.".len())
+    } else if let Some(at) = expression.find(".request.") {
+        expression.get(..at + ".request.".len())
+    } else if expression.starts_with("req.") {
+        Some("req.")
+    } else if expression.starts_with("request.") {
+        Some("request.")
+    } else {
+        None
+    };
+    let Some(prefix) = prefix else {
+        return false;
+    };
+    let mut matches = 0usize;
+    for line in source.lines() {
+        let line = line.trim();
+        let declaration = ["const ", "let ", "var "]
+            .into_iter()
+            .find_map(|keyword| line.strip_prefix(keyword));
+        let Some(declaration) = declaration else {
+            continue;
+        };
+        let Some(rest) = declaration.strip_prefix(identifier) else {
+            continue;
+        };
+        if rest.starts_with(|character: char| character.is_ascii_alphanumeric() || character == '_')
+        {
+            continue;
+        }
+        let Some(value) = rest.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        if value.trim_start().starts_with(prefix) {
+            matches += 1;
+        }
+    }
+    matches == 1
 }
 
 fn enclosing_template_expression(line: &str, target: Range<usize>) -> Option<Range<usize>> {
@@ -765,40 +1026,292 @@ fn enclosing_template_expression(line: &str, target: Range<usize>) -> Option<Ran
     result
 }
 
-fn unambiguous_html_text_context(line: &str, target: Range<usize>) -> bool {
-    let Some(before) = line.get(..target.start) else {
-        return false;
+struct HtmlTemplateContext {
+    before: String,
+    after: String,
+}
+
+/// Parse the template passed to the planned sink, discarding JavaScript interpolation bodies before
+/// classifying the HTML context. Nested templates are declined: treating their backticks as the
+/// outer boundary can turn script or attribute data into a false HTML-text match.
+fn template_context_at_sink(
+    source: &str,
+    finding: &Finding,
+    target: Range<usize>,
+) -> Option<HtmlTemplateContext> {
+    let sink_line = line_range(source, finding.sink.line as usize)?;
+    let line = source.get(sink_line.clone())?;
+    let sink_api = finding.sink.api.trim().trim_end_matches(" =");
+    let occurrences = expression_matches(line, sink_api);
+    let [sink_occurrence] = occurrences.as_slice() else {
+        return None;
     };
-    let Some(after) = line.get(target.end..) else {
+    let sink_end = sink_line.start + sink_occurrence.end;
+    let call_open = sink_end + source.get(sink_end..target.start)?.find('(')?;
+    if !source.get(sink_end..call_open)?.trim().is_empty() {
+        return None;
+    }
+    let open = call_open + 1 + source.get(call_open + 1..target.start)?.find('`')?;
+    if !source.get(call_open + 1..open)?.trim().is_empty() {
+        // The template must be the complete first argument.  A concatenated prefix, helper call,
+        // tagged template, or a template in a later argument can choose a different output context.
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut before = String::new();
+    let mut after = String::new();
+    let mut found = false;
+    let mut static_start = open + 1;
+    let mut index = static_start;
+    while let Some(&byte) = bytes.get(index) {
+        if byte == b'\\' {
+            index += 2;
+            continue;
+        }
+        if byte == b'`' {
+            if !found || target.end > index {
+                return None;
+            }
+            if !matches!(
+                source.get(index + 1..)?.trim_start().as_bytes().first(),
+                Some(b',' | b')')
+            ) {
+                // A suffix operator or wrapper means the template is not the complete argument.
+                return None;
+            }
+            after.push_str(source.get(static_start..index)?);
+            return Some(HtmlTemplateContext { before, after });
+        }
+        if bytes.get(index..index + 2) == Some(b"${") {
+            let static_text = source.get(static_start..index)?;
+            if found {
+                after.push_str(static_text);
+            } else {
+                before.push_str(static_text);
+            }
+            let expression_start = index + 2;
+            let expression_end = matching_simple_template_expression(source, expression_start)?;
+            let expression = source.get(expression_start..expression_end)?;
+            let leading = expression.len() - expression.trim_start().len();
+            let trailing = expression.trim_end().len();
+            let trimmed = expression_start + leading..expression_start + trailing;
+            if trimmed == target {
+                if found {
+                    return None;
+                }
+                found = true;
+            } else if trimmed.start <= target.start && target.end <= trimmed.end {
+                return None;
+            } else {
+                // Any other interpolation can create markup, repeat a derived alias, or change the
+                // target's output contract.  This small operator handles exactly one interpolation.
+                return None;
+            }
+            index = expression_end + 1;
+            static_start = index;
+            continue;
+        }
+        index += 1;
+    }
+    None
+}
+
+fn matching_simple_template_expression(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 1usize;
+    let mut quote = None;
+    let mut index = start;
+    while let Some(&byte) = bytes.get(index) {
+        if let Some(active) = quote {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(byte, b'\'' | b'"') {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
+        if byte == b'`' {
+            return None;
+        }
+        if bytes.get(index..index + 2) == Some(b"//") {
+            index = source
+                .get(index..)?
+                .find('\n')
+                .map_or(bytes.len(), |at| index + at + 1);
+            continue;
+        }
+        if bytes.get(index..index + 2) == Some(b"/*") {
+            index += source.get(index + 2..)?.find("*/")? + 4;
+            continue;
+        }
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+fn unambiguous_html_text_context(before: &str, after: &str, require_static_markup: bool) -> bool {
+    // JavaScript escape sequences can synthesize HTML delimiters after source-level parsing
+    // (`\x3cscript>`).  This small operator intentionally handles literal static HTML only.
+    if before.contains('\\') || after.contains('\\') {
         return false;
-    };
+    }
     let lower = before.to_ascii_lowercase();
-    let open = |tag: &str| lower.rfind(&format!("<{tag}"));
-    let close = |tag: &str| lower.rfind(&format!("</{tag}"));
-    if ["script", "style"]
-        .into_iter()
-        .any(|tag| open(tag).is_some_and(|start| close(tag).is_none_or(|end| start > end)))
-        || lower
-            .rfind("<!--")
-            .is_some_and(|start| lower.rfind("-->").is_none_or(|end| start > end))
-    {
+    // HTML has several non-obvious comment terminators (`<!-->`, `<!--->`, `--!>`).  Comments are
+    // uncommon in response templates and unnecessary for this operator, so any prior opener makes
+    // the context ambiguous and is declined rather than partially reimplementing the tokenizer.
+    if lower.contains("<!--") {
         return false;
     }
-    let last_open = before.rfind('<');
-    let last_close = before.rfind('>');
-    if last_open.is_some_and(|start| last_close.is_none_or(|end| start > end)) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Text,
+        Tag {
+            quote: Option<u8>,
+            raw_after: Option<u8>,
+        },
+        RawText(u8),
+    }
+
+    let bytes = lower.as_bytes();
+    let mut state = State::Text;
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let Some(&byte) = bytes.get(index) else {
+            break;
+        };
+        match state {
+            State::Text => {
+                if byte == b'<' {
+                    let mut name_at = index + 1;
+                    let closing = bytes.get(name_at) == Some(&b'/');
+                    if closing {
+                        name_at += 1;
+                    }
+                    while bytes.get(name_at).is_some_and(u8::is_ascii_whitespace) {
+                        name_at += 1;
+                    }
+                    let mut name_end = name_at;
+                    while bytes
+                        .get(name_end)
+                        .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+                    {
+                        name_end += 1;
+                    }
+                    let name = lower.get(name_at..name_end).unwrap_or_default();
+                    let raw_after = (!closing).then_some(match name {
+                        "script" => 1,
+                        "style" => 2,
+                        "xmp" => 3,
+                        "noscript" => 4,
+                        "noembed" => 5,
+                        "noframes" => 6,
+                        "plaintext" => 7,
+                        "iframe" => 8,
+                        "title" => 9,
+                        "textarea" => 10,
+                        _ => 0,
+                    });
+                    state = State::Tag {
+                        quote: None,
+                        raw_after,
+                    };
+                }
+                index += 1;
+            }
+            State::Tag {
+                mut quote,
+                raw_after,
+            } => {
+                if let Some(active) = quote {
+                    if byte == active {
+                        quote = None;
+                    }
+                    state = State::Tag { quote, raw_after };
+                    index += 1;
+                    continue;
+                }
+                if matches!(byte, b'\'' | b'"') {
+                    let follows_equal = bytes
+                        .get(..index)
+                        .and_then(|prefix| prefix.iter().rfind(|byte| !byte.is_ascii_whitespace()))
+                        == Some(&b'=');
+                    if !follows_equal {
+                        return false;
+                    }
+                    state = State::Tag {
+                        quote: Some(byte),
+                        raw_after,
+                    };
+                    index += 1;
+                    continue;
+                }
+                if byte == b'>' {
+                    state = match raw_after {
+                        Some(kind @ 1..=10) => State::RawText(kind),
+                        _ => State::Text,
+                    };
+                }
+                index += 1;
+            }
+            State::RawText(kind) => {
+                let name: &[u8] = match kind {
+                    1 => b"script",
+                    2 => b"style",
+                    3 => b"xmp",
+                    4 => b"noscript",
+                    5 => b"noembed",
+                    6 => b"noframes",
+                    7 => b"plaintext",
+                    8 => b"iframe",
+                    9 => b"title",
+                    10 => b"textarea",
+                    _ => return false,
+                };
+                if kind != 7 && raw_text_closing_tag(bytes, index, name) {
+                    state = State::Tag {
+                        quote: None,
+                        raw_after: None,
+                    };
+                    index += 2 + name.len();
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+    if state != State::Text {
         return false;
     }
-    let nearby = format!(
-        "{}{}",
-        before.to_ascii_lowercase(),
-        after.to_ascii_lowercase()
-    );
-    !nearby.contains("javascript:")
-        && !nearby.contains("data:text/html")
-        && !nearby.contains("srcdoc")
-        && !nearby.contains("onerror=")
-        && !nearby.contains("onclick=")
+    if require_static_markup && !(before.contains('<') && after.contains('>')) {
+        return false;
+    }
+    true
+}
+
+fn raw_text_closing_tag(bytes: &[u8], index: usize, name: &[u8]) -> bool {
+    bytes.get(index..index + 2) == Some(b"</")
+        && bytes.get(index + 2..index + 2 + name.len()) == Some(name)
+        && bytes
+            .get(index + 2 + name.len())
+            .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(*byte, b'>' | b'/'))
 }
 
 /// Replace a raw global fetch with a socket-pinned HTTP(S) implementation. The emitted helper is
@@ -1137,6 +1650,46 @@ fn direct_request_leaf_expression(value: &str) -> bool {
     }
 }
 
+fn direct_request_path_expression(value: &str) -> bool {
+    if !simple_member_expression(value) {
+        return false;
+    }
+    let parts: Vec<_> = value.split('.').collect();
+    match parts.as_slice() {
+        [receiver, member]
+            if matches!(*receiver, "req" | "request") && matches!(*member, "path" | "url") =>
+        {
+            true
+        }
+        [receiver, collection, _leaf]
+            if matches!(*receiver, "req" | "request")
+                && matches!(*collection, "body" | "query" | "params") =>
+        {
+            true
+        }
+        ["ctx", "request", collection, _leaf]
+            if matches!(*collection, "body" | "query" | "params") =>
+        {
+            true
+        }
+        _ => false,
+    }
+}
+
+fn path_flow_is_structurally_linked(finding: &Finding) -> bool {
+    let sink_file = finding.sink.file.as_deref().unwrap_or(&finding.file);
+    if sink_file == finding.file && finding.sink.line == finding.source.line {
+        return true;
+    }
+    finding.trace.iter().any(|step| {
+        step.line == finding.source.line
+            && step.file.as_deref().is_none_or(|file| file == finding.file)
+            && (step.note == "interpolated into a template"
+                || step.note.starts_with("passed to ")
+                || step.note.starts_with("through path."))
+    })
+}
+
 fn expression_matches(haystack: &str, expression: &str) -> Vec<Range<usize>> {
     haystack
         .match_indices(expression)
@@ -1169,38 +1722,47 @@ fn find_word(haystack: &str, needle: &str) -> Option<usize> {
 }
 
 fn has_path_namespace(source: &str) -> bool {
-    source.contains("require('path')")
-        || source.contains("require(\"path\")")
-        || source.contains("require('node:path')")
-        || source.contains("require(\"node:path\")")
-        || source.contains("import path from 'path'")
-        || source.contains("import path from \"path\"")
-        || source.contains("import path from 'node:path'")
-        || source.contains("import path from \"node:path\"")
-        || source.contains("import * as path from 'path'")
-        || source.contains("import * as path from \"path\"")
-        || source.contains("import * as path from 'node:path'")
-        || source.contains("import * as path from \"node:path\"")
+    has_module_namespace(source, "path", &["path", "node:path"])
 }
 
 fn has_fs_namespace(source: &str) -> bool {
-    source.contains("require('fs')")
-        || source.contains("require(\"fs\")")
-        || source.contains("require('node:fs')")
-        || source.contains("require(\"node:fs\")")
-        || source.contains("import fs from 'fs'")
-        || source.contains("import fs from \"fs\"")
-        || source.contains("import fs from 'node:fs'")
-        || source.contains("import fs from \"node:fs\"")
-        || source.contains("import * as fs from 'fs'")
-        || source.contains("import * as fs from \"fs\"")
-        || source.contains("import * as fs from 'node:fs'")
-        || source.contains("import * as fs from \"node:fs\"")
+    has_module_namespace(source, "fs", &["fs", "node:fs"])
 }
 
-fn path_call_with_request(line: &str, expression: &str) -> Option<(Range<usize>, String)> {
+fn has_module_namespace(source: &str, binding: &str, modules: &[&str]) -> bool {
+    source.lines().any(|line| {
+        let statement = line.trim().trim_end_matches(';').trim_end();
+        modules.iter().any(|module| {
+            let single = format!("'{module}'");
+            let double = format!("\"{module}\"");
+            [
+                format!("const {binding} = require({single})"),
+                format!("const {binding} = require({double})"),
+                format!("let {binding} = require({single})"),
+                format!("let {binding} = require({double})"),
+                format!("var {binding} = require({single})"),
+                format!("var {binding} = require({double})"),
+                format!("import {binding} from {single}"),
+                format!("import {binding} from {double}"),
+                format!("import * as {binding} from {single}"),
+                format!("import * as {binding} from {double}"),
+            ]
+            .iter()
+            .any(|candidate| statement == candidate)
+        })
+    })
+}
+
+fn path_call_with_request(
+    source: &str,
+    line: &str,
+    expression: &str,
+) -> Option<(Range<usize>, String)> {
+    let mut matches = Vec::new();
     for callee in ["path.join", "path.resolve"] {
-        for (start, _) in line.match_indices(callee) {
+        let mut offset = 0;
+        while let Some(relative) = find_word(line.get(offset..)?, callee) {
+            let start = offset + relative;
             let open = start + callee.len() + line.get(start + callee.len()..)?.find('(')?;
             let close = matching_paren(line, open)?;
             let arguments = split_top_level(line.get(open + 1..close)?, ',')?;
@@ -1208,13 +1770,29 @@ fn path_call_with_request(line: &str, expression: &str) -> Option<(Range<usize>,
                 && candidate.trim() == expression
             {
                 let root = root.trim();
-                if !root.is_empty() && !root.contains([';', '\n', '\r']) {
-                    return Some((start..close + 1, root.to_owned()));
+                if trusted_path_root(source, root) {
+                    matches.push((start..close + 1, root.to_owned()));
                 }
             }
+            offset = start + callee.len();
         }
     }
-    None
+    let [matched] = matches.as_slice() else {
+        return None;
+    };
+    Some(matched.clone())
+}
+
+fn trusted_path_root(_source: &str, root: &str) -> bool {
+    matches!(root, "__dirname" | "process.cwd()") || js_string_literal(root)
+}
+
+fn js_string_literal(value: &str) -> bool {
+    serde_json::from_str::<String>(value).is_ok()
+        || (value.len() >= 2
+            && value.starts_with('\'')
+            && value.ends_with('\'')
+            && !value[1..value.len() - 1].contains(['\'', '\\', '\n', '\r']))
 }
 
 /// Capture a literal serving root from a template such as `public/css/${req.path}`. A static
@@ -1981,23 +2559,105 @@ try {\n\
 
     #[test]
     fn root_confinement_captures_root_and_rejects_non_read_sinks() {
-        let source = "const fs = require('node:fs')\nconst path = require('node:path')\nconst file = path.join(PUBLIC, req.params.name)\nfs.readFile(file, done)\n";
-        let mut finding = finding(3);
+        let source = "const fs = require('node:fs')\nconst path = require('node:path')\nconst file = path.join('public', req.params.name)\nfs.readFile(file, done)\n";
+        let mut finding = finding(4);
         finding.class = VulnClass::PathTraversal;
         finding.source.expr = "req.params.name".to_owned();
         finding.source.line = 3;
         finding.sink.api = "fs.readFile".to_owned();
+        finding.trace = vec![TraceStep {
+            file: None,
+            line: 3,
+            col: 37,
+            note: "through path.join()".to_owned(),
+        }];
         let recipe = typed_recipe(
             "path-traversal",
             "readFile",
             FixOperator::ConstrainPathToCanonicalRoot,
         );
         let changed = materialize_fix(&finding, source, &recipe).unwrap();
-        assert!(changed.contains("fs.realpathSync(path.resolve(PUBLIC))"));
+        assert!(changed.contains("fs.realpathSync(path.resolve('public'))"));
         assert!(changed.contains("path.relative(__jssRoot, __jssTarget)"));
+        assert!(changed.contains("return __jssDenied"));
+        assert!(changed.contains("catch (__jssError) { return __jssCandidate; }"));
+        assert!(!changed.contains("throw new Error('invalid path')"));
 
         finding.sink.api = "fs.writeFile".to_owned();
         assert!(materialize_fix(&finding, source, &recipe).is_none());
+    }
+
+    #[test]
+    fn canonical_path_control_selects_a_real_file_below_the_captured_root() {
+        let checkout = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(checkout.path().join("public/css/nested")).unwrap();
+        std::fs::write(checkout.path().join("public/css/nested/app.css"), "body{}").unwrap();
+        let source = "const fs = require('node:fs')\nconst path = require('node:path')\nconst file = `public/css/${req.path}`\nfs.readFile(file, done)\n";
+        let mut finding = finding(4);
+        finding.class = VulnClass::PathTraversal;
+        finding.source.expr = "req.path".to_owned();
+        finding.source.line = 3;
+        finding.sink.api = "fs.readFile".to_owned();
+        finding.trace = vec![TraceStep {
+            file: None,
+            line: 3,
+            col: 36,
+            note: "interpolated into a template".to_owned(),
+        }];
+        assert_eq!(
+            canonical_path_benign_value(&finding, source, checkout.path()).as_deref(),
+            Some("nested/app.css")
+        );
+    }
+
+    #[test]
+    fn root_confinement_declines_untrusted_or_unlinked_shapes() {
+        let recipe = typed_recipe(
+            "path-traversal",
+            "",
+            FixOperator::ConstrainPathToCanonicalRoot,
+        );
+        let mut finding = finding(4);
+        finding.class = VulnClass::PathTraversal;
+        finding.source.expr = "req.params.name".to_owned();
+        finding.source.line = 3;
+        finding.sink.api = "fs.readFile".to_owned();
+
+        let tainted_root = "const fs = require('node:fs')\nconst path = require('node:path')\nconst file = path.join(req.query.root, req.params.name)\nfs.readFile(file, done)\n";
+        assert!(materialize_fix(&finding, tainted_root, &recipe).is_none());
+
+        let unlinked = "const fs = require('node:fs')\nconst path = require('node:path')\nconst file = path.join('public', req.params.name)\nfs.readFile(file, done)\n";
+        assert!(materialize_fix(&finding, unlinked, &recipe).is_none());
+
+        finding.source.expr = "entry.path".to_owned();
+        let non_request = "const fs = require('node:fs')\nconst path = require('node:path')\nconst file = path.join('public', entry.path)\nfs.readFile(file, done)\n";
+        assert!(materialize_fix(&finding, non_request, &recipe).is_none());
+
+        finding.source.expr = "req.params.name".to_owned();
+        finding.trace = vec![TraceStep {
+            file: None,
+            line: 3,
+            col: 34,
+            note: "through path.join()".to_owned(),
+        }];
+        let wrong_callee = "const fs = require('node:fs')\nconst path = require('node:path')\nconst file = xpath.join('public', req.params.name)\nfs.readFile(file, done)\n";
+        assert!(materialize_fix(&finding, wrong_callee, &recipe).is_none());
+
+        let shadowable_root = "const fs = require('node:fs')\nconst path = require('node:path')\nconst PUBLIC = 'public'\nconst file = path.join(PUBLIC, req.params.name)\nfs.readFile(file, done)\n";
+        assert!(materialize_fix(&finding, shadowable_root, &recipe).is_none());
+
+        let ambiguous = "const fs = require('node:fs')\nconst path = require('node:path')\nconst a = path.join('public', req.params.name), b = path.resolve('backup', req.params.name)\nfs.readFile(a, done)\n";
+        assert!(materialize_fix(&finding, ambiguous, &recipe).is_none());
+    }
+
+    #[test]
+    fn module_namespace_detection_requires_the_exact_expected_binding() {
+        assert!(has_path_namespace("const path = require('node:path')\n"));
+        assert!(has_fs_namespace("import * as fs from \"node:fs\";\n"));
+        assert!(!has_path_namespace("const { join } = require('path')\n"));
+        assert!(!has_path_namespace("const p = require('path')\n"));
+        assert!(!has_fs_namespace("const { readFile } = require('fs')\n"));
+        assert!(!has_fs_namespace("const fs = require('fs').promises\n"));
     }
 
     #[test]
@@ -2211,7 +2871,7 @@ try {\n\
             &typed_recipe("xss", "send", FixOperator::EscapeHtmlTextExpression),
         )
         .expect("a unique expression in HTML text should be encoded");
-        assert!(changed.contains("<h1>Hello ${String(req.query.name)"));
+        assert!(changed.contains("<h1>Hello ${String((req.query.name))"));
         assert!(changed.contains("replace(/&/g, '&amp;')"));
         assert!(changed.contains("replace(/'/g, '&#39;')"));
         assert!(changed.contains("</h1>"));
@@ -2219,8 +2879,8 @@ try {\n\
 
     #[test]
     fn html_text_operator_follows_one_trace_and_preserves_a_fallback_expression() {
-        let source = "const errorDescription = c.req.query(\"error_description\")\nreturn c.html(`\n  <p>${errorDescription || error || \"No authorization code returned.\"}</p>\n`)\n";
-        let mut finding = finding(2);
+        let source = "const errorDescription = c.req.query(\"error_description\")\nconst error = c.req.query(\"error\")\nreturn c.html(`\n  <p>${errorDescription || error || \"No authorization code returned.\"}</p>\n`)\n";
+        let mut finding = finding(3);
         finding.class = VulnClass::Xss;
         finding.source.expr = "c.req.query(\"error_description\")".to_owned();
         finding.source.line = 1;
@@ -2234,7 +2894,7 @@ try {\n\
             },
             TraceStep {
                 file: None,
-                line: 3,
+                line: 4,
                 col: 9,
                 note: "interpolated into a template".to_owned(),
             },
@@ -2246,9 +2906,102 @@ try {\n\
         )
         .expect("one traced HTML text interpolation should be encoded");
         assert!(changed.contains(
-            "${String(errorDescription || error || \"No authorization code returned.\").replace(/&/g, '&amp;')"
+            "${String((errorDescription || error || \"No authorization code returned.\")).replace(/&/g, '&amp;')"
         ));
-        assert!(!changed.contains("${String(errorDescription).replace"));
+        assert!(!changed.contains("${String((errorDescription)).replace"));
+    }
+
+    #[test]
+    fn traced_html_fallback_accepts_other_values_from_the_same_request_context() {
+        let source = "const code = c.req.query(\"code\")\nconst error = c.req.query(\"error\")\nconst errorDescription = c.req.query(\"error_description\")\n";
+        let mut finding = finding(1);
+        finding.class = VulnClass::Xss;
+        finding.source.kind = "http";
+        finding.source.expr = "c.req.query(\"error_description\")".to_owned();
+        assert!(safe_traced_html_text_fallback(
+            "errorDescription || error || \"No authorization code returned.\"",
+            "errorDescription",
+            &finding,
+            source,
+        ));
+    }
+
+    #[test]
+    fn html_text_operator_declines_a_sequence_expression() {
+        let source =
+            "const value = c.req.query(\"value\")\nreturn c.html(`<p>${value, fallback}</p>`)\n";
+        let mut finding = finding(2);
+        finding.class = VulnClass::Xss;
+        finding.source.expr = "c.req.query(\"value\")".to_owned();
+        finding.source.line = 1;
+        finding.sink.api = "c.html".to_owned();
+        finding.trace = vec![
+            TraceStep {
+                file: None,
+                line: 1,
+                col: 7,
+                note: "assigned to `value`".to_owned(),
+            },
+            TraceStep {
+                file: None,
+                line: 2,
+                col: 22,
+                note: "interpolated into a template".to_owned(),
+            },
+        ];
+        assert!(
+            materialize_fix(
+                &finding,
+                source,
+                &typed_recipe("xss", "html", FixOperator::EscapeHtmlTextExpression),
+            )
+            .is_none(),
+            "a comma expression may discard the tainted value and is not a scalar fallback"
+        );
+    }
+
+    #[test]
+    fn html_text_operator_declines_traced_helpers_sanitizers_and_markup_fallbacks() {
+        let recipe = typed_recipe("xss", "html", FixOperator::EscapeHtmlTextExpression);
+        for interpolation in [
+            "renderItems(value)",
+            "he.encode(value)",
+            "encodeHTML(value)",
+            "DOMPurify.sanitize(value)",
+            "xss(value)",
+            "sanitize(value)",
+            "raw(value)",
+            "value + '<br>'",
+            "value || '<em>none</em>'",
+            "value || trustedHtml",
+        ] {
+            let source = format!(
+                "const value = c.req.query(\"value\")\nconst trustedHtml = renderTrusted()\nreturn c.html(`<p>${{{interpolation}}}</p>`)\n"
+            );
+            let mut finding = finding(3);
+            finding.class = VulnClass::Xss;
+            finding.source.expr = "c.req.query(\"value\")".to_owned();
+            finding.source.line = 1;
+            finding.sink.api = "c.html".to_owned();
+            finding.trace = vec![
+                TraceStep {
+                    file: None,
+                    line: 1,
+                    col: 7,
+                    note: "assigned to `value`".to_owned(),
+                },
+                TraceStep {
+                    file: None,
+                    line: 3,
+                    col: 22,
+                    note: "interpolated into a template".to_owned(),
+                },
+            ];
+            assert!(
+                materialize_fix(&finding, &source, &recipe).is_none(),
+                "unsafe traced expression was edited: {interpolation}"
+            );
+        }
     }
 
     #[test]
@@ -2305,6 +3058,122 @@ try {\n\
         }
         finding.sink.api = "location.href".to_owned();
         assert!(materialize_fix(&finding, "location.href = req.query.name\n", &recipe,).is_none());
+    }
+
+    #[test]
+    fn html_text_operator_declines_multiline_contexts_and_generic_bare_values() {
+        let recipe = typed_recipe("xss", "", FixOperator::EscapeHtmlTextExpression);
+        let mut finding = finding(2);
+        finding.class = VulnClass::Xss;
+        finding.source.expr = "req.query.name".to_owned();
+        finding.source.line = 2;
+        finding.sink.api = "res.send".to_owned();
+        for source in [
+            "res.send(`<script>\nshow(${req.query.name})\n</script>`)\n",
+            "res.send(`<a\n href=\"${req.query.name}\">profile</a>`)\n",
+            "res.send(`<!--\n${req.query.name}\n-->`)\n",
+        ] {
+            assert!(
+                materialize_fix(&finding, source, &recipe).is_none(),
+                "unsafe multiline context was edited: {source}"
+            );
+        }
+        finding.source.line = 1;
+        finding.sink.line = 1;
+        assert!(
+            materialize_fix(&finding, "res.send(req.query.name)\n", &recipe).is_none(),
+            "generic response sinks require a proven HTML template context"
+        );
+    }
+
+    #[test]
+    fn html_text_operator_declines_nested_templates_and_expression_markup_tokens() {
+        let recipe = typed_recipe("xss", "html", FixOperator::EscapeHtmlTextExpression);
+        let mut finding = finding(1);
+        finding.class = VulnClass::Xss;
+        finding.source.expr = "c.req.name".to_owned();
+        finding.source.line = 1;
+        finding.sink.line = 1;
+        finding.sink.api = "c.html".to_owned();
+        for source in [
+            "c.html(`<script>init(${JSON.stringify(xs.map(i => `${i}`))}); show(${c.req.name})</script>`)\n",
+            "c.html(`<a href=\"${n > 0 ? '' : ''}${c.req.name}\">profile</a>`)\n",
+            "c.html(`<a href=\"${xs.map(i => i > 0).join('')} ${c.req.name}\">profile</a>`)\n",
+        ] {
+            assert!(
+                materialize_fix(&finding, source, &recipe).is_none(),
+                "nested or expression-derived markup context was edited: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn html_text_operator_tracks_quotes_and_declines_html_sink_non_text_contexts() {
+        let recipe = typed_recipe("xss", "html", FixOperator::EscapeHtmlTextExpression);
+        let mut finding = finding(1);
+        finding.class = VulnClass::Xss;
+        finding.source.expr = "c.req.name".to_owned();
+        finding.source.line = 1;
+        finding.sink.line = 1;
+        finding.sink.api = "c.html".to_owned();
+        for source in [
+            "c.html(`<a title=\"x>y\" href=\"${c.req.name}\">profile</a>`)\n",
+            "c.html(`<iframe srcdoc=\"<p>${c.req.name}</p>\"></iframe>`)\n",
+            "c.html(`<script>show(${c.req.name})</script>`)\n",
+            "c.html(`<style>.x{color:${c.req.name}}</style>`)\n",
+            "c.html(`<!-- ${c.req.name} -->`)\n",
+            "c.html(`<!--><script>-->${c.req.name}</script>`)\n",
+            "c.html(`<!-- a --!><script> -->${c.req.name}</script>`)\n",
+            "c.html(`<script/>${c.req.name}</script>`)\n",
+            "c.html(`<style/>${c.req.name}</style>`)\n",
+            "c.html(`<iframe/>${c.req.name}</iframe>`)\n",
+            "c.html(`<noscript/>${c.req.name}</noscript>`)\n",
+            "c.html(`<p a\"b>x \"<script>${c.req.name}</script>`)\n",
+            "c.html(`<p>${safe}</p><p>${c.req.name}</p>`)\n",
+            "c.html(`<p>${c.req.name}</p><p>${other}</p>`)\n",
+            "c.html(prefix + `${c.req.name}`)\n",
+            "c.html(\"<script>var value=\" + `${c.req.name}`)\n",
+            "c.html(layout(`${c.req.name}`))\n",
+            "c.html(`${c.req.name}` + suffix)\n",
+            "c.html(status, `${c.req.name}`)\n",
+            "c.html(\"<script>var value=\" + c.req.name + \"</script>\")\n",
+            "c.html(render(c.req.name))\n",
+            "c.html(c.req.name)\n",
+            "c.html(`<xmp>${c.req.name}</xmp>`)\n",
+            "c.html(`<noscript>${c.req.name}</noscript>`)\n",
+            "c.html(`<noembed>${c.req.name}</noembed>`)\n",
+            "c.html(`<noframes>${c.req.name}</noframes>`)\n",
+            "c.html(`<plaintext>${c.req.name}`)\n",
+            "c.html(`<iframe>${c.req.name}</iframe>`)\n",
+            "c.html(`<title>${c.req.name}</title>`)\n",
+            "c.html(`<textarea>${c.req.name}</textarea>`)\n",
+            "c.html(`\\x3cscript>show(${c.req.name})\\x3c/script>`)\n",
+            "c.html(`\\u003cscript>show(${c.req.name})\\u003c/script>`)\n",
+            "c.html(`<p>safe</p>`); c.html(`<p>${c.req.name}</p>`)\n",
+        ] {
+            assert!(
+                materialize_fix(&finding, source, &recipe).is_none(),
+                "non-text HTML sink context was edited: {source}"
+            );
+        }
+
+        let text = "c.html(`<p title=\"x>y\">Hello ${c.req.name}</p>`)\n";
+        assert!(
+            materialize_fix(&finding, text, &recipe).is_some(),
+            "a quoted greater-than in a completed tag must not hide a later text context"
+        );
+
+        for (api, source) in [
+            ("scriptEl.html", "scriptEl.html(`<p>${c.req.name}</p>`)\n"),
+            ("$.html", "$('script').html(`${c.req.name}`)\n"),
+            ("html", "html(`<p>${c.req.name}</p>`)\n"),
+        ] {
+            finding.sink.api = api.to_owned();
+            assert!(
+                materialize_fix(&finding, source, &recipe).is_none(),
+                "a DOM or unbound html receiver was treated as a response method: {source}"
+            );
+        }
     }
 
     #[test]

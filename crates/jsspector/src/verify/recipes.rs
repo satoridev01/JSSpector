@@ -187,6 +187,7 @@ pub enum FixOperator {
     UseTracedPathBasenameForLeafOnlyContract,
     ConstrainPathToCanonicalRoot,
     ConstrainArchiveEntryToCanonicalRoot,
+    NormalizeUrlPathBelowRoot,
     ReplaceShellTemplateWithExecFile,
     EscapeHtmlTextExpression,
     PinSsrfSocketLookup,
@@ -1028,7 +1029,8 @@ fn valid_recipe(recipe: &Recipe, class: &str) -> bool {
             FixOperator::UsePathBasenameForLeafOnlyContract
             | FixOperator::UseTracedPathBasenameForLeafOnlyContract
             | FixOperator::ConstrainPathToCanonicalRoot
-            | FixOperator::ConstrainArchiveEntryToCanonicalRoot => {
+            | FixOperator::ConstrainArchiveEntryToCanonicalRoot
+            | FixOperator::NormalizeUrlPathBelowRoot => {
                 recipe.class == "path-traversal"
             }
             FixOperator::ReplaceShellTemplateWithExecFile => recipe.class == "command-injection",
@@ -1096,6 +1098,7 @@ fn operator_name(operator: FixOperator) -> &'static str {
         FixOperator::ConstrainArchiveEntryToCanonicalRoot => {
             "constrain-archive-entry-to-canonical-root"
         }
+        FixOperator::NormalizeUrlPathBelowRoot => "normalize-url-path-below-root",
         FixOperator::ReplaceShellTemplateWithExecFile => "replace-shell-template-with-exec-file",
         FixOperator::EscapeHtmlTextExpression => "escape-html-text-expression",
         FixOperator::PinSsrfSocketLookup => "pin-ssrf-socket-lookup",
@@ -1523,6 +1526,16 @@ fn operator_schema(
                 "unique-write-target",
             ],
         ),
+        FixOperator::NormalizeUrlPathBelowRoot => (
+            "url-path-through-prefix-strip",
+            "relative-url-path-joined-below-root",
+            &[
+                "path-namespace-present",
+                "unique-prefix-strip-assignment",
+                "traced-path-join",
+                "read-only-send-file-sink",
+            ],
+        ),
         FixOperator::ReplaceShellTemplateWithExecFile => (
             "direct-request-member",
             "single-shell-template-slot",
@@ -1594,6 +1607,7 @@ fn operator_note(operator: FixOperator) -> String {
         FixOperator::UseTracedPathBasenameForLeafOnlyContract => "When a route trace proves one request collection was assigned to a single local and that local appears once in a path template, normalize the local to a basename at that interpolation and prove benign leaf access is preserved.".to_owned(),
         FixOperator::ConstrainPathToCanonicalRoot => "When nested paths are part of the route contract, resolve the requested path below the local root captured from the current path construction and reject candidates whose relative path escapes it. Prove legitimate nested access remains available.".to_owned(),
         FixOperator::ConstrainArchiveEntryToCanonicalRoot => "For an uploaded archive, capture the literal extraction root and entry-name expression from the current write sink, normalize separators, resolve the candidate below that root, and reject NUL, absolute, or parent-relative escapes before opening the validated target. Prove the exact ZIP Slip is blocked and an ordinary archive entry is still extracted.".to_owned(),
+        FixOperator::NormalizeUrlPathBelowRoot => "When a traced URL path is stripped of a route prefix and then joined beneath an application root for sendFile, normalize it through a synthetic POSIX root, convert backslashes, and remove only the synthetic leading slash. Decline ambiguous assignments or flows and prove nested legitimate files remain reachable.".to_owned(),
         FixOperator::ReplaceShellTemplateWithExecFile => "When a shell template consists only of fixed tokens plus one request member, pass the fixed executable and arguments separately through execFile with the shell disabled. Capture every token from the current checkout.".to_owned(),
         FixOperator::EscapeHtmlTextExpression => "When one simple tainted expression is inserted into an HTML text position, encode ampersand, angle brackets and both quote characters at that exact occurrence. Decline attribute, script, style, comment, ambiguous and already-encoded contexts, then require the browser exploit sandwich to prove closure and preserved visible text.".to_owned(),
         FixOperator::PinSsrfSocketLookup => "For a generic URL proxy, bind public-address validation to the socket lookup used by the HTTP request and repeat validation across redirects. The compiled operator supplies the guard; the public recipe contains no host, route, or payload.".to_owned(),

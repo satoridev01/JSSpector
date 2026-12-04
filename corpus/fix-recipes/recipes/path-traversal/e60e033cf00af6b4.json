@@ -1,0 +1,52 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "e60e033cf00af6b4",
+  "class": "path-traversal",
+  "sink": "sendFile",
+  "introduces": [
+    "String",
+    "normalize",
+    "posix"
+  ],
+  "note": "When a traced URL path is stripped of a route prefix and then joined beneath an application root for sendFile, normalize it through a synthetic POSIX root, convert backslashes, and remove only the synthetic leading slash. Decline ambiguous assignments or flows and prove nested legitimate files remain reachable.",
+  "operator": "normalize-url-path-below-root",
+  "maturity": "guidance",
+  "gates": {
+    "peer_reviewed": false,
+    "positive_fixtures": 0,
+    "negative_fixtures": 0,
+    "holdout_passed": false
+  },
+  "stats": {
+    "matched": 0,
+    "attempted": 0,
+    "materialized": 0,
+    "fix_proven": 0,
+    "independent_shapes": 0
+  },
+  "applicability": {
+    "class": "path-traversal",
+    "sink_family": "sendFile",
+    "source_shape": "url-path-through-prefix-strip",
+    "flow_shape": "relative-url-path-joined-below-root"
+  },
+  "preconditions": [
+    "path-namespace-present",
+    "unique-prefix-strip-assignment",
+    "traced-path-join",
+    "read-only-send-file-sink"
+  ],
+  "proof": [
+    "source-parses",
+    "original-exploit-reproduces",
+    "exact-exploit-blocked",
+    "benign-control-preserved",
+    "vulnerable-control-restored"
+  ],
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 0,
+  "first_try": 0
+}

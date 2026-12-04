@@ -612,7 +612,11 @@ fn run_with_policy(
         exploit_options.allow_unpublished_recipes,
     );
     let mut primary_recipes = vec![None; plans.len()];
-    for (index, (finding, planned)) in findings.iter().zip(plans.iter_mut()).enumerate() {
+    for ((finding, planned), primary_recipe) in findings
+        .iter()
+        .zip(plans.iter_mut())
+        .zip(primary_recipes.iter_mut())
+    {
         if planned.is_ok() {
             continue;
         }
@@ -622,7 +626,7 @@ fn run_with_policy(
                 continue;
             };
             emit_recipe_progress("exploit", recipe.id(), "plan_rescued", finding, None, None);
-            primary_recipes[index] = Some(resolved.id);
+            *primary_recipe = Some(resolved.id);
             *planned = Ok(resolved.plan);
             break;
         }
@@ -1425,8 +1429,8 @@ fn run_with_policy(
     let candidates: Vec<ExploitCandidates> = findings
         .iter()
         .zip(&plans)
-        .enumerate()
-        .map(|(index, (finding, planned))| {
+        .zip(primary_recipes)
+        .map(|((finding, planned), primary_recipe)| {
             let Some(base) = planned.as_ref().ok() else {
                 return ExploitCandidates::default();
             };
@@ -1469,7 +1473,7 @@ fn run_with_policy(
                 });
             }
             ExploitCandidates {
-                primary_recipe: primary_recipes[index].clone(),
+                primary_recipe,
                 preferred,
                 alternatives,
             }

@@ -341,6 +341,38 @@ class TokenPool:
             return _public_email(payload.get("email")), True
         return (None, True) if status == 404 else (None, False)
 
+    def owner_profile_readme(self, repo):
+        """Return ``(html_url, content, lookup_complete)`` for ``owner/owner`` README."""
+        owner = repo.split("/", 1)[0]
+        if not owner:
+            return None, None, False
+        quoted = urllib.parse.quote(owner, safe="")
+        session = self._next()
+        status, payload = session.call(
+            f"{API}/repos/{quoted}/{quoted}/readme", session.core
+        )
+        if status == 404:
+            return None, None, True
+        if status != 200 or not isinstance(payload, dict):
+            return None, None, False
+        encoded = payload.get("content")
+        html_url = payload.get("html_url")
+        if not isinstance(encoded, str):
+            return None, None, False
+        try:
+            content = base64.b64decode(encoded, validate=False).decode(
+                "utf-8", errors="replace"
+            )
+        except (ValueError, TypeError):
+            return None, None, False
+        if len(content.encode("utf-8")) > 256 * 1024:
+            return None, None, False
+        if not isinstance(html_url, str) or not html_url.startswith(
+            f"https://github.com/{owner}/{owner}/"
+        ):
+            html_url = f"https://github.com/{owner}"
+        return html_url, content, True
+
     def repository(self, repo):
         """Repository metadata, or None when GitHub cannot provide it."""
         session = self._next()

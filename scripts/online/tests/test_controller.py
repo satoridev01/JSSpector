@@ -1954,6 +1954,33 @@ class ControllerTests(unittest.TestCase):
             ("security@organization.dev", True),
         )
 
+    def test_owner_profile_readme_decodes_the_standard_owner_repository(self) -> None:
+        pool = github.TokenPool(["token"])
+        pool.sessions[0].call = mock.Mock(
+            return_value=(
+                200,
+                {
+                    "content": base64.b64encode(
+                        b"## Connect with Me\nowner@project.dev\n"
+                    ).decode(),
+                    "html_url": "https://github.com/owner/owner/blob/main/README.md",
+                },
+            )
+        )
+
+        self.assertEqual(
+            pool.owner_profile_readme("owner/repo"),
+            (
+                "https://github.com/owner/owner/blob/main/README.md",
+                "## Connect with Me\nowner@project.dev\n",
+                True,
+            ),
+        )
+        pool.sessions[0].call.assert_called_once_with(
+            "https://api.github.com/repos/owner/owner/readme",
+            pool.sessions[0].core,
+        )
+
     def test_contact_extraction_prioritizes_security_sources_and_filters_noise(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             checkout = Path(temporary)
@@ -2018,6 +2045,33 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(
             {email for email, _source, _confidence in contacts},
             {"security@owner.dev", "maintainer@owner.dev"},
+        )
+
+    def test_contact_extraction_rejects_noreply_and_your_email_placeholders(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+            (checkout / "README.md").write_text(
+                "## Email\n"
+                "SMTP_FROM=noreply@vendorbridge.com\n"
+                "SMTP_USER=your-email@gmail.com\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                ["git", "-C", str(checkout), "add", "README.md"], check=True
+            )
+            contacts = controller.contact_emails_from_checkout(checkout, "owner/repo")
+
+        self.assertEqual(contacts, ())
+
+    def test_contact_extraction_reads_owner_profile_contact_section(self) -> None:
+        contacts = controller.contact_emails_from_owner_profile(
+            "# Developer\n\n## Connect with Me\n- patelshlok1411@gmail.com\n"
+        )
+
+        self.assertEqual(
+            contacts,
+            (("patelshlok1411@gmail.com", "GitHub owner profile README", "general"),),
         )
 
     def test_static_preflight_skips_before_scanning_without_email_or_pvr(self) -> None:

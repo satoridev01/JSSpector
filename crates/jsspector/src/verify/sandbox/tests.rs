@@ -1202,6 +1202,7 @@ function body(req, done) {
     catch (_) { done(Object.fromEntries(new URLSearchParams(raw))); }
   });
 }
+
 function session(req) {
   return ((req.headers.cookie || '').match(/(?:^|; )token=([^;]+)/) || [])[1];
 }
@@ -1320,6 +1321,132 @@ http.createServer((req, res) => {
     assert!(
         matches!(replay, Outcome::Verified { .. }),
         "the stored replay must reauthenticate and repeat write plus read, got {replay:?}"
+    );
+}
+
+#[test]
+fn an_authenticated_exact_replay_refreshes_its_session_after_relaunch() {
+    use super::super::Outcome;
+    use super::super::plan::{AuthBootstrap, Entry, Method, Probe};
+    use jss_core::VulnClass;
+
+    if !available() {
+        eprintln!("verify authenticated replay end-to-end: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let source = r#"const http = require('http');
+const crypto = require('crypto');
+const users = new Map();
+const sessions = new Set();
+function body(req, done) {
+  let raw = '';
+  req.on('data', c => raw += c);
+  req.on('end', () => {
+    try { done(JSON.parse(raw || '{}')); }
+    catch (_) { done(Object.fromEntries(new URLSearchParams(raw))); }
+  });
+}
+function session(req) {
+  return ((req.headers.cookie || '').match(/(?:^|; )token=([^;]+)/) || [])[1];
+}
+http.createServer((req, res) => {
+  if (req.method === 'POST' && req.url === '/register') {
+    return body(req, b => { users.set(b.email, b.password); res.end('ok'); });
+  }
+  if (req.method === 'POST' && req.url === '/login') {
+    return body(req, b => {
+      if (!b.email || users.get(b.email) !== b.password) { res.statusCode = 401; return res.end('no'); }
+      const sid = crypto.randomBytes(8).toString('hex');
+      sessions.add(sid);
+      res.setHeader('Set-Cookie', 'token=' + sid + '; HttpOnly; Path=/');
+      res.end('ok');
+    });
+  }
+  const u = new URL(req.url, 'http://localhost');
+  if (u.pathname === '/run' && !sessions.has(session(req))) {
+    res.statusCode = 401; return res.end('Unauthorized');
+  }
+  if (u.pathname === '/run') {
+    try { return res.end(String(eval(u.searchParams.get('code') || ''))); }
+    catch (_) { res.statusCode = 400; return res.end('bad'); }
+  }
+  res.statusCode = 404; res.end('missing');
+}).listen(process.env.PORT || 3000, '0.0.0.0');
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"authenticated-replay-fixture","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    write(dir.path(), "server.js", source);
+    let probe = Probe {
+        method: Method::Get,
+        path: "/run".to_owned(),
+        entry: Entry::Query("code".to_owned()),
+        class: VulnClass::CodeInjection,
+        siblings: Vec::new(),
+        gate_paths: Vec::new(),
+        url_query_params: Vec::new(),
+        read_suffix: None,
+        read_filename_suffix: None,
+        envelope: None,
+        doc_envelope: None,
+        lists_dir: false,
+        removes: false,
+        removes_dir: false,
+        creates: false,
+        archive_upload: false,
+        appended_param: None,
+        path_fillers: Vec::new(),
+        body_requires: Vec::new(),
+        body_object: false,
+        body_query_override: None,
+        sql: None,
+        sql_value: None,
+        array_element: false,
+        appended_fields: Vec::new(),
+        removed_child_marker: None,
+        proto_pollution: None,
+        alt_paths: Vec::new(),
+        auth: Some(AuthBootstrap {
+            cookie: "token".to_owned(),
+            register_paths: vec!["/register".to_owned()],
+            login_paths: vec!["/login".to_owned()],
+            default_credentials: false,
+            route_gate: true,
+        }),
+        multipart: None,
+        cmd_quote: None,
+        cmd_dir_segment: false,
+        nosql_lookup: false,
+        nosql_inserts_before_sink: false,
+        nosql_mutates: false,
+        decode_base64: None,
+        allow_tokens: Vec::new(),
+        stored_write: None,
+        query_dispatch: Vec::new(),
+        text_wrap: None,
+        mcp: None,
+        element_body: None,
+    };
+    let mut session = Session::start(dir.path()).expect("the authenticated fixture should start");
+    let initial = session.exercise(&probe);
+    assert!(
+        matches!(initial, Outcome::Verified { .. }),
+        "the authenticated exploit should verify first, got {initial:?}"
+    );
+    session
+        .relaunch_with_files_allowing_removed_sink(
+            &[("server.js".to_owned(), source.to_owned())],
+            false,
+        )
+        .expect("the fixture should relaunch and invalidate its in-memory sessions");
+    let replay = session.replay_verified_attempt(&probe);
+    session.teardown();
+    assert!(
+        matches!(replay, Outcome::Verified { .. }),
+        "the exact replay must mint a fresh credential, got {replay:?}"
     );
 }
 
@@ -5027,7 +5154,11 @@ fn end_to_end_verifies_a_login_gated_route_with_a_registered_session() {
 /// still reproduce the exact sink and file-content oracle before the verdict names the recipe.
 #[test]
 fn a_deterministic_exploit_recipe_reproduces_without_ai() {
-    use super::super::exploit_recipes::{Recipe, recipe_id};
+    use super::super::exploit_recipes::{
+        Applicability, EntryShapeV2, ExploitOperator, FlowShape, Maturity, MethodOperator,
+        OutcomeStats, PayloadFamily, PromotionGates, ProofControl, RecipeKind, RecipeV2,
+        SinkFamily, StoredRecipe, recipe_v2_id,
+    };
     use super::super::fix::FixOptions;
     use super::super::{ExploitOptions, Missing, Outcome};
     use jss_core::{Auth, Finding, Severity, SinkLoc, SourceLoc, VulnClass};
@@ -5096,26 +5227,49 @@ http.createServer((req, res) => {
     std::fs::write(dir.path().join("server.js"), source).unwrap();
 
     let store = dir.path().join("exploit-recipes");
-    let mut recipe = Recipe {
-        schema_version: 1,
+    let mut recipe = RecipeV2 {
+        schema_version: 2,
+        kind: RecipeKind::Exploit,
         id: String::new(),
-        class: "path-traversal".to_owned(),
-        sink: "readFileSync".to_owned(),
-        source_kind: "http".to_owned(),
-        method: Some("POST".to_owned()),
-        entry: None,
-        route_guidance: false,
-        sibling_names: Vec::new(),
-        oracle_profile: None,
-        deterministic: true,
-        proven: 1,
+        applicability: Applicability {
+            class: "path-traversal".to_owned(),
+            source_kind: "http".to_owned(),
+            sink_family: SinkFamily::FileRead,
+            entry_shape: Some(EntryShapeV2::QueryField),
+            flow_shape: Some(FlowShape::Direct),
+            framework_traits: Vec::new(),
+            runtime_traits: Vec::new(),
+        },
+        operators: vec![ExploitOperator::Method(MethodOperator::Post)],
+        payload_family: Some(PayloadFamily::FileTraversal),
+        oracle_family: None,
+        controls: vec![
+            ProofControl::PlannedSinkMarker,
+            ProofControl::MissingFileControl,
+        ],
+        // These are fixture facts, not an executable assertion supplied by JSON. The engine derives
+        // Candidate from all gates and stats below; removing any one makes the same recipe guidance.
+        maturity: Maturity::Candidate,
+        gates: PromotionGates {
+            peer_reviewed: true,
+            positive_fixtures: 1,
+            negative_fixtures: 1,
+            holdout_passed: false,
+        },
+        stats: OutcomeStats {
+            matched: 1,
+            attempted: 1,
+            sink_reached: 1,
+            oracle_verified: 1,
+            ..OutcomeStats::default()
+        },
     };
-    recipe.id = recipe_id(&recipe);
+    recipe.id = recipe_v2_id(&recipe);
     let recipe_dir = store.join("recipes/path-traversal");
     std::fs::create_dir_all(&recipe_dir).unwrap();
     std::fs::write(
         recipe_dir.join(format!("{}.json", recipe.id)),
-        serde_json::to_vec_pretty(&recipe).unwrap(),
+        serde_json::to_vec_pretty(&StoredRecipe::V2(recipe.clone())).unwrap(),
     )
     .unwrap();
 

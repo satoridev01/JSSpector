@@ -1,0 +1,12 @@
+{
+  "id": "guidance-url-path-below-root",
+  "class": "path-traversal",
+  "sink": "url-path-below-root",
+  "introduces": [],
+  "note": "For a URL-style relative path, normalize separators and dot segments under a synthetic root, remove that synthetic root, and join only the confined relative result beneath the application base directory.",
+  "before": "",
+  "after": "",
+  "proven": 1,
+  "offered": 3,
+  "first_try": 3
+}

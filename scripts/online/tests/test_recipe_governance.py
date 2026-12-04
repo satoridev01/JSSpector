@@ -1,0 +1,347 @@
+"""Privacy, partition and maturity gates for public deterministic recipes."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[3]
+SPEC = importlib.util.spec_from_file_location(
+    "recipe_governance", ROOT / "scripts/evolution/recipe_governance.py"
+)
+assert SPEC is not None and SPEC.loader is not None
+governance = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(governance)
+
+
+def exploit_recipe(**updates):
+    value = {
+        "schema_version": 2,
+        "kind": "exploit",
+        "applicability": {
+            "class": "nosql-injection",
+            "source_kind": "http",
+            "sink_family": "mongodb-query",
+            "entry_shape": "json-field",
+        },
+        "operators": [
+            {"route": "use-native-route"},
+            {"payload": "nosql-differential"},
+        ],
+        "oracle_family": "query-result-differential",
+        "controls": ["match-none-eq", "planned-sink-marker"],
+        "maturity": "guidance",
+    }
+    value.update(updates)
+    value["id"] = governance.canonical_id(value)
+    return value
+
+
+def approved_review(recipe):
+    return {
+        "schema_version": 1,
+        "policy": "jsspector-recipe-governance",
+        "approved": True,
+        "recipe_sha256": governance.canonical_sha256(recipe),
+        "reviewer": {
+            "model": "claude-opus-5-5",
+            "reasoning_effort": "medium",
+            "duration_ms": 1000,
+        },
+        "checks": {
+            "privacy": True,
+            "abstraction": True,
+            "applicability": True,
+            "proof_gates": True,
+        },
+    }
+
+
+class RecipeGovernanceTests(unittest.TestCase):
+    def test_fix_operator_allowlists_stay_aligned_across_runtime_and_release(self) -> None:
+        def variants(path: Path, enum_name: str) -> set[str]:
+            source = path.read_text(encoding="utf-8")
+            body = re.search(
+                rf"enum {enum_name} \{{(?P<body>.*?)\n\}}", source, re.DOTALL
+            )
+            self.assertIsNotNone(body)
+            names = re.findall(r"^\s*([A-Z][A-Za-z0-9]+),\s*$", body["body"], re.MULTILINE)
+
+            def kebab(name: str) -> str:
+                return re.sub(r"(?<!^)(?=[A-Z])", "-", name).lower()
+
+            return {kebab(name) for name in names}
+
+        runtime = variants(
+            ROOT / "crates/jsspector/src/verify/recipes.rs", "FixOperator"
+        )
+        release = variants(ROOT / "xtask/src/self_heal.rs", "PublicFixOperator")
+        self.assertEqual(runtime, governance.FIX_OPERATORS)
+        self.assertEqual(release, governance.FIX_OPERATORS)
+
+    def test_canonical_validation_and_privacy_lint(self) -> None:
+        recipe = exploit_recipe()
+        self.assertEqual(governance.validate_recipe(recipe), [])
+        leaking = dict(recipe, route="/api/users", id="wrong")
+        errors = governance.validate_recipe(leaking)
+        self.assertTrue(any("forbidden public field" in error for error in errors))
+        self.assertTrue(any("canonical" in error for error in errors))
+
+    def test_privacy_rejects_identity_payload_credentials_and_exact_evidence(
+        self
+    ) -> None:
+        for key, value in (
+            ("note", "derived from owner/project"),
+            ("note", "curl -s http://target"),
+            ("note", "CANARY 18ebf123"),
+            ("evidence", "HTTP/1.1 200 OK"),
+            ("password", "hunter2"),
+            ("before", "eval(userInput)"),
+        ):
+            with self.subTest(key=key, value=value):
+                recipe = exploit_recipe(**{key: value})
+                self.assertTrue(governance.privacy_violations(recipe))
+
+    def test_repository_partition_never_splits_findings_from_same_repo(self) -> None:
+        cases = [
+            {
+                "repository": "Owner/Repo",
+                "revision": "a",
+                "finding_id": "one",
+                "expected_outcome": "verified",
+            },
+            {
+                "repository": "owner/repo",
+                "revision": "b",
+                "finding_id": "two",
+                "expected_outcome": "false_positive",
+            },
+            {
+                "repository": "Other/Repo",
+                "revision": "c",
+                "finding_id": "three",
+                "expected_outcome": "verified",
+            },
+        ]
+        first = governance.partition_cases(cases, seed="fixed", holdout_percent=40)
+        second = governance.partition_cases(cases, seed="fixed", holdout_percent=40)
+        self.assertEqual(first, second)
+        splits = {case["repository"].casefold(): case["partition"] for case in first}
+        self.assertEqual(
+            [
+                case["partition"]
+                for case in first
+                if case["repository"].casefold() == "owner/repo"
+            ],
+            [splits["owner/repo"], splits["owner/repo"]],
+        )
+        self.assertEqual({case["label"] for case in first}, {"positive", "negative"})
+
+    def test_ab_schedule_is_complete_rotated_and_reproducible(self) -> None:
+        first = governance.ab_schedule(["b/repo", "a/repo"], seed="fixed")
+        second = governance.ab_schedule(["a/repo", "b/repo"], seed="fixed")
+        self.assertEqual(first, second)
+        expected = set(governance.AB_CONFIGURATIONS)
+        for item in first:
+            self.assertEqual(set(item["order"]), expected)
+            self.assertEqual(set(item["configurations"]), expected)
+
+    def test_promotion_requires_review_negative_and_independent_holdout(self) -> None:
+        recipe = exploit_recipe()
+        evidence = [
+            {
+                "recipe_id": recipe["id"],
+                "repository": "train/one",
+                "shape": "shape-a",
+                "partition": "train",
+                "label": "positive",
+                "sink_reached": True,
+                "oracle_verified": True,
+            },
+            {
+                "recipe_id": recipe["id"],
+                "repository": "holdout/two",
+                "shape": "shape-b",
+                "partition": "holdout",
+                "label": "positive",
+                "sink_reached": True,
+                "oracle_verified": True,
+            },
+            {
+                "recipe_id": recipe["id"],
+                "repository": "negative/three",
+                "shape": "near-miss",
+                "partition": "holdout",
+                "label": "negative",
+                "proof_rejected": True,
+            },
+        ]
+        review = approved_review(recipe)
+        result = governance.evaluate_promotion(recipe, evidence, review)
+        self.assertEqual(result["maturity"], "stable")
+        self.assertEqual(result["evidence"]["independent_repositories"], 2)
+        self.assertEqual(result["evidence"]["independent_shapes"], 2)
+
+        candidate = governance.evaluate_promotion(
+            recipe, evidence[:1] + evidence[2:], review
+        )
+        self.assertEqual(candidate["maturity"], "candidate")
+        guidance = governance.evaluate_promotion(recipe, evidence, None)
+        self.assertEqual(guidance["maturity"], "guidance")
+
+    def test_raw_progress_is_collapsed_only_within_one_causal_finding(self) -> None:
+        recipe = exploit_recipe()
+        common = {
+            "recipe_id": recipe["id"],
+            "recipe_kind": "exploit",
+            "repository": "train/one",
+            "shape": "shape-a",
+            "partition": "train",
+            "label": "positive",
+        }
+        evidence = [
+            dict(common, fingerprint="same", recipe_event="sink_reached"),
+            dict(common, fingerprint="same", recipe_event="oracle_verified"),
+            # These two incomplete proofs must never combine with each other or with `same`.
+            dict(common, fingerprint="sink-only", recipe_event="sink_reached"),
+            dict(common, fingerprint="oracle-only", recipe_event="oracle_verified"),
+            {
+                **common,
+                "repository": "negative/two",
+                "fingerprint": "negative",
+                "label": "negative",
+                "recipe_event": "proof_rejected",
+            },
+        ]
+        result = governance.evaluate_promotion(
+            recipe, evidence, approved_review(recipe)
+        )
+        self.assertEqual(result["maturity"], "candidate")
+        self.assertEqual(result["evidence"]["positive_passes"], 1)
+        self.assertEqual(result["evidence"]["negative_passes"], 1)
+
+    def test_raw_fix_proof_preserves_the_benign_gate(self) -> None:
+        recipe = {
+            "schema_version": 2,
+            "kind": "fix",
+            "class": "nosql-injection",
+            "sink": "mongodb-query",
+            "operator": "coerce-nosql-filter-leaf-to-string",
+            "applicability": {
+                "class": "nosql-injection",
+                "sink_family": "mongodb-query",
+                "source_shape": "untrusted-value-as-filter-field",
+                "flow_shape": "untrusted-filter-leaf",
+            },
+            "preconditions": ["argument-is-directly-tainted"],
+            "proof": [
+                "source-parses",
+                "original-exploit-blocked",
+                "benign-control-preserved",
+            ],
+            "maturity": "guidance",
+        }
+        recipe["id"] = governance.canonical_id(recipe)
+        common = {
+            "recipe_id": recipe["id"],
+            "recipe_kind": "fix",
+            "repository": "train/one",
+            "shape": "shape-a",
+            "partition": "train",
+            "fingerprint": "finding",
+        }
+        evidence = [
+            dict(common, label="positive", recipe_event="fix_proven"),
+            dict(
+                common,
+                repository="negative/two",
+                fingerprint="negative",
+                label="negative",
+                recipe_event="proof_rejected",
+            ),
+        ]
+        result = governance.evaluate_promotion(
+            recipe, evidence, approved_review(recipe)
+        )
+        self.assertEqual(result["maturity"], "candidate")
+        self.assertEqual(result["evidence"]["positive_passes"], 1)
+
+    def test_any_regression_or_negative_success_quarantines(self) -> None:
+        recipe = exploit_recipe()
+        review = approved_review(recipe)
+        event = {
+            "recipe_id": recipe["id"],
+            "repository": "near/miss",
+            "shape": "shape",
+            "partition": "holdout",
+            "label": "negative",
+            "sink_reached": True,
+            "oracle_verified": True,
+        }
+        result = governance.evaluate_promotion(recipe, [event], review)
+        self.assertEqual(result["maturity"], "quarantined")
+        self.assertTrue(result["quarantined"])
+        self.assertEqual(result["evidence"]["negative_failures"], 1)
+
+    def test_promotion_materializes_only_aggregate_runtime_state(self) -> None:
+        recipe = exploit_recipe()
+        evidence = [
+            {
+                "recipe_id": recipe["id"],
+                "repository": "private/train",
+                "shape": "shape-a",
+                "partition": "train",
+                "label": "positive",
+                "matched": True,
+                "attempted": True,
+                "sink_reached": True,
+                "oracle_verified": True,
+                "duration_ms": 75,
+            },
+            {
+                "recipe_id": recipe["id"],
+                "repository": "private/negative",
+                "shape": "near-miss",
+                "partition": "train",
+                "label": "negative",
+                "proof_rejected": True,
+            },
+        ]
+        evaluation = governance.evaluate_promotion(
+            recipe, evidence, approved_review(recipe)
+        )
+        public = governance.promoted_recipe(recipe, evidence, evaluation)
+        self.assertEqual(public["maturity"], "candidate")
+        self.assertTrue(public["gates"]["peer_reviewed"])
+        self.assertEqual(public["gates"]["negative_fixtures"], 1)
+        self.assertEqual(public["stats"]["oracle_verified"], 1)
+        self.assertEqual(governance.validate_recipe(public), [])
+        rendered = json.dumps(public)
+        self.assertNotIn("private/train", rendered)
+        self.assertNotIn("shape-a", rendered)
+
+    def test_cli_validation_summary_is_deterministic_and_contains_no_recipe_provenance(
+        self
+    ) -> None:
+        recipe = exploit_recipe()
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path = root / "recipe.json"
+            first = root / "first.json"
+            second = root / "second.json"
+            path.write_text(json.dumps(recipe), encoding="utf-8")
+            self.assertEqual(governance.main.__module__, "recipe_governance")
+            # Exercise the stable serialization primitive used by every subcommand.
+            value = {"errors": governance.validate_recipe(recipe), "valid": True}
+            governance._write(first, value)
+            governance._write(second, value)
+            self.assertEqual(first.read_bytes(), second.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

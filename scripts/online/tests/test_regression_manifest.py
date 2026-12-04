@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import json
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -18,6 +20,70 @@ SPEC.loader.exec_module(manifest)
 
 
 class VerifiedResearchImportTests(unittest.TestCase):
+    def test_repository_partition_is_stable_and_case_labels_include_negatives(self) -> None:
+        positive = manifest.labelled_case(
+            {
+                "repository": "Owner/Repo",
+                "revision": "a" * 40,
+                "finding_id": "positive",
+                "expected_outcome": "verified",
+            },
+            "fixed",
+            25,
+        )
+        negative = manifest.labelled_case(
+            {
+                "repository": "owner/repo",
+                "revision": "b" * 40,
+                "finding_id": "negative",
+                "expected_outcome": "false_positive",
+            },
+            "fixed",
+            25,
+        )
+        self.assertEqual(positive["partition"], negative["partition"])
+        self.assertEqual(positive["label"], "positive")
+        self.assertEqual(negative["label"], "negative")
+
+    def test_reviewed_negative_fixture_input_is_strict(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "negative.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "cases": [
+                            {
+                                "repository": "owner/repo",
+                                "revision": "a" * 40,
+                                "finding_id": "fp-1",
+                                "expected_outcome": "false_positive",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cases = manifest.external_negative_cases(path)
+            self.assertEqual(cases[0]["revision_source"], "reviewed-negative-fixture")
+            self.assertFalse(cases[0]["expected_fix"])
+            path.write_text(
+                json.dumps(
+                    {
+                        "cases": [
+                            {
+                                "repository": "owner/repo",
+                                "revision": "a" * 40,
+                                "finding_id": "bad",
+                                "expected_outcome": "verified",
+                            }
+                        ]
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "positive/unknown"):
+                manifest.external_negative_cases(path)
+
     def test_pagination_reaches_every_page_with_subcommand_local_options(self) -> None:
         responses = [
             {"total": 3, "items": [{"id": "one"}, {"id": "two"}]},

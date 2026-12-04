@@ -1,6 +1,68 @@
 use super::*;
 
 impl Session {
+    /// Uploads a valid one-entry ZIP whose filename is an ordinary relative path. This is the
+    /// functional control for archive-entry traversal fixes: a route-level response to a missing
+    /// or malformed upload proves nothing about whether legitimate extraction still works.
+    pub(super) fn archive_benign_status(&mut self, probe: &Probe) -> Option<(u16, bool)> {
+        let token = format!("jss-benign-{}-{}", self.canary.token, self.nonce);
+        let archive = stored_zip(
+            &format!("{token}.txt"),
+            format!("BENIGN {token}").as_bytes(),
+        );
+        let boundary = format!("jsspector-benign-{}", self.nonce);
+        let multipart = multipart_file(
+            &boundary,
+            "file",
+            "jsspector-benign.zip",
+            "application/zip",
+            &archive,
+        );
+        let target = payload::fill_remaining(&probe.path, &probe.path_fillers);
+        let verb = probe.method.verb(&probe.entry);
+        let credential = self.credential_for(probe).ok().flatten();
+        let request = self.with_credential(
+            &Attempt {
+                verb,
+                target: target.clone(),
+                body: None,
+                headers: vec![(
+                    "Content-Type".to_owned(),
+                    format!("multipart/form-data; boundary={boundary}"),
+                )],
+                signal: Signal::InResponse,
+            },
+            credential.as_ref(),
+        );
+        let spec = binary_request_spec(
+            self.port,
+            verb,
+            &target,
+            &request.headers,
+            &multipart,
+            self.tls,
+        );
+        let marker_before = self.begin_sink_observation();
+        let output = self
+            .exec(&self.app, &["node", "/jss-driver.js", &spec])
+            .ok()?;
+        self.finish_sink_observation(marker_before);
+        let (status, _) = parse_driver_meta(&String::from_utf8_lossy(&output.stderr));
+        let status = status?;
+        let functional = (200..400).contains(&status) && self.last_sink_hit.get();
+        if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
+            eprintln!(
+                "[verify] benign-archive {} {} status={} sink-hit={} body[{}]",
+                verb,
+                target,
+                status,
+                self.last_sink_hit.get(),
+                response_excerpt(&String::from_utf8_lossy(&output.stdout)),
+            );
+        }
+        Some((status, functional))
+    }
+
     /// Confirms a path-traversal read whose content is not reflected, by a differential oracle. A
     /// real sensitive OS file is preferred; a crafted out-of-root fixture is used only when the
     /// handler's filename constraints prevent naming that file. Two equivalent missing paths must
@@ -391,10 +453,10 @@ impl Session {
         })
     }
 
-    /// Confirms an archive-entry traversal by uploading a one-file ZIP whose entry climbs into an
-    /// empty canary directory outside the extraction base. The sibling control directory stays
-    /// empty, so a hit proves the archive entry name controlled the write path rather than merely
-    /// exercising the upload endpoint.
+    /// Confirms an archive-entry traversal by uploading a one-file ZIP whose entry climbs to a
+    /// unique canary file directly below the application's working directory. That parent exists
+    /// for both the controller request and the exported replay, so the published transcript cannot
+    /// turn into a misleading ENOENT after the controller cleans up its private oracle state.
     pub(super) fn verify_archive_create_oracle(
         &self,
         probe: &Probe,
@@ -410,13 +472,11 @@ impl Session {
             return None;
         }
         let workdir = workdir.trim_end_matches('/');
-        let dir = format!("{workdir}/{}/{unique}", payload::PLANTED_DIR);
-        let control = format!("{workdir}/{}/{unique}-keep", payload::PLANTED_DIR);
-        let plant = format!(
-            "rm -rf '{dir}' '{control}' && mkdir -p '{dir}' '{control}' && chmod 777 '{dir}' '{control}'"
-        );
+        let leaf = format!("{workdir}/{unique}.canary");
+        let control = format!("{workdir}/{unique}-keep.canary");
+        let plant = format!("rm -f '{leaf}' '{control}'");
         let _ = self.exec(&self.app, &["sh", "-c", &plant]);
-        if !self.dir_empty(&dir) || !self.dir_empty(&control) {
+        if self.file_exists(&leaf) || self.file_exists(&control) {
             return None;
         }
 
@@ -424,12 +484,9 @@ impl Session {
             "" => String::new(),
             relative => format!("{relative}/"),
         };
-        let entry = format!(
-            "{}{workdir_prefix}{}/{unique}/jss-zip-leaf",
-            "../".repeat(12),
-            payload::PLANTED_DIR
-        );
-        let archive = stored_zip(&entry, self.canary.token.as_bytes());
+        let entry = format!("{}{workdir_prefix}{unique}.canary", "../".repeat(12));
+        let canary_document = format!("CANARY {}", self.canary.token);
+        let archive = stored_zip(&entry, canary_document.as_bytes());
         let boundary = format!("jsspector-{}", self.nonce);
         let multipart = multipart_file(
             &boundary,
@@ -449,7 +506,7 @@ impl Session {
                     "Content-Type".to_owned(),
                     format!("multipart/form-data; boundary={boundary}"),
                 )],
-                signal: Signal::FileWritten(format!("{dir}/jss-zip-leaf")),
+                signal: Signal::FileWritten(leaf.clone()),
             },
             credential,
         );
@@ -468,10 +525,14 @@ impl Session {
         self.finish_sink_observation(marker_before);
         let sink_hit = self.last_sink_hit.get();
         let response = String::from_utf8_lossy(&output.stdout).into_owned();
-        let reproduced = !self.dir_empty(&dir) && self.dir_empty(&control);
+        // Require the exact expected file and bytes. Merely observing a non-empty or missing target
+        // directory is not enough: an HTTP 500 or unrelated filesystem side effect must never be
+        // mistaken for a successful archive escape.
+        let reproduced = self.file_contents(&leaf).as_deref() == Some(canary_document.as_str())
+            && !self.file_exists(&control);
         if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
             eprintln!(
-                "[verify] archive {} {} entry={entry:?} target_dir={dir:?} -> status {:?} stderr[{}] body[{}] reproduced={reproduced}",
+                "[verify] archive {} {} entry={entry:?} target_file={leaf:?} -> status {:?} stderr[{}] body[{}] reproduced={reproduced}",
                 verb,
                 target,
                 output.status.code(),
@@ -481,7 +542,7 @@ impl Session {
         }
         let _ = self.exec(
             &self.app,
-            &["sh", "-c", &format!("rm -rf '{dir}' '{control}'")],
+            &["sh", "-c", &format!("rm -f '{leaf}' '{control}'")],
         );
         if !self.accept_bound_effect_with_hit(reproduced, sink_hit) {
             return None;
@@ -516,8 +577,10 @@ impl Session {
                 .map(|(name, value)| format!("{name}: {value}"))
                 .collect(),
             body: None,
-            evidence: "a ZIP entry containing traversal segments created a canary file outside the extraction directory while a sibling control directory stayed empty"
-                .to_owned(),
+            evidence: format!(
+                "a ZIP entry containing traversal segments created `{leaf}` outside the extraction directory with the exact expected contents `CANARY {}` while an independent sibling control path stayed absent",
+                self.canary.token
+            ),
             response: response_excerpt(&response),
             stdout: None,
             stderr: None,

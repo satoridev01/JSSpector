@@ -1,0 +1,12 @@
+{
+  "id": "guidance-remove-code-evaluation",
+  "class": "code-injection",
+  "sink": "code-evaluation",
+  "introduces": [],
+  "note": "Prefer a parser, fixed dispatch table, context-appropriate encoder, or an existing non-evaluating fallback. Never interpret attacker-controlled source, and preserve the legitimate value contract.",
+  "before": "",
+  "after": "",
+  "proven": 4,
+  "offered": 3,
+  "first_try": 1
+}

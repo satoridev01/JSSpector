@@ -1,0 +1,12 @@
+{
+  "id": "guidance-parameterized-query",
+  "class": "sql-injection",
+  "sink": "sql-query",
+  "introduces": [],
+  "note": "Use database-driver placeholders for values and fixed application mappings for identifiers. Preserve the legitimate query contract and prove that the original injection is blocked.",
+  "before": "",
+  "after": "",
+  "proven": 3,
+  "offered": 2,
+  "first_try": 2
+}

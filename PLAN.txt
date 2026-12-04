@@ -1,0 +1,542 @@
+JSSpector Deterministic Evolution Plan
+=====================================
+
+Objective
+---------
+
+Make every verified finding improve JSSpector's future ability to:
+
+1. discover security-relevant data flows;
+2. reproduce them without AI;
+3. produce and prove safe fixes without AI.
+
+The corpus must contain reusable security knowledge, not repository-specific
+patches. Repository names, commits, file paths, routes, credentials, concrete
+payloads, responses, and canaries must never enter the public recipe corpus.
+
+AI may propose new capabilities, but a published result must never depend on an
+unverified model assertion. Deterministic execution and the existing dynamic
+proof gates remain authoritative.
+
+
+Current State
+-------------
+
+At the time this plan was written:
+
+- 128 public fix recipes existed, but only one could be materialized without an
+  LLM. The others were primarily prompt guidance.
+- One public exploit recipe existed.
+- Exploit recipes could prioritize an oracle and change a request's method or
+  entry shape, but could not deterministically recover routes or required
+  sibling values.
+- Fix recipes mostly stored textual before/after snippets. Exact replacement is
+  safe when uniquely matched, but too fragile to generalize across identifiers,
+  formatting, or equivalent implementations.
+- Recipes were consulted only after static analysis produced a finding. They did
+  not increase static discovery recall.
+- The private regression manifest contained approximately 120 cases across 78
+  repositories. These cases are useful for reproducible backtests when split by
+  repository and kept private.
+
+The current exact replay mechanism remains useful. It can quickly reproduce a
+fix on the same finding and file fingerprint, but it is private acceleration,
+not evidence that a public abstraction generalizes.
+
+
+Design Principles
+-----------------
+
+1. Separate discovery, exploitation, and fixing.
+2. Store abstract capabilities, not arbitrary executable code.
+3. Implement recipe operations as allowlisted Rust primitives.
+4. Resolve concrete routes, identifiers, values, and canaries from the current
+   checkout at runtime.
+5. Keep exact examples and provenance private.
+6. Never let a recipe match alone declare a vulnerability.
+7. Never let a successful compile alone prove a fix.
+8. Always retain the native engine plan as a fallback.
+9. Rank work using measured success and cost, without reducing coverage merely
+   to improve runtime.
+10. Evaluate on repositories that were not used to derive the recipe.
+
+
+Corpus Architecture
+-------------------
+
+The evolution corpus will have three independent recipe types.
+
+1. Detection recipes
+
+Detection recipes extend static discovery with abstract source, sink,
+propagation, sanitizer, and guard knowledge.
+
+They may describe:
+
+- a source API or framework family;
+- a normalized sink family and sensitive argument;
+- a propagation or wrapper shape;
+- sufficient and insufficient sanitizers;
+- negative guards learned from reviewed false positives.
+
+A detection recipe may create a static candidate only after the frontend proves
+the required structural and data-flow predicates. It may not report a finding
+from a textual or API-name match alone.
+
+2. Exploit recipes
+
+Exploit recipes turn an existing static finding into better ordered,
+deterministic proof plans.
+
+They select allowlisted operators such as:
+
+- resolve-route-from-entry;
+- infer-required-siblings-from-schema;
+- infer-fixed-guard-values;
+- mint-session-from-discovered-auth-endpoints;
+- move-entry-to-query, body, path, header, or URL;
+- encode-as-json, form, base64, or path segment;
+- select-payload-family;
+- select-oracle-family.
+
+Recipes store only the operator identifiers and applicability constraints. The
+payload implementation generates a fresh canary and controls for each run.
+
+3. Fix recipes
+
+Fix recipes select reviewed codemods with typed preconditions and
+postconditions. Initial operators should include:
+
+- replace-eval-with-existing-fallback;
+- coerce-query-leaf-to-string;
+- reject-query-object-for-scalar-contract;
+- constrain-path-to-canonical-root;
+- use-path-basename-for-leaf-only-contract;
+- pin-ssrf-resolution;
+- enforce-exact-host-allowlist;
+- use-platform-public-fetch-guarantee.
+
+Exact before/after snippets remain private replay examples. Public executable
+recipes must refer to a compiled operator and semantic captures rather than
+inserting arbitrary recipe text.
+
+
+Recipe Schema v2
+----------------
+
+All recipe types share these concepts:
+
+- schema version and kind;
+- canonical content-derived ID;
+- applicability signature;
+- maturity level;
+- allowlisted operators;
+- preconditions and negative constraints;
+- required proof gates;
+- aggregate outcome statistics.
+
+Conceptual exploit recipe:
+
+{
+  "schema_version": 2,
+  "kind": "exploit",
+  "applicability": {
+    "class": "nosql-injection",
+    "source_kind": "http",
+    "sink_family": "mongodb-query",
+    "entry_shape": "json-field",
+    "flow_shape": "untrusted-filter-leaf"
+  },
+  "operators": [
+    "use-native-route",
+    "mongodb-match-differential"
+  ],
+  "oracle_family": "query-result-differential",
+  "controls": [
+    "match-none-eq",
+    "match-none-empty-in",
+    "planned-sink-marker"
+  ],
+  "maturity": "guidance"
+}
+
+Conceptual fix recipe:
+
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "applicability": {
+    "class": "nosql-injection",
+    "sink_family": "mongodb-query",
+    "source_shape": "untrusted-value-as-filter-field"
+  },
+  "operator": "coerce-query-leaf-to-string",
+  "preconditions": [
+    "argument-is-directly-tainted",
+    "route-contract-expects-scalar"
+  ],
+  "proof": [
+    "source-parses",
+    "original-exploit-blocked",
+    "benign-control-preserved"
+  ],
+  "maturity": "guidance"
+}
+
+Maturity is calculated and enforced by the engine. A JSON field must not be
+able to bypass promotion gates merely by claiming to be deterministic.
+
+
+Applicability and Matching
+--------------------------
+
+Matching occurs in ordered stages:
+
+1. vulnerability class;
+2. normalized source and sink family;
+3. entry and flow shape;
+4. framework and runtime traits;
+5. AST/IR structural unification with typed metavariables;
+6. semantic preconditions;
+7. negative constraints;
+8. unique target selection.
+
+Sink matching must use normalized equality, never substring containment.
+
+AST metavariables represent roles such as SOURCE, SINK_ARGUMENT, BASE_DIR,
+TARGET_BINDING, and EXISTING_FALLBACK. They do not preserve identifiers from the
+originating repository.
+
+If matching is ambiguous or a precondition cannot be proved, the recipe is not
+materialized. Guidance recipes may still be supplied to the bounded planner.
+
+
+Runtime Proof Gates
+-------------------
+
+Exploit recipes must pass the same causal proof as native plans:
+
+- the planned request reaches the exact sink;
+- the positive oracle is observed;
+- negative controls do not produce the same evidence;
+- infrastructure uncertainty is not treated as a security result.
+
+Fix candidates must pass the complete proof sandwich:
+
+1. reproduce the exploit on the original source;
+2. apply the candidate;
+3. prove that the exact exploit is blocked;
+4. preserve the benign control;
+5. restore the original source;
+6. reproduce the exploit again;
+7. reapply the candidate and prove it again;
+8. parse, build, and run relevant tests when available.
+
+No recipe may weaken these gates.
+
+
+Learning and Promotion
+----------------------
+
+Every verified run records private evidence and an anonymous outcome event.
+
+A successful first observation creates guidance, not an executable public rule.
+Promotion proceeds as follows:
+
+  first verified observation
+      -> guidance
+
+  peer review + positive and negative fixtures
+      -> deterministic candidate
+
+  success on structurally independent repositories
+      -> deterministic stable
+
+  false match, regression, or unsafe behavior
+      -> quarantine or guidance
+
+Recommended gates for deterministic stable maturity:
+
+- operator is compiled and allowlisted;
+- canonical schema and ID validation pass;
+- privacy lint passes;
+- exact preconditions and negative constraints exist;
+- at least two independent repository shapes prove the capability;
+- at least one holdout repository not used for derivation passes;
+- peer-review attestation is bound to the staged artifact by SHA;
+- no known benign regression or false-positive publication exists.
+
+These promotion requirements govern generalization. They do not prevent
+JSSpector from reporting a currently proven finding or fix.
+
+
+Using Existing Satori Findings
+------------------------------
+
+Satori findings are evidence, not recipes by themselves.
+
+Only ingest cases with:
+
+- pinned repository revision;
+- reproducible source-to-sink finding;
+- causal exploit evidence and exact sink marker;
+- for fixes, a proven exploit closure and preserved benign control.
+
+The ingestion pipeline will:
+
+1. read exact evidence in private storage;
+2. normalize the AST and data-flow roles;
+3. remove identifiers, routes, literals, comments, canaries, and provenance;
+4. map APIs and transformations to semantic families;
+5. cluster by applicability and structural shape;
+6. anti-unify independent cases into metavariables;
+7. resolve the result to an allowlisted operator;
+8. generate positive fixtures and near-miss negatives;
+9. backtest on repository-level holdouts;
+10. stage for peer review and promotion.
+
+Reviewed false positives become negative fixtures or guard knowledge. They must
+never increase a positive recipe's success counters.
+
+Deliberately vulnerable repositories may be used as fixtures, but not as the
+production success metric.
+
+
+Data-Guided Scheduling
+----------------------
+
+For each applicability signature and recipe, record:
+
+- matched;
+- attempted;
+- sink reached;
+- oracle verified;
+- accelerated versus the native order;
+- fix materialized;
+- fix proven;
+- rejected by precondition, parse, build, proof, or benign control;
+- timed out;
+- duration and Docker-minutes;
+- number of independent repository shapes.
+
+Rank applicable recipes deterministically using an expected utility based on:
+
+  estimated success probability
+  x applicability confidence
+  / expected runtime cost
+
+Use smoothed rates so a small sample cannot dominate. Preserve limited family
+diversity so a popular generic recipe cannot crowd out a rarer but semantically
+correct contract. Always retain the native plan as fallback.
+
+An extra attempt is justified when it increases verified exploits or proven
+fixes per unit of compute. Runtime must not be reduced by silently dropping
+useful coverage.
+
+
+Implementation Phases
+---------------------
+
+Phase 0: Baseline and observability
+
+- Preserve a reproducible baseline build.
+- Emit structured phase and per-recipe timing events.
+- Record attribution for native, exploit-recipe, fix-recipe, replay, and AI.
+- Build positive and negative regression manifests.
+- Establish current verified/hour, fixed/hour, p50/p95, and Docker-minute cost.
+
+Exit criteria:
+
+- every attempted recipe has an attributed outcome and duration;
+- baseline results can be reproduced from pinned commits.
+
+Phase 1: Schema and runtime boundaries
+
+- Add shared recipe v2 validation and canonical IDs.
+- Replace executable meaning hidden in note text with typed schema fields.
+- Add maturity and quarantine handling.
+- Add privacy lint for identity, paths, routes, literals, credentials, payloads,
+  responses, and canaries.
+- Keep v1 recipes readable as guidance during migration.
+
+Exit criteria:
+
+- malformed or over-specific recipes cannot execute;
+- existing v1 corpus still provides guidance.
+
+Phase 2: Exploit recipe operators
+
+- Implement the route, sibling, auth, transport, encoding, payload, and oracle
+  operator registry.
+- Add structural applicability signatures.
+- Try bounded top-ranked recipes before AI advice.
+- Record acceleration and causal success separately.
+
+Initial target classes:
+
+- SSRF;
+- path traversal;
+- NoSQL injection;
+- command and code injection.
+
+Exit criteria:
+
+- holdout cases show more deterministic verification or lower time to proof;
+- no increase in published false positives.
+
+Phase 3: Fix codemod operators
+
+- Implement typed structural captures and unique target selection.
+- Add initial codemods for the target classes.
+- Route every candidate through the existing proof sandwich.
+- Keep exact replay private and ahead of generalized materialization.
+
+Exit criteria:
+
+- deterministic proven-fix rate increases on holdouts;
+- no incorrect fix is attached to a Satori finding.
+
+Phase 4: Detection evolution
+
+- Add a separate detection recipe schema and promotion path.
+- Convert missing historical findings into frontend fixtures first.
+- Implement source/sink/propagator/guard changes only with positive and negative
+  regression coverage.
+- Keep detection-pack evolution independent from exploit/fix promotion.
+
+Exit criteria:
+
+- static recall increases on holdouts;
+- precision and runtime remain within accepted bounds.
+
+Phase 5: Corpus migration and continuous evolution
+
+- Cluster and normalize existing public fix recipes.
+- Convert only recipes that map safely to allowlisted operators.
+- Leave all remaining recipes as guidance.
+- Backfill qualified Satori findings.
+- Run peer review, holdout evaluation, promotion, and release automatically.
+
+
+Evaluation Protocol
+-------------------
+
+Compare the following configurations on identical pinned checkouts:
+
+A. no recipes;
+B. exploit recipes only;
+C. fix recipes only;
+D. exploit and fix recipes;
+E. all recipe types, including detection evolution.
+
+Split train and holdout sets by repository, not by finding. A repository used to
+derive a recipe must never measure that recipe's generalization.
+
+Alternate configuration order to reduce build-cache bias. Report cold and warm
+runtime separately when relevant.
+
+Required metrics:
+
+- static candidates and recall;
+- deterministic sink-hit rate;
+- verified exploit rate;
+- time to first verified exploit;
+- deterministic fix materialization rate;
+- proven fixes per verified exploit;
+- time to first proven fix;
+- verified exploits/hour;
+- proven fixes/hour;
+- Docker-minutes per result;
+- p50 and p95 duration;
+- timeout and operational-failure rates;
+- benign-control regressions;
+- false-positive publications;
+- incorrect fixes attached to findings;
+- contribution by recipe and by independent repository shape.
+
+Acceptance rules:
+
+- published false positives: zero;
+- incorrect published fixes: zero;
+- static recall must not regress;
+- deterministic exploit or fix yield must improve on repository-level holdouts;
+- additional runtime must produce measurable result lift;
+- any regression must identify the responsible recipe and permit quarantine.
+
+
+Initial Code Changes
+--------------------
+
+- crates/jsspector/src/verify/exploit_recipes.rs
+  Add schema v2, structural applicability, maturity, canonical validation, and
+  outcome statistics.
+
+- crates/jsspector/src/verify/recipes.rs
+  Separate guidance recipes, public codemod recipes, and private exact replays.
+
+- crates/jsspector/src/verify/fix.rs
+  Replace note-driven exact materialization with a registry of typed codemods.
+
+- crates/jsspector/src/verify/mod.rs
+  Execute bounded recipe candidates, preserve native fallback, and emit complete
+  attribution and timing.
+
+- crates/jsspector/src/verify/payload.rs
+  Expose allowlisted payload/oracle families selected by recipes.
+
+- crates/jsspector/src/verify/recipe_runtime.rs
+  New module containing allowlisted exploit-plan resolvers and fix operators.
+
+- crates/jss-frontend and packs
+  Accept detection improvements only through positive and negative regression
+  fixtures.
+
+- scripts/online/controller.py
+  Stage anonymous evidence and manage maturity-aware promotion.
+
+- scripts/online/peer_review.py
+  Review applicability, abstraction, privacy, preconditions, and proof evidence.
+
+- scripts/online/experiment.py
+  Run paired repository-level comparisons and produce per-recipe metrics.
+
+- scripts/evolution/build-regression-manifest.py
+  Add negative cases, private provenance, and train/holdout partitioning.
+
+
+First Deliverable
+-----------------
+
+The first implementation slice should be small enough to measure end to end:
+
+1. schema v2 and validation;
+2. structured attribution and timing;
+3. one exploit operator and one fix codemod for each of two high-volume classes;
+4. migration of matching v1 recipes to guidance or typed candidates;
+5. repository-level A/B backtest;
+6. peer-reviewed promotion of only the recipes that pass holdouts;
+7. an end-to-end Satori run showing recipe attribution and proven fixes.
+
+This slice establishes whether the architecture produces real lift before more
+operators or corpus conversions are added.
+
+
+Non-Goals
+---------
+
+- Hardcoding behavior for Juice Shop or any other repository.
+- Publishing exact patches, routes, payloads, or undisclosed evidence.
+- Allowing recipe JSON to execute arbitrary code.
+- Treating model output, compilation, or a sink hit alone as proof.
+- Optimizing runtime by reducing meaningful verification coverage.
+- Promoting a recipe based only on repeated runs against the same repository.
+
+
+Definition of Done
+------------------
+
+The deterministic evolution system is complete when a newly verified finding
+can produce anonymous candidate knowledge, be independently reviewed and tested
+on repository-level holdouts, be promoted as an allowlisted capability, and then
+measurably improve later discovery, exploitation, or fixing without AI and
+without weakening JSSpector's causal proof or privacy guarantees.

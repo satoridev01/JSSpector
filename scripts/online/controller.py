@@ -29,11 +29,16 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable
 
+EVOLUTION_DIR = Path(__file__).resolve().parents[1] / "evolution"
+if str(EVOLUTION_DIR) not in sys.path:
+    sys.path.insert(0, str(EVOLUTION_DIR))
+
 import discover
 import experiment
 import github
 import peer_review
 import preflight
+import recipe_governance
 import resources
 from claude_limits import UsageGate, usage_limit_message
 
@@ -128,6 +133,7 @@ class RecipePromotion:
     stage: Path
     attestation: Path
     kind: str = "fix"
+    governance_review: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -506,6 +512,55 @@ def run_verification(
                             continue
                         if isinstance(payload, dict):
                             budgets.observe(payload, time.monotonic())
+                            if payload.get("event") == "recipe_progress":
+                                allowed = {
+                                    key: value
+                                    for key, value in payload.items()
+                                    if key
+                                    in {
+                                        "fingerprint",
+                                        "duration_ms",
+                                        "elapsed_ms",
+                                        "outcome",
+                                        "recipe_kind",
+                                        "recipe_id",
+                                        "recipe_event",
+                                    }
+                                    and isinstance(value, (str, int, float, bool))
+                                }
+                                emit_event(
+                                    "recipe_progress",
+                                    repository=repository,
+                                    **allowed,
+                                )
+                            elif payload.get("event") in {
+                                "candidate_finished",
+                                "fix_finished",
+                                "exploit_recipe_finished",
+                            }:
+                                allowed = {
+                                    key: value
+                                    for key, value in payload.items()
+                                    if key
+                                    in {
+                                        "fingerprint",
+                                        "evidence",
+                                        "duration_ms",
+                                        "elapsed_ms",
+                                        "outcome",
+                                        "strategy",
+                                        "attempts",
+                                        "exploit_strategy",
+                                        "exploit_recipe",
+                                    }
+                                    and isinstance(value, (str, int, float, bool))
+                                }
+                                emit_event(
+                                    "verifier_progress",
+                                    repository=repository,
+                                    verifier_event=payload.get("event"),
+                                    **allowed,
+                                )
                     if process.poll() is not None:
                         break
                     if SHUTDOWN.is_set():
@@ -2248,6 +2303,76 @@ def staged_fixes_by_fingerprint(paths: tuple[Path, ...]) -> dict[str, Path]:
     return indexed
 
 
+def write_governance_review(
+    directory: Path,
+    *,
+    stage: dict[str, Any],
+    verdict: peer_review.PeerReviewVerdict,
+    kind: str,
+) -> Path:
+    """Bind the trusted peer-review decision to public recipe semantics for later holdouts.
+
+    The original verdict remains bound to the exact private stage.  This derived receipt contains
+    no repository identity or evidence: it binds the same observed reviewer to the anonymous
+    content-derived recipe SHA consumed by ``recipe_governance``.
+    """
+
+    recipe = stage.get("recipe")
+    if not isinstance(recipe, dict) or recipe.get("kind") != kind:
+        raise ValueError(f"{kind} stage contains no matching schema-v2 recipe")
+    errors = recipe_governance.validate_recipe(recipe)
+    if errors:
+        raise ValueError(f"invalid anonymous {kind} recipe stage: {errors}")
+    reviewer = verdict.raw.get("reviewer")
+    if not isinstance(reviewer, dict):
+        raise ValueError("peer-review verdict has no controller-bound reviewer")
+    if kind == "fix":
+        proof_gates = (
+            verdict.decision == "publish_fixed"
+            and verdict.fix_status == "verified"
+            and verdict.exploit_blocked
+            and verdict.legitimate_behavior_preserved
+            and verdict.recipe_anonymous
+            and verdict.recipe_safe_to_publish
+        )
+    else:
+        proof_gates = (
+            verdict.publishable
+            and verdict.exploit_reproduced
+            and verdict.sink_observed
+            and verdict.exploit_recipe_anonymous
+            and verdict.exploit_recipe_safe_to_publish
+        )
+    if not proof_gates:
+        raise ValueError(f"peer review did not approve {kind} recipe proof gates")
+    receipt = {
+        "schema_version": 1,
+        "policy": "jsspector-recipe-governance",
+        "approved": True,
+        "recipe_sha256": recipe_governance.canonical_sha256(recipe),
+        "reviewer": {
+            "model": reviewer.get("model"),
+            "reasoning_effort": reviewer.get("reasoning_effort"),
+            "duration_ms": reviewer.get("duration_ms"),
+        },
+        "checks": {
+            "privacy": True,
+            "abstraction": True,
+            "applicability": True,
+            "proof_gates": True,
+        },
+    }
+    review_errors = recipe_governance.peer_review_errors(
+        receipt, receipt["recipe_sha256"]
+    )
+    if review_errors:
+        raise ValueError(f"invalid derived governance review: {review_errors}")
+    path = directory / kind / f"{recipe['id']}.json"
+    write_json(path, receipt)
+    path.chmod(0o600)
+    return path
+
+
 def file_sha256(path: Path) -> str:
     """Hash the exact bytes bound by the Rust promotion command."""
 
@@ -2390,6 +2515,11 @@ def verify_repository(
                     **os.environ,
                     "JSS_VERIFY_RUN_LABEL": docker_label,
                     "JSS_VERIFY_PROGRESS": "1",
+                    # A repository verification may prove several findings from the same clean,
+                    # pinned checkout. Build its dependency/application image once, then reuse it
+                    # across fresh per-finding containers. The run label lets the existing cleanup
+                    # remove the cached image when this repository verification finishes.
+                    "JSS_VERIFY_IMAGE_CACHE": "1",
                     **(
                         {"JSS_EXPLOIT_PLAN": str(exploit_plan)}
                         if exploit_plan is not None and exploit_plan.is_file()
@@ -2737,6 +2867,13 @@ def review_repository(
                 "repository": result.repository,
                 "revision": result.revision,
                 "fingerprint": fingerprint,
+                "class": finding.get("ruleId") or finding.get("class"),
+                "file": finding.get("filePath") or finding.get("file"),
+                "scanner_identity": (
+                    finding.get("identity")
+                    if isinstance(finding.get("identity"), dict)
+                    else None
+                ),
                 "policy": peer_review.POLICY,
                 "reviewed_at": datetime.now(UTC).isoformat(),
                 "elapsed_s": review_run.elapsed_s,
@@ -2794,23 +2931,83 @@ def review_repository(
                 and verdict.recipe_action == "promote"
                 and fix_stage is not None
             ):
-                promotions.append(
-                    RecipePromotion(
-                        fingerprint=fingerprint,
-                        stage=fix_stage,
-                        attestation=bundle.verdict,
+                try:
+                    if not isinstance(fix_stage_value, dict):
+                        raise ValueError("fix stage is not an object")
+                    governance_review = write_governance_review(
+                        run_dir / "recipe-governance-reviews",
+                        stage=fix_stage_value,
+                        verdict=verdict,
                         kind="fix",
                     )
-                )
-            if verdict.promotes_exploit_recipe and exploit_stage is not None:
-                promotions.append(
-                    RecipePromotion(
+                except (OSError, RuntimeError, ValueError) as error:
+                    log(
+                        f"RECIPE_GOVERNANCE_REVIEW_REJECTED "
+                        f"fingerprint={fingerprint} kind=fix reason={error}"
+                    )
+                    emit_event(
+                        "recipe_governance_review_finished",
                         fingerprint=fingerprint,
-                        stage=exploit_stage,
-                        attestation=bundle.verdict,
+                        recipe_kind="fix",
+                        success=False,
+                        message=str(error),
+                    )
+                else:
+                    promotions.append(
+                        RecipePromotion(
+                            fingerprint=fingerprint,
+                            stage=fix_stage,
+                            attestation=bundle.verdict,
+                            kind="fix",
+                            governance_review=governance_review,
+                        )
+                    )
+                    emit_event(
+                        "recipe_governance_review_finished",
+                        fingerprint=fingerprint,
+                        recipe_kind="fix",
+                        success=True,
+                        recipe_sha256=read_json(governance_review)["recipe_sha256"],
+                    )
+            if verdict.promotes_exploit_recipe and exploit_stage is not None:
+                try:
+                    if not isinstance(exploit_stage_value, dict):
+                        raise ValueError("exploit stage is not an object")
+                    governance_review = write_governance_review(
+                        run_dir / "recipe-governance-reviews",
+                        stage=exploit_stage_value,
+                        verdict=verdict,
                         kind="exploit",
                     )
-                )
+                except (OSError, RuntimeError, ValueError) as error:
+                    log(
+                        f"RECIPE_GOVERNANCE_REVIEW_REJECTED "
+                        f"fingerprint={fingerprint} kind=exploit reason={error}"
+                    )
+                    emit_event(
+                        "recipe_governance_review_finished",
+                        fingerprint=fingerprint,
+                        recipe_kind="exploit",
+                        success=False,
+                        message=str(error),
+                    )
+                else:
+                    promotions.append(
+                        RecipePromotion(
+                            fingerprint=fingerprint,
+                            stage=exploit_stage,
+                            attestation=bundle.verdict,
+                            kind="exploit",
+                            governance_review=governance_review,
+                        )
+                    )
+                    emit_event(
+                        "recipe_governance_review_finished",
+                        fingerprint=fingerprint,
+                        recipe_kind="exploit",
+                        success=True,
+                        recipe_sha256=read_json(governance_review)["recipe_sha256"],
+                    )
 
     reviewed_report = dict(result.report)
     reviewed_report["findings"] = approved
@@ -2897,16 +3094,182 @@ def promote_reviewed_recipe_batch(
     promotions: tuple[RecipePromotion, ...],
     *,
     scanner: Path,
-) -> bool:
-    """Record every approved recipe, then create one versioned release for the batch."""
+    evolution_gate: Callable[[tuple[RecipePromotion, ...]], str] | None = None,
+) -> str:
+    """Record reviewed guidance, evaluate it, then release only promotion or quarantine.
+
+    A missing gate is deliberately fail-closed. Callers may record anonymous guidance without
+    publishing it, but no release can make changed recipe maturity available before the A/B
+    evaluator has produced a durable decision.
+    """
 
     if not promotions:
-        return True
+        return "nothing"
     if not promote_reviewed_recipes(promotions, scanner=scanner, publish=False):
-        return False
+        return "failed"
+    if evolution_gate is None:
+        return "held"
+    outcome = evolution_gate(promotions)
+    if outcome == "held":
+        return outcome
+    if outcome not in {"promote", "quarantine"}:
+        return "failed"
     # Replaying the last idempotent stage with --publish releases every corpus change recorded
-    # above.  This avoids one slow version bump/PyPI workflow per finding.
-    return promote_reviewed_recipes((promotions[-1],), scanner=scanner, publish=True)
+    # above plus the aggregate maturity/quarantine changes made by the gate. This avoids one slow
+    # version bump/PyPI workflow per finding.
+    return (
+        outcome
+        if promote_reviewed_recipes((promotions[-1],), scanner=scanner, publish=True)
+        else "failed"
+    )
+
+
+def reviewed_negative_cases(state: dict[str, Any]) -> list[dict[str, Any]]:
+    """Materialize private, peer-reviewed false positives as repository-pinned near misses."""
+
+    cases: list[dict[str, Any]] = []
+    reviews = state.get("reviews", {})
+    if not isinstance(reviews, dict):
+        return cases
+    for review in reviews.values():
+        if not isinstance(review, dict):
+            continue
+        verdict = review.get("verdict")
+        if not isinstance(verdict, dict) or verdict.get("decision") != "delete_false_positive":
+            continue
+        repository = review.get("repository")
+        revision = review.get("revision")
+        fingerprint = review.get("fingerprint")
+        if not all(
+            isinstance(value, str) and value
+            for value in (repository, revision, fingerprint)
+        ):
+            continue
+        case: dict[str, Any] = {
+            "repository": repository,
+            "revision": revision,
+            "finding_id": fingerprint,
+            "scanner_fingerprint": fingerprint,
+            "expected_outcome": "false_positive",
+            "expected_exploitability": "not-exploitable",
+            "expected_fix": False,
+        }
+        for key in ("class", "file", "scanner_identity"):
+            value = review.get(key)
+            if isinstance(value, (str, dict)) and value:
+                case[key] = value
+        cases.append(case)
+    cases.sort(key=lambda case: (case["repository"].casefold(), case["finding_id"]))
+    return cases
+
+
+def stage_governance_reviews(
+    promotions: tuple[RecipePromotion, ...], directory: Path
+) -> None:
+    """Collect receipts from current and resumed runs into one private evaluator input."""
+
+    for promotion in promotions:
+        receipt_path = promotion.governance_review
+        if receipt_path is None or not receipt_path.is_file():
+            raise RuntimeError(
+                f"{promotion.kind} recipe promotion has no governance review"
+            )
+        stage = read_json(promotion.stage)
+        recipe = stage.get("recipe")
+        if not isinstance(recipe, dict) or not isinstance(recipe.get("id"), str):
+            raise RuntimeError(f"invalid recipe stage {promotion.stage}")
+        receipt = read_json(receipt_path)
+        target = directory / promotion.kind / f"{recipe['id']}.json"
+        if target.is_file() and read_json(target) != receipt:
+            raise RuntimeError(f"conflicting governance reviews for {recipe['id']}")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.parent.chmod(0o700)
+        write_json(target, receipt)
+        target.chmod(0o600)
+    directory.chmod(0o700)
+
+
+def run_recipe_evolution_gate(
+    promotions: tuple[RecipePromotion, ...],
+    *,
+    run_dir: Path,
+    state: dict[str, Any],
+    args: argparse.Namespace,
+) -> str:
+    """Run the complete private A/B gate and return its closed release decision."""
+
+    root_value = os.environ.get("JSSPECTOR_EVOLVE_ROOT")
+    if not root_value:
+        log("RECIPE_EVOLUTION_FAILED reason=missing-evolve-root")
+        return "failed"
+    root = Path(root_value).resolve()
+    output = run_dir / "recipe-evolution"
+    reviews = output / "governance-reviews"
+    try:
+        stage_governance_reviews(promotions, reviews)
+    except RuntimeError as error:
+        log(f"RECIPE_EVOLUTION_FAILED reason={error}")
+        return "failed"
+    negatives = reviewed_negative_cases(state)
+    negative_path = output / "negative-cases.json"
+    if negatives:
+        write_json(negative_path, {"schema_version": 1, "cases": negatives})
+        negative_path.chmod(0o600)
+    workers = max(1, int(args.parallel_docker or 1))
+    limit = max(1, int(os.environ.get("JSSPECTOR_RECIPE_BACKTEST_LIMIT", "12")))
+    command = [
+        sys.executable,
+        str(root / "scripts/evolution/evaluate-recipe-evolution.py"),
+        "--root",
+        str(root),
+        "--out",
+        str(output),
+        "--reviews",
+        str(reviews),
+        "--workers",
+        str(workers),
+        "--limit",
+        str(limit),
+        "--fix-timeout",
+        str(args.fix_timeout),
+    ]
+    if negatives:
+        command.extend(("--negative-cases", str(negative_path)))
+    environment = os.environ.copy()
+    environment["SATORI_PROFILE"] = args.satori_profile
+    completed = run(
+        command,
+        log_path=output / "coordinator.log",
+        environment=environment,
+        timeout_label="recipe-evolution",
+    )
+    decision_path = output / "decision.json"
+    if not decision_path.is_file():
+        log(
+            f"RECIPE_EVOLUTION_FAILED exit={completed.returncode} "
+            "reason=missing-decision"
+        )
+        return "failed"
+    decision = read_json(decision_path)
+    outcome = decision.get("outcome")
+    publish = decision.get("publish")
+    if outcome not in {"promote", "held", "quarantine", "failed"}:
+        return "failed"
+    if publish is not (outcome in {"promote", "quarantine"}):
+        return "failed"
+    emit_event(
+        "recipe_evolution_finished",
+        outcome=outcome,
+        publish=publish,
+        changed=decision.get("changed_count", 0),
+        quarantined=decision.get("quarantined_count", 0),
+        message=decision.get("reason"),
+    )
+    log(
+        f"RECIPE_EVOLUTION outcome={outcome} publish={str(bool(publish)).lower()} "
+        f"exit={completed.returncode}"
+    )
+    return str(outcome)
 
 
 def queue_recipe_promotions(
@@ -2937,6 +3300,11 @@ def queue_recipe_promotions(
                 "kind": promotion.kind,
                 "stage": str(promotion.stage.resolve()),
                 "attestation": str(promotion.attestation.resolve()),
+                "governance_review": (
+                    str(promotion.governance_review.resolve())
+                    if promotion.governance_review is not None
+                    else None
+                ),
                 "publish": publish,
                 "status": status,
                 "sync_key": sync_key_value,
@@ -3059,7 +3427,12 @@ def pending_recipe_promotions(state: dict[str, Any]) -> tuple[RecipePromotion, .
         fingerprint = entry.get("fingerprint")
         stage = entry.get("stage")
         attestation = entry.get("attestation")
+        governance_review = entry.get("governance_review")
         if not all(isinstance(value, str) and value for value in (fingerprint, stage, attestation)):
+            continue
+        if governance_review is not None and (
+            not isinstance(governance_review, str) or not governance_review
+        ):
             continue
         promotion = RecipePromotion(
             fingerprint=fingerprint,
@@ -3074,8 +3447,18 @@ def pending_recipe_promotions(state: dict[str, Any]) -> tuple[RecipePromotion, .
                     else "fix"
                 )
             ),
+            governance_review=(
+                Path(governance_review) if isinstance(governance_review, str) else None
+            ),
         )
-        if promotion.stage.is_file() and promotion.attestation.is_file():
+        if (
+            promotion.stage.is_file()
+            and promotion.attestation.is_file()
+            and (
+                promotion.governance_review is None
+                or promotion.governance_review.is_file()
+            )
+        ):
             recovered.append(promotion)
     return tuple(recovered)
 
@@ -4544,6 +4927,8 @@ def main(argv: list[str] | None = None) -> int:
         "peer_review_failed": 0,
         "recipe_staged": 0,
         "recipe_promoted": 0,
+        "recipe_held": 0,
+        "recipe_quarantined": 0,
         "recipe_promotion_failed": 0,
         "exploit_recipe_staged": 0,
         "fix_recipe_staged": 0,
@@ -4635,19 +5020,29 @@ def main(argv: list[str] | None = None) -> int:
         resumed_promotions = pending_recipe_promotions(state)
         if resumed_promotions:
             resumed_keys = tuple(file_sha256(item.stage) for item in resumed_promotions)
-            resumed_ok = promote_reviewed_recipe_batch(
+            resumed_outcome = promote_reviewed_recipe_batch(
                 resumed_promotions,
                 scanner=scanner,
+                evolution_gate=lambda promotions: run_recipe_evolution_gate(
+                    promotions,
+                    run_dir=run_dir,
+                    state=state,
+                    args=args,
+                ),
             )
             finish_recipe_promotions(
                 resumed_keys,
                 state=state,
                 state_path=state_path,
                 state_lock=state_lock,
-                success=resumed_ok,
+                success=resumed_outcome in {"promote", "quarantine"},
             )
-            if resumed_ok:
+            if resumed_outcome == "promote":
                 counters["recipe_promoted"] += len(resumed_promotions)
+            elif resumed_outcome == "quarantine":
+                counters["recipe_quarantined"] += len(resumed_promotions)
+            elif resumed_outcome == "held":
+                counters["recipe_held"] += len(resumed_promotions)
             else:
                 counters["recipe_promotion_failed"] += 1
     verification_completions = 0
@@ -5832,19 +6227,29 @@ def main(argv: list[str] | None = None) -> int:
                 batched_keys = tuple(
                     file_sha256(item.stage) for item in batched_promotions
                 )
-                batch_ok = promote_reviewed_recipe_batch(
+                batch_outcome = promote_reviewed_recipe_batch(
                     batched_promotions,
                     scanner=scanner,
+                    evolution_gate=lambda promotions: run_recipe_evolution_gate(
+                        promotions,
+                        run_dir=run_dir,
+                        state=state,
+                        args=args,
+                    ),
                 )
                 finish_recipe_promotions(
                     batched_keys,
                     state=state,
                     state_path=state_path,
                     state_lock=state_lock,
-                    success=batch_ok,
+                    success=batch_outcome in {"promote", "quarantine"},
                 )
-                if batch_ok:
+                if batch_outcome == "promote":
                     counters["recipe_promoted"] += len(batched_promotions)
+                elif batch_outcome == "quarantine":
+                    counters["recipe_quarantined"] += len(batched_promotions)
+                elif batch_outcome == "held":
+                    counters["recipe_held"] += len(batched_promotions)
                 else:
                     counters["recipe_promotion_failed"] += 1
         deadline_clock_stop.set()

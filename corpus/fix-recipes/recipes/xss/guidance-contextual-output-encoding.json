@@ -1,0 +1,12 @@
+{
+  "id": "guidance-contextual-output-encoding",
+  "class": "xss",
+  "sink": "html-sink",
+  "introduces": [],
+  "note": "Use encoding for the exact output context or a text-only DOM API; never insert untrusted HTML. Preserve the legitimate rendered value while proving script execution is blocked.",
+  "before": "",
+  "after": "",
+  "proven": 18,
+  "offered": 29,
+  "first_try": 29
+}

@@ -1,6 +1,14 @@
 use super::*;
 
 #[test]
+fn scanner_capability_matching_requires_the_complete_flag() {
+    let help = "  --fix-timeout <SECONDS>\n  --fix-orchestrated-timeout <SECONDS>\n";
+    assert!(scanner_help_supports(help, "--fix-orchestrated-timeout"));
+    assert!(scanner_help_supports(help, "--fix-timeout"));
+    assert!(!scanner_help_supports(help, "--fix-orchestrated"));
+}
+
+#[test]
 fn patch_release_updates_only_the_workspace_version() -> Result<()> {
     let manifest = "[workspace]\nmembers = []\n\n[workspace.package]\nversion = \"1.2.9\"\nedition = \"2024\"\n\n[profile.release]\ndebug = true\n";
     let (updated, version) = next_patch_manifest(manifest)?;
@@ -112,8 +120,8 @@ fn write_public_recipe(root: &Path, extra: &str) -> Result<()> {
   "class": "path-traversal",
   "sink": "readFile",
   "introduces": ["basename"],
-  "before": "readFile(input)",
-  "after": "readFile(basename(input))",
+  "before": "",
+  "after": "",
   "proven": 1,
   "offered": 1,
   "first_try": 1{extra}
@@ -359,6 +367,26 @@ fn public_recipe_schema_has_no_place_for_repository_identity() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn public_legacy_guidance_rejects_exact_source_snippets() -> Result<()> {
+    let rejected = tempfile::tempdir()?;
+    write_public_recipe(rejected.path(), "")?;
+    let path = rejected
+        .path()
+        .join(FIX_RECIPE_SCOPE)
+        .join("path-traversal/anonymous.json");
+    let text = std::fs::read_to_string(&path)?
+        .replace("\"before\": \"\"", "\"before\": \"readFile(input)\"")
+        .replace(
+            "\"after\": \"\"",
+            "\"after\": \"readFile(basename(input))\"",
+        );
+    std::fs::write(path, text)?;
+    let error = validate_public_recipe_corpus(rejected.path()).unwrap_err();
+    assert!(error.to_string().contains("bounded schema"));
+    Ok(())
+}
+
 fn write_public_exploit_recipe(root: &Path, extra: &str) -> Result<()> {
     let directory = root.join(EXPLOIT_RECIPE_SCOPE).join("ssrf");
     std::fs::create_dir_all(&directory)?;
@@ -371,11 +399,9 @@ fn write_public_exploit_recipe(root: &Path, extra: &str) -> Result<()> {
   "class": "ssrf",
   "sink": "fetch",
   "source_kind": "http",
-  "method": "POST",
-  "entry": {{"kind": "body", "name": "url"}},
   "route_guidance": false,
   "sibling_names": [],
-  "deterministic": true,
+  "deterministic": false,
   "proven": 1{extra}
 }}"#
         ),
@@ -396,6 +422,66 @@ fn public_exploit_recipe_schema_excludes_private_replay_data() -> Result<()> {
         rejected.path(),
         ",\n  \"route\": \"/owner/repository/private\"",
     )?;
+    let error = validate_public_recipe_corpus(rejected.path()).unwrap_err();
+    assert!(error.to_string().contains("exploit recipe schema"));
+    Ok(())
+}
+
+#[test]
+fn public_legacy_exploit_guidance_rejects_concrete_request_shape() -> Result<()> {
+    let rejected = tempfile::tempdir()?;
+    write_public_recipe(rejected.path(), "")?;
+    write_public_exploit_recipe(
+        rejected.path(),
+        ",\n  \"method\": \"POST\",\n  \"entry\": {\"kind\":\"body\",\"name\":\"url\"}",
+    )?;
+    let error = validate_public_recipe_corpus(rejected.path()).unwrap_err();
+    assert!(error.to_string().contains("public exploit recipe exceeds"));
+    Ok(())
+}
+
+fn write_public_exploit_recipe_v2(root: &Path, extra: &str) -> Result<()> {
+    let directory = root.join(EXPLOIT_RECIPE_SCOPE).join("ssrf");
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(
+        directory.join("902cc4dbc69be3c7.json"),
+        format!(
+            r#"{{
+  "schema_version": 2,
+  "kind": "exploit",
+  "id": "902cc4dbc69be3c7",
+  "applicability": {{
+    "class": "ssrf",
+    "source_kind": "http",
+    "sink_family": "http-request",
+    "entry_shape": "json-field",
+    "flow_shape": "direct",
+    "framework_traits": [],
+    "runtime_traits": []
+  }},
+  "operators": [{{"method":"use-post"}}, {{"entry":"move-entry-to-body"}}],
+  "payload_family": "ssrf-marker",
+  "oracle_family": "ssrf-dns",
+  "controls": ["planned-sink-marker", "non-matching-callback-control"],
+  "maturity": "guidance",
+  "gates": {{}},
+  "stats": {{"matched":1,"attempted":1,"sink_reached":1,"oracle_verified":1}}{extra}
+}}"#
+        ),
+    )?;
+    Ok(())
+}
+
+#[test]
+fn public_exploit_recipe_v2_is_closed_and_anonymous() -> Result<()> {
+    let accepted = tempfile::tempdir()?;
+    write_public_recipe(accepted.path(), "")?;
+    write_public_exploit_recipe_v2(accepted.path(), "")?;
+    validate_public_recipe_corpus(accepted.path())?;
+
+    let rejected = tempfile::tempdir()?;
+    write_public_recipe(rejected.path(), "")?;
+    write_public_exploit_recipe_v2(rejected.path(), ",\n  \"route\": \"/private/admin\"")?;
     let error = validate_public_recipe_corpus(rejected.path()).unwrap_err();
     assert!(error.to_string().contains("exploit recipe schema"));
     Ok(())
@@ -707,10 +793,23 @@ fn case() -> Case {
         file: Some("src/app.js".to_owned()),
         title: "custom advisory title".to_owned(),
         expected_exploitability: "exploitable".to_owned(),
+        expected_outcome: Some("verified".to_owned()),
+        label: Some("positive".to_owned()),
         scanner_fingerprint: None,
         scanner_identity: None,
         expected_fix: None,
     }
+}
+
+#[test]
+fn benchmark_labels_recognize_reviewed_negative_fixtures() {
+    let mut negative = case();
+    negative.expected_exploitability = "not-exploitable".to_owned();
+    negative.expected_outcome = Some("false_positive".to_owned());
+    negative.label = Some("negative".to_owned());
+    assert!(case_is_negative(&negative));
+    assert_eq!(case_label(&negative), "negative");
+    assert_eq!(case_label(&case()), "positive");
 }
 
 #[test]
@@ -873,6 +972,47 @@ fn dynamic_summary_records_orchestrated_recovery_even_without_a_fix() {
     let summary = summarize_dynamic(&report, "finding-1");
     assert!(summary.fix_orchestrated_attempted);
     assert!(!summary.fix_proven);
+}
+
+#[test]
+fn dynamic_summary_exports_private_recipe_outcomes_for_governance() {
+    let report = json!({
+        "findings": [{
+            "fingerprint": "finding-1",
+            "exploitation": {
+                "outcome": "verified",
+                "strategy": "recipe",
+                "recipe": "exploit-recipe"
+            },
+            "poc": {"command": "curl http://TARGET_HOST", "evidence": "marker"},
+            "fix": {
+                "outcome": "proven",
+                "strategy": "deterministic-recipe:fix-recipe",
+                "diff": "--- a/file\n+++ b/file\n",
+                "rejected": [{
+                    "strategy": "deterministic-recipe:rejected-recipe",
+                    "reason": "benign control changed"
+                }]
+            }
+        }]
+    });
+
+    let summary = summarize_dynamic(&report, "finding-1");
+    let observed = summary
+        .recipe_events
+        .iter()
+        .map(|event| {
+            (
+                event.recipe_kind.as_str(),
+                event.recipe_id.as_str(),
+                event.recipe_event.as_str(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(observed.contains(&("exploit", "exploit-recipe", "sink_reached")));
+    assert!(observed.contains(&("exploit", "exploit-recipe", "oracle_verified")));
+    assert!(observed.contains(&("fix", "rejected-recipe", "proof_rejected")));
+    assert!(observed.contains(&("fix", "fix-recipe", "fix_proven")));
 }
 
 #[test]

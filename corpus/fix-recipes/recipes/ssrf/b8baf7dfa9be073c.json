@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "b8baf7dfa9be073c",
+  "class": "ssrf",
+  "sink": "fetch",
+  "introduces": ["BlockList", "lookup", "request", "redirect"],
+  "note": "For a generic URL proxy, bind public-address validation to the socket lookup used by the HTTP request and repeat it for every redirect. The implementation is compiled into JSSpector; no concrete host, route, payload, or canary is stored here.",
+  "operator": "pin-ssrf-socket-lookup",
+  "maturity": "candidate",
+  "gates": {"peer_reviewed": true, "positive_fixtures": 2, "negative_fixtures": 1, "holdout_passed": false},
+  "stats": {"matched": 2, "attempted": 2, "materialized": 2, "fix_proven": 2, "independent_shapes": 2},
+  "applicability": {"class": "ssrf", "sink_family": "fetch", "source_shape": "direct-url-input", "flow_shape": "generic-public-url-proxy"},
+  "preconditions": ["global-fetch-sink", "http-or-https", "socket-bound-lookup"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 1,
+  "offered": 20,
+  "first_try": 12
+}

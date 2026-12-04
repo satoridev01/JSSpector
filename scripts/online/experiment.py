@@ -58,6 +58,39 @@ SENSITIVE_KEY_PARTS = (
 WOULD_PUBLISH_DECISIONS = frozenset({"publish_fixed", "publish_unfixed"})
 EXPLOIT_LABELS = frozenset({"real", "false_positive"})
 FIX_LABELS = frozenset({"verified", "rejected", "not_applicable"})
+RECIPE_CONFIGURATIONS = {
+    "no-recipes": {"detection": False, "exploit": False, "fix": False},
+    "exploit": {"detection": False, "exploit": True, "fix": False},
+    "fix": {"detection": False, "exploit": False, "fix": True},
+    "both": {"detection": False, "exploit": True, "fix": True},
+    "detection": {"detection": True, "exploit": True, "fix": True},
+}
+
+
+def recipe_ab_schedule(repositories: Iterable[str], *, seed: str) -> list[dict[str, Any]]:
+    """Return a deterministic, repository-level rotated A/B order.
+
+    Every configuration sees every repository. Rotation and reversal avoid systematically giving
+    one configuration the cold cache while preserving exact reproducibility.
+    """
+    names = list(RECIPE_CONFIGURATIONS)
+    result: list[dict[str, Any]] = []
+    for repository in sorted(set(repositories), key=str.casefold):
+        digest = hashlib.sha256(f"{seed}\0{repository.casefold()}".encode()).digest()
+        offset = int.from_bytes(digest[:4], "big") % len(names)
+        order = names[offset:] + names[:offset]
+        if digest[4] & 1:
+            order.reverse()
+        result.append(
+            {
+                "repository": repository,
+                "order": order,
+                "configurations": {
+                    name: RECIPE_CONFIGURATIONS[name] for name in order
+                },
+            }
+        )
+    return result
 
 
 def _atomic_json(path: Path, value: Any) -> None:
@@ -493,6 +526,136 @@ def _ground_truth(
     return None, None
 
 
+def summarize_recipe_progress(events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Attribute deterministic exploit/fix results to the recipe that produced them."""
+    exploit_strategies: Counter[str] = Counter()
+    exploit_recipes: Counter[str] = Counter()
+    exploit_durations: list[float] = []
+    fix_outcomes: Counter[str] = Counter()
+    fix_strategies: Counter[str] = Counter()
+    fix_recipes: Counter[str] = Counter()
+    fix_durations: list[float] = []
+    fix_attempts: list[float] = []
+    attribution: dict[str, Counter[str]] = defaultdict(Counter)
+    attribution_kinds: dict[str, str] = {}
+    attribution_durations: defaultdict[str, list[float]] = defaultdict(list)
+    attribution_proofs: defaultdict[str, Counter[str]] = defaultdict(Counter)
+    observed = 0
+
+    for event in events:
+        if event.get("type") not in {"verifier_progress", "recipe_progress"}:
+            continue
+        observed += 1
+        verifier_event = event.get("verifier_event")
+        duration = event.get("duration_ms")
+        if verifier_event == "candidate_finished":
+            strategy = event.get("exploit_strategy")
+            if isinstance(strategy, str):
+                exploit_strategies[strategy] += 1
+            recipe = event.get("exploit_recipe")
+            if isinstance(recipe, str):
+                exploit_recipes[recipe] += 1
+            if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+                exploit_durations.append(float(duration))
+        elif verifier_event == "fix_finished":
+            outcome = event.get("outcome")
+            if isinstance(outcome, str):
+                fix_outcomes[outcome] += 1
+            strategy = event.get("strategy")
+            if isinstance(strategy, str):
+                fix_strategies[strategy] += 1
+                prefix = "deterministic-recipe:"
+                if strategy.startswith(prefix) and len(strategy) > len(prefix):
+                    fix_recipes[strategy[len(prefix):]] += 1
+            attempts = event.get("attempts")
+            if isinstance(attempts, (int, float)) and not isinstance(attempts, bool):
+                fix_attempts.append(float(attempts))
+            if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+                fix_durations.append(float(duration))
+
+        recipe = event.get("recipe_id", event.get("recipe"))
+        kind = event.get("recipe_kind")
+        if not isinstance(recipe, str):
+            if verifier_event == "candidate_finished" and isinstance(
+                event.get("exploit_recipe"), str
+            ):
+                recipe = str(event["exploit_recipe"])
+                kind = "exploit"
+            elif verifier_event == "fix_finished" and isinstance(
+                event.get("strategy"), str
+            ) and str(event["strategy"]).startswith("deterministic-recipe:"):
+                recipe = str(event["strategy"]).split(":", 1)[1]
+                kind = "fix"
+        if not isinstance(recipe, str) or not recipe:
+            continue
+        if isinstance(kind, str):
+            attribution_kinds.setdefault(recipe, kind)
+        recipe_event = event.get("recipe_event")
+        names = {
+            "match": "matched",
+            "matched": "matched",
+            "attempt": "attempted",
+            "attempted": "attempted",
+            "sink_reached": "sink_reached",
+            "oracle_verified": "oracle_verified",
+            "fix_materialized": "fix_materialized",
+            "fix_proven": "fix_proven",
+            "proof_rejected": "proof_rejected",
+            "timeout": "timed_out",
+            "timed_out": "timed_out",
+        }
+        event_field = names.get(recipe_event) if isinstance(recipe_event, str) else None
+        if event_field:
+            attribution[recipe][event_field] += 1
+        for field in (
+            "matched",
+            "attempted",
+            "sink_reached",
+            "oracle_verified",
+            "fix_materialized",
+            "fix_proven",
+            "proof_rejected",
+            "timed_out",
+        ):
+            if event.get(field) is True and field != event_field:
+                attribution[recipe][field] += 1
+        proof = event.get("proof_outcome", event.get("outcome"))
+        if isinstance(proof, str):
+            attribution_proofs[recipe][proof] += 1
+        if isinstance(duration, (int, float)) and not isinstance(duration, bool):
+            attribution_durations[recipe].append(float(duration))
+
+    return {
+        "events": observed,
+        "exploit": {
+            "strategies": dict(sorted(exploit_strategies.items())),
+            "recipes": dict(sorted(exploit_recipes.items())),
+            "duration": distribution(exploit_durations, unit="ms"),
+        },
+        "fix": {
+            "outcomes": dict(sorted(fix_outcomes.items())),
+            "strategies": dict(sorted(fix_strategies.items())),
+            "recipes": dict(sorted(fix_recipes.items())),
+            "attempts": distribution(fix_attempts),
+            "duration": distribution(fix_durations, unit="ms"),
+        },
+        "attribution": {
+            recipe: {
+                "kind": attribution_kinds.get(recipe, "unknown"),
+                "counts": dict(sorted(attribution[recipe].items())),
+                "proof_outcomes": dict(sorted(attribution_proofs[recipe].items())),
+                "duration": distribution(attribution_durations[recipe], unit="ms"),
+            }
+            for recipe in sorted(
+                set(attribution)
+                | set(attribution_kinds)
+                | set(attribution_durations)
+                | set(attribution_proofs)
+            )
+        },
+    }
+
+
 def summarize(
     events: Sequence[Mapping[str, Any]],
     verdicts: Sequence[Mapping[str, Any]],
@@ -774,6 +937,7 @@ def summarize(
         "exploit_verdicts": dict(sorted(exploit_verdicts.items())),
         "oracle_kinds": dict(sorted(oracle_kinds.items())),
         "fix_statuses": dict(sorted(fix_statuses.items())),
+        "recipes": summarize_recipe_progress(events),
         "latency": {
             "stages": {
                 name: distribution(values, unit="ms")

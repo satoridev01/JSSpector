@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "2b3aa166323962bc",
+  "class": "sql-injection",
+  "sink": "query",
+  "introduces": ["String", "bind"],
+  "note": "For a Sequelize raw query whose template interpolations are exclusively quoted scalar values, move each value into driver bind parameters. Preserve LIKE wildcards in bind values and decline identifier interpolation, dynamic query grammar, existing bind modes, and ambiguous call shapes.",
+  "operator": "parameterize-sequelize-query-template",
+  "maturity": "candidate",
+  "gates": {"peer_reviewed": true, "positive_fixtures": 2, "negative_fixtures": 4, "holdout_passed": false},
+  "stats": {"matched": 2, "attempted": 2, "materialized": 2, "fix_proven": 2, "independent_shapes": 2},
+  "applicability": {"class": "sql-injection", "sink_family": "query", "source_shape": "quoted-template-value", "flow_shape": "sequelize-query-value-interpolation"},
+  "preconditions": ["sequelize-query-call", "fixed-query-grammar", "all-interpolations-quoted-values", "no-existing-bind-or-replacements"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 2,
+  "offered": 2,
+  "first_try": 2
+}

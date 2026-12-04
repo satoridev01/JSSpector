@@ -15,6 +15,7 @@
 
 pub mod classify;
 pub mod content;
+pub mod detection_recipe;
 pub mod diag;
 pub mod discover;
 pub mod finding;

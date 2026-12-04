@@ -1009,10 +1009,10 @@ pub struct Sink {
 #[derive(Debug, Default)]
 pub struct Model {
     pub modules: BTreeMap<String, String>,
-    module_sinks: BTreeMap<(String, String), Sink>,
-    global_sinks: BTreeMap<String, Sink>,
-    method_sinks: BTreeMap<String, Sink>,
-    assign_sinks: BTreeMap<String, Sink>,
+    pub(crate) module_sinks: BTreeMap<(String, String), Sink>,
+    pub(crate) global_sinks: BTreeMap<String, Sink>,
+    pub(crate) method_sinks: BTreeMap<String, Sink>,
+    pub(crate) assign_sinks: BTreeMap<String, Sink>,
     pub request_names: Vec<String>,
     pub request_props: Vec<String>,
     pub request_methods: Vec<String>,
@@ -1161,7 +1161,118 @@ impl Model {
                 Err(err) => model.errors.push(format!("pack {name}: {err}")),
             }
         }
+        let (recipes, errors) = super::detection_recipes::builtins();
+        model.errors.extend(errors);
+        for recipe in recipes {
+            if let Err(error) = super::detection_recipes::apply(&mut model, &recipe) {
+                model.errors.push(error);
+            }
+        }
         model
+    }
+
+    /// Adds a sink selected by a mature recipe without weakening an existing pack definition.
+    pub(crate) fn insert_recipe_sink(
+        &mut self,
+        locator: &jss_core::detection_recipe::SinkLocator,
+        sink: Sink,
+    ) -> Result<(), String> {
+        use jss_core::detection_recipe::SinkLocator;
+        let required_packages = sink.requires.clone();
+        let occupied = match locator {
+            SinkLocator::ModuleExport {
+                module_family,
+                export,
+            } => self
+                .module_sinks
+                .contains_key(&(module_family.clone(), export.clone())),
+            SinkLocator::GlobalCall { name } => self.global_sinks.contains_key(name),
+            SinkLocator::MethodCall { name } => self.method_sinks.contains_key(name),
+            SinkLocator::Assignment { target } => self.assign_sinks.contains_key(target),
+        };
+        if occupied {
+            return Err("detection recipe attempted to replace an existing sink".to_owned());
+        }
+        match locator {
+            SinkLocator::ModuleExport {
+                module_family,
+                export,
+            } => {
+                self.module_sinks
+                    .insert((module_family.clone(), export.clone()), sink);
+            }
+            SinkLocator::GlobalCall { name } => {
+                self.global_sinks.insert(name.clone(), sink);
+            }
+            SinkLocator::MethodCall { name } => {
+                self.method_sinks.insert(name.clone(), sink);
+            }
+            SinkLocator::Assignment { target } => {
+                self.assign_sinks.insert(target.clone(), sink);
+            }
+        }
+        self.sink_packages.extend(required_packages);
+        Ok(())
+    }
+
+    /// Applies a reviewed structural negative guard to one exact sink identity.
+    pub(crate) fn apply_recipe_guard(
+        &mut self,
+        guard: &jss_core::detection_recipe::NegativeGuardCapability,
+    ) -> Result<(), String> {
+        use jss_core::detection_recipe::NegativeGuardCapability;
+        let locator = match guard {
+            NegativeGuardCapability::RequirePackage { sink, .. }
+            | NegativeGuardCapability::IgnoreSourceKind { sink, .. }
+            | NegativeGuardCapability::ConfinedByOption { sink, .. } => sink,
+        };
+        let required_package = {
+            let sink = self
+                .recipe_sink_mut(locator)
+                .ok_or_else(|| "detection recipe guard names no existing sink".to_owned())?;
+            match guard {
+                NegativeGuardCapability::RequirePackage { package, .. } => {
+                    if !sink.requires.contains(package) {
+                        sink.requires.push(package.clone());
+                    }
+                    Some(package.clone())
+                }
+                NegativeGuardCapability::IgnoreSourceKind { source_kind, .. } => {
+                    if !sink.ignore_kinds.contains(source_kind) {
+                        sink.ignore_kinds.push(source_kind.clone());
+                    }
+                    None
+                }
+                NegativeGuardCapability::ConfinedByOption { option, .. } => {
+                    if !sink.confined_by.contains(option) {
+                        sink.confined_by.push(option.clone());
+                    }
+                    None
+                }
+            }
+        };
+        if let Some(package) = required_package {
+            self.sink_packages.insert(package);
+        }
+        Ok(())
+    }
+
+    fn recipe_sink_mut(
+        &mut self,
+        locator: &jss_core::detection_recipe::SinkLocator,
+    ) -> Option<&mut Sink> {
+        use jss_core::detection_recipe::SinkLocator;
+        match locator {
+            SinkLocator::ModuleExport {
+                module_family,
+                export,
+            } => self
+                .module_sinks
+                .get_mut(&(module_family.clone(), export.clone())),
+            SinkLocator::GlobalCall { name } => self.global_sinks.get_mut(name),
+            SinkLocator::MethodCall { name } => self.method_sinks.get_mut(name),
+            SinkLocator::Assignment { target } => self.assign_sinks.get_mut(target),
+        }
     }
 
     fn add(&mut self, pack: Pack) {

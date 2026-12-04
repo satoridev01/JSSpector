@@ -83,6 +83,82 @@ class ExperimentTests(unittest.TestCase):
         self.assertEqual(summary["censored"], {"fix": 1})
         self.assertEqual(summary["failures"], {})
 
+    def test_recipe_progress_is_attributed_to_exploit_and_fix_recipes(self) -> None:
+        summary = experiment.summarize(
+            [
+                {
+                    "type": "verifier_progress",
+                    "verifier_event": "candidate_finished",
+                    "exploit_strategy": "recipe",
+                    "exploit_recipe": "exploit-a",
+                    "duration_ms": 1200,
+                },
+                {
+                    "type": "verifier_progress",
+                    "verifier_event": "fix_finished",
+                    "outcome": "proven",
+                    "strategy": "deterministic-recipe:fix-b",
+                    "attempts": 1,
+                    "duration_ms": 3400,
+                },
+            ],
+            [],
+        )
+        self.assertEqual(summary["recipes"]["exploit"]["recipes"], {"exploit-a": 1})
+        self.assertEqual(summary["recipes"]["fix"]["recipes"], {"fix-b": 1})
+        self.assertEqual(summary["recipes"]["fix"]["outcomes"], {"proven": 1})
+        self.assertEqual(summary["recipes"]["fix"]["duration"]["p50_ms"], 3400)
+
+    def test_structured_recipe_metrics_attribute_every_gate_and_time(self) -> None:
+        events = [
+            {
+                "type": "recipe_progress",
+                "recipe_kind": "exploit",
+                "recipe_id": "recipe-a",
+                "recipe_event": "matched",
+                "duration_ms": 10,
+            },
+            {
+                "type": "recipe_progress",
+                "recipe_kind": "exploit",
+                "recipe_id": "recipe-a",
+                "recipe_event": "attempted",
+                "sink_reached": True,
+                "oracle_verified": True,
+                "proof_outcome": "verified",
+                "duration_ms": 200,
+            },
+            {
+                "type": "recipe_progress",
+                "recipe_kind": "fix",
+                "recipe_id": "recipe-b",
+                "matched": True,
+                "attempted": True,
+                "fix_materialized": True,
+                "fix_proven": True,
+                "proof_outcome": "proven",
+                "duration_ms": 500,
+            },
+        ]
+        recipes = experiment.summarize(events, [])["recipes"]["attribution"]
+        self.assertEqual(
+            recipes["recipe-a"]["counts"],
+            {"attempted": 1, "matched": 1, "oracle_verified": 1, "sink_reached": 1},
+        )
+        self.assertEqual(recipes["recipe-a"]["proof_outcomes"], {"verified": 1})
+        self.assertEqual(recipes["recipe-a"]["duration"]["count"], 2)
+        self.assertEqual(recipes["recipe-b"]["counts"]["fix_proven"], 1)
+
+    def test_recipe_ab_schedule_is_repository_level_and_reproducible(self) -> None:
+        first = experiment.recipe_ab_schedule(["b/repo", "a/repo", "a/repo"], seed="fixed")
+        second = experiment.recipe_ab_schedule(["a/repo", "b/repo"], seed="fixed")
+        self.assertEqual(first, second)
+        expected = set(experiment.RECIPE_CONFIGURATIONS)
+        self.assertEqual([item["repository"] for item in first], ["a/repo", "b/repo"])
+        for item in first:
+            self.assertEqual(set(item["order"]), expected)
+            self.assertEqual(set(item["configurations"]), expected)
+
     def test_lifecycle_starts_are_not_inferred_as_censored(self) -> None:
         summary = experiment.summarize(
             [

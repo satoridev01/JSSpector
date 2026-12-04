@@ -10,6 +10,7 @@
 //!   assignment clears it.
 //! - Recursion is capped at [`MAX_DEPTH`]; a capped file says so (`truncated`).
 
+mod detection_recipes;
 mod guards;
 pub mod models;
 mod walker_calls;

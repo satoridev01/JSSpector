@@ -1,0 +1,12 @@
+{
+  "id": "guidance-object-storage-request",
+  "class": "ssrf",
+  "sink": "object-storage-request",
+  "introduces": [],
+  "note": "When the feature only retrieves objects from one storage service, require HTTPS, match complete approved service hostnames, reject credentials and unsafe ports, and validate every redirect before following it.",
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 19,
+  "first_try": 11
+}

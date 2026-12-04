@@ -1,0 +1,12 @@
+{
+  "id": "guidance-path-contract",
+  "class": "path-traversal",
+  "sink": "file-path",
+  "introduces": [],
+  "note": "Repair the actual path contract: use a basename only for a leaf-only input; otherwise resolve and canonicalize the target below the intended root, reject absolute or parent-relative escapes, and open the validated target. For archive extraction, validate every entry independently before writing it. Preserve legitimate nested paths when the route supports them.",
+  "before": "",
+  "after": "",
+  "proven": 97,
+  "offered": 516,
+  "first_try": 490
+}

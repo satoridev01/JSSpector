@@ -348,7 +348,19 @@ fn api_matches_at(source: &str, start: usize, end: usize, api: &str) -> bool {
     leaf.is_empty()
         || source
             .get(start..end)
-            .is_some_and(|written| written.contains(&leaf))
+            .is_some_and(|written| contains_identifier(written, &leaf))
+}
+
+/// Whether `needle` occurs as a JavaScript identifier/member token rather than as part of a
+/// different name. A stale source coordinate for the `get` sink must not bind to `safeTarget =`
+/// merely because "Target" ends in the same three bytes.
+fn contains_identifier(source: &str, needle: &str) -> bool {
+    source.match_indices(needle).any(|(at, _)| {
+        let before = source[..at].chars().next_back();
+        let after = source[at + needle.len()..].chars().next();
+        let identifier = |ch: char| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$');
+        before.is_none_or(|ch| !identifier(ch)) && after.is_none_or(|ch| !identifier(ch))
+    })
 }
 
 fn wrap(source: &str, start: usize, end: usize, marker: &str) -> Option<String> {
@@ -654,5 +666,18 @@ mod tests {
             out.contains(",execSync(`git ls-tree ${safeRevision}`))"),
             "{out}"
         );
+    }
+
+    #[test]
+    fn a_stale_get_coordinate_does_not_bind_inside_safe_target() {
+        let source = "const safeTarget = assertSafeUrl(req.body.url);\nconst response = await axios.get(safeTarget, { timeout: 1000 });\n";
+        let mut binding = binding("http-client.get", 1, 7);
+        binding.arg = "req.body.url".to_owned();
+        let out = binding.instrument(source).unwrap();
+        assert!(
+            out.contains(",axios.get(safeTarget, { timeout: 1000 }))"),
+            "{out}"
+        );
+        assert!(!out.starts_with("const ((function()"), "{out}");
     }
 }

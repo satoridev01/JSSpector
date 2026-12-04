@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "4e11ee5d1fa85191",
+  "class": "nosql-injection",
+  "sink": "",
+  "introduces": [],
+  "note": "When a request-derived database filter leaf has a scalar contract that is not necessarily a string, reject object and array values at the unique direct leaf while preserving scalar values unchanged. The benign control must prove the route's legitimate scalar behavior.",
+  "operator": "reject-query-object-for-scalar-contract",
+  "maturity": "guidance",
+  "gates": {},
+  "stats": {},
+  "applicability": {
+    "class": "nosql-injection",
+    "sink_family": "any",
+    "source_shape": "direct-request-member",
+    "flow_shape": "untrusted-scalar-filter-leaf"
+  },
+  "preconditions": [
+    "unique-source-occurrence",
+    "direct-sink-line-leaf",
+    "scalar-route-contract"
+  ],
+  "proof": [
+    "source-parses",
+    "original-exploit-reproduces",
+    "exact-exploit-blocked",
+    "benign-control-preserved",
+    "vulnerable-control-restored"
+  ],
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 0,
+  "first_try": 0
+}

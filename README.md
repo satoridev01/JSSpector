@@ -170,15 +170,20 @@ fix is found.
 
 ## Verified self-improvement
 
-JSSpector improves through two bounded mechanisms:
+JSSpector improves through three independent, bounded recipe corpora:
 
-- **Exploit recipes** retain anonymous request-shape and successful proof-family knowledge from a
-  proven exploit, so later runs try the known-good deterministic oracle earlier.
-- **Fix recipes** retain anonymous repair strategies from a proven fix.
+- **Detection recipes** add reviewed source, sink, propagation, sanitizer and negative-guard
+  capabilities to static analysis.
+- **Exploit recipes** select compiled request-shape, payload and oracle operators; concrete routes
+  and values are recovered from the current checkout.
+- **Fix recipes** select compiled structural codemods with explicit applicability and proof gates.
 
 Public recipes cannot contain repository names, revisions, paths, concrete routes, payloads,
 credentials, responses, tokens or canaries. Exact replay evidence remains in the private local data
-store. Every reuse must reproduce the vulnerability and controls against the new checkout.
+store. Guidance is inert; executable candidates require peer review plus positive and negative
+fixtures, and stable capabilities additionally require independent repository shapes and a
+repository-level holdout. Any regression quarantines the responsible recipe. Every reuse must still
+reproduce the vulnerability and controls against the new checkout.
 
 Approved online recipes enter the local corpus immediately. At the end of a pass they are validated,
 committed, patch-versioned and pushed by default; the release workflow publishes the new version to
@@ -186,6 +191,16 @@ PyPI. `--no-evolve` disables online recipe learning.
 
 The same proof and review gates replay existing Satori findings, backfill missing proven fixes and
 reject releases whose detection, exploitation or fixing coverage regresses.
+
+Maintainers can compare no recipes, exploit-only, fix-only, exploit+fix and the complete corpus on
+the same pinned benchmark (the runner is resumable and disables model fixing):
+
+```sh
+python3 scripts/evolution/run-recipe-backtest.py \
+  --bench target/self-heal/exploitability-regressions.json \
+  --targets corpus/regressions/exploitability-targets.json \
+  --out target/recipe-backtest --partition holdout --workers 12
+```
 
 Scanner blind spots use the separate benchmark workflow:
 

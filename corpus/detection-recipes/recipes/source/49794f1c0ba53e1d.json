@@ -1,0 +1,19 @@
+{
+  "schema_version": 2,
+  "id": "49794f1c0ba53e1d",
+  "kind": "detection",
+  "capability": {
+    "type": "source",
+    "shape": "member-read",
+    "object": "Deno",
+    "property": "args",
+    "source_kind": "cli",
+    "fixed_start": false
+  },
+  "predicates": [
+    { "type": "exact-member-read" }
+  ],
+  "maturity": "guidance",
+  "evidence": {},
+  "quarantined": false
+}

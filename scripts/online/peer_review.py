@@ -595,7 +595,11 @@ Rules:
   controls recorded in the verdict.
 - `recipe` describes the optional fix recipe and may promote only with a verified fix. Choose
   `action=promote` only when the staged recipe is safe; the trusted controller binds the exact
-  stage hash. Otherwise choose `action=none` and return `stage_sha256=null`.
+  stage hash. Here `anonymous=true` means the staged JSON contains no repository owner/name,
+  revision, file path, route, credential, canary, payload or captured response. Ordinary code
+  identifiers and a generic source/fix pattern do not make it non-anonymous. Inspect the staged
+  JSON itself rather than inferring anonymity from the repository context supplied separately.
+  Otherwise choose `action=none` and return `stage_sha256=null`.
 - `exploit_recipe` describes optional structural request-shape or anonymous proof-family knowledge.
   It may promote for any
   real publishable exploit, even when no fix was found. It must contain no repository, revision,

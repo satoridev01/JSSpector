@@ -1,0 +1,12 @@
+{
+  "id": "guidance-bound-public-request",
+  "class": "ssrf",
+  "sink": "http-request",
+  "introduces": [],
+  "note": "Choose the narrowest contract the application supports: exact trusted upstream hosts when finite, a platform public-fetch guarantee when authoritative, or public-address validation bound to the HTTP client's socket lookup for a generic proxy. Revalidate every redirect, reject credentials and unsafe ports, and do not rely on a DNS preflight followed by an unbound request.",
+  "before": "",
+  "after": "",
+  "proven": 34,
+  "offered": 108,
+  "first_try": 58
+}

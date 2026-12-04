@@ -1384,6 +1384,8 @@ def clone_repository(
 
 def _usable_contact_email(email: str) -> bool:
     folded = email.casefold()
+    local_part = folded.rsplit("@", 1)[0]
+    normalized_local_part = re.sub(r"[^a-z0-9]", "", local_part)
     return not (
         folded.endswith("@users.noreply.github.com")
         or folded.endswith("@example.com")
@@ -1392,6 +1394,9 @@ def _usable_contact_email(email: str) -> bool:
         or folded.endswith("@localhost")
         or ".invalid" in folded
         or "placeholder" in folded
+        or normalized_local_part.startswith("noreply")
+        or normalized_local_part.startswith("donotreply")
+        or normalized_local_part.startswith("youremail")
     )
 
 
@@ -1635,6 +1640,39 @@ def contact_emails_from_checkout(
     return _merge_contact_emails(contacts)
 
 
+def contact_emails_from_owner_profile(content: str) -> tuple[tuple[str, str, str], ...]:
+    """Extract explicitly presented contacts from a GitHub profile README."""
+    contacts: list[tuple[str, str, str]] = []
+    heading = ""
+    contact_words = (
+        "connect",
+        "contact",
+        "email",
+        "maintainer",
+        "maintainers",
+        "reach",
+        "security",
+    )
+    security_words = ("security", "vulnerability", "vulnerabilities", "disclosure")
+    for line in content.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip()
+        emails = _emails_in(line)
+        if not emails:
+            continue
+        context = f"{heading} {line}".casefold()
+        if not any(word in context for word in contact_words):
+            continue
+        confidence = (
+            "security" if any(word in context for word in security_words) else "general"
+        )
+        contacts.extend(
+            (email, "GitHub owner profile README", confidence) for email in emails
+        )
+    return _merge_contact_emails(contacts)
+
+
 def static_repository(
     candidate: discover.Candidate,
     *,
@@ -1721,6 +1759,12 @@ def static_repository(
         public_email, owner_complete = contact_pool.public_owner_email(repository)
         if public_email:
             remote_contacts.append((public_email, "GitHub owner/org public email", "general"))
+        profile_lookup = contact_pool.owner_profile_readme(repository)
+        if isinstance(profile_lookup, tuple) and len(profile_lookup) == 3:
+            _profile_url, profile_content, profile_complete = profile_lookup
+            if isinstance(profile_content, str):
+                remote_contacts.extend(contact_emails_from_owner_profile(profile_content))
+            owner_complete = owner_complete and bool(profile_complete)
         contact_emails = _merge_contact_emails(remote_contacts)
         if security_advisories == "unknown":
             pvr = contact_pool.has_pvr(repository)

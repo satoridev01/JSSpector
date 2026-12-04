@@ -44,7 +44,7 @@ use serde::Serialize;
 
 use super::plan::{BrowserProbe, BrowserSink, Probe, ReflectedXss};
 use super::recipe_runtime;
-use super::recipes::{Book, FixOperator, Learned, Recipe};
+use super::recipes::{Book, FixOperator, Learned, Recipe, sink_callee};
 use super::sandbox::{BrowserSession, Session};
 use super::{Outcome, Reproduction};
 
@@ -586,6 +586,26 @@ impl Search {
             .map(|book| book.lookup_with_context(finding, &context))
             .unwrap_or_default();
         self.offered = recipes.iter().map(|recipe| recipe.id.clone()).collect();
+        if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
+            let offered = recipes
+                .iter()
+                .map(|recipe| {
+                    format!(
+                        "{}:{:?}:{:?}",
+                        recipe.id,
+                        recipe.effective_maturity(),
+                        recipe.executable_operator()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            eprintln!(
+                "[verify] fix recipes class={} sink={} offered=[{}]",
+                finding.class.name(),
+                sink_callee(finding),
+                offered
+            );
+        }
 
         // The exact change proven before for this finding on this content, proved again.
         if let Some(content) = book.and_then(|book| book.replay(finding, &file, &original)) {
@@ -602,15 +622,25 @@ impl Search {
         // Public recipes can select only transformations compiled into JSSpector. Recipe text is
         // never executed, and a generated candidate still has to pass the full dynamic proof.
         for recipe in &recipes {
-            if let Some(content) = recipe_runtime::materialize_fix(finding, &original, recipe) {
-                let candidate = Candidate {
-                    strategy: format!("deterministic-recipe:{}", recipe.id),
-                    file: file.clone(),
-                    content,
-                };
-                if let Some(proven) = self.trial.run(target, finding, root, candidate, &benign) {
-                    return self.proven(root, proven, benign.status);
+            let Some(content) = recipe_runtime::materialize_fix(finding, &original, recipe) else {
+                if std::env::var_os("JSS_VERIFY_DEBUG").is_some()
+                    && recipe.executable_operator().is_some()
+                {
+                    eprintln!(
+                        "[verify] fix recipe declined id={} operator={:?}",
+                        recipe.id,
+                        recipe.executable_operator()
+                    );
                 }
+                continue;
+            };
+            let candidate = Candidate {
+                strategy: format!("deterministic-recipe:{}", recipe.id),
+                file: file.clone(),
+                content,
+            };
+            if let Some(proven) = self.trial.run(target, finding, root, candidate, &benign) {
+                return self.proven(root, proven, benign.status);
             }
         }
 

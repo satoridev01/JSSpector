@@ -1757,16 +1757,7 @@ pub fn run(options: &Options) -> Result<()> {
             .map_or(options.root.as_path(), |item: &RepairWorkspace| {
                 item.path.as_path()
             });
-        let mut evaluation = evaluate(
-            options,
-            source,
-            case,
-            &snapshot,
-            &target,
-            index + 1,
-            None,
-            None,
-        )?;
+        let mut evaluation = evaluate(options, source, case, &snapshot, &target, index + 1, None)?;
         if !evaluation.verified && options.repair {
             if source_dirty {
                 bail!(
@@ -1919,8 +1910,7 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                             &snapshot,
                             &target,
                             ordinal,
-                            Some(&scanner),
-                            Some(&scanner_capabilities),
+                            Some((&scanner, &scanner_capabilities)),
                         )
                     })();
                     match evaluated {
@@ -3006,16 +2996,15 @@ fn evaluate(
     issue: &Value,
     target: &Path,
     ordinal: usize,
-    prepared_scanner: Option<&Path>,
-    prepared_capabilities: Option<&ScannerCapabilities>,
+    prepared: Option<(&Path, &ScannerCapabilities)>,
 ) -> Result<Evaluation> {
     let case_dir = options
         .cache
         .join("evaluations")
         .join(format!("{:03}-{}", ordinal, case.finding_id));
     std::fs::create_dir_all(&case_dir)?;
-    let scanner = match prepared_scanner {
-        Some(scanner) => scanner.to_path_buf(),
+    let scanner = match prepared {
+        Some((scanner, _)) => scanner.to_path_buf(),
         None => {
             build_scanner(source)?;
             let scanner = source.join("target/release/jsspector");
@@ -3023,11 +3012,12 @@ fn evaluate(
             scanner
         }
     };
-    let owned_capabilities = prepared_capabilities
+    let owned_capabilities = prepared
         .is_none()
         .then(|| inspect_scanner(&scanner))
         .transpose()?;
-    let scanner_capabilities = prepared_capabilities
+    let scanner_capabilities = prepared
+        .map(|(_, capabilities)| capabilities)
         .or(owned_capabilities.as_ref())
         .context("scanner capabilities")?;
     let static_report = case_dir.join("static.json");
@@ -3503,7 +3493,11 @@ fn inspect_scanner(scanner: &Path) -> Result<ScannerCapabilities> {
         if count == 0 {
             break;
         }
-        digest.update(&buffer[..count]);
+        digest.update(
+            buffer
+                .get(..count)
+                .context("scanner read exceeded its fixed hash buffer")?,
+        );
     }
     Ok(ScannerCapabilities {
         version,
@@ -3873,16 +3867,7 @@ fn repair_case(
             evaluation.reason = format!("repair attempt exited with {status}");
             continue;
         }
-        match evaluate(
-            options,
-            &workspace.path,
-            case,
-            issue,
-            target,
-            ordinal,
-            None,
-            None,
-        ) {
+        match evaluate(options, &workspace.path, case, issue, target, ordinal, None) {
             Ok(result) if result.verified => {
                 commit_repair(workspace, case)?;
                 return Ok(result);

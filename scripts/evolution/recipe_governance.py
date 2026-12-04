@@ -87,6 +87,7 @@ FIX_OPERATORS = frozenset(
         "constrain-archive-entry-to-canonical-root",
         "use-path-basename-for-leaf-only-contract",
         "use-traced-path-basename-for-leaf-only-contract",
+        "normalize-url-path-below-root",
         "replace-shell-template-with-exec-file",
         "escape-html-text-expression",
         "pin-ssrf-socket-lookup",

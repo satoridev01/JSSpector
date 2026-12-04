@@ -53,6 +53,7 @@ fn materialize_operator(
         FixOperator::ConstrainArchiveEntryToCanonicalRoot => {
             constrain_archive_entry_to_canonical_root(finding, original)
         }
+        FixOperator::NormalizeUrlPathBelowRoot => normalize_url_path_below_root(finding, original),
         FixOperator::ReplaceShellTemplateWithExecFile => {
             replace_shell_template_with_exec_file(finding, original)
         }
@@ -82,6 +83,7 @@ pub(super) fn recognize_fix_operator(
         FixOperator::UseTracedPathBasenameForLeafOnlyContract,
         FixOperator::ConstrainPathToCanonicalRoot,
         FixOperator::ConstrainArchiveEntryToCanonicalRoot,
+        FixOperator::NormalizeUrlPathBelowRoot,
         FixOperator::ReplaceShellTemplateWithExecFile,
         FixOperator::EscapeHtmlTextExpression,
         FixOperator::PinSsrfSocketLookup,
@@ -414,6 +416,114 @@ fn literal_root_plus_archive_entry(value: &str) -> Option<(String, String)> {
         return None;
     }
     Some((root.to_owned(), entry.to_owned()))
+}
+
+/// Preserve a URL-path contract while making the value unambiguously relative before its traced
+/// `path.join(root, value)` use. Both locals and the route-prefix expression are captured from the
+/// current checkout. The operator declines untraced, repeated, write-capable and already-normalized
+/// shapes, leaving the dynamic proof to establish both exploit closure and nested-file behavior.
+fn normalize_url_path_below_root(finding: &Finding, source: &str) -> Option<String> {
+    if finding.class != VulnClass::PathTraversal
+        || sink_callee(finding) != "sendFile"
+        || !has_path_namespace(source)
+        || source.contains("path.posix.normalize('/' + String(")
+    {
+        return None;
+    }
+    let assigned = finding
+        .trace
+        .iter()
+        .filter(|step| step.file.as_deref().is_none_or(|file| file == finding.file))
+        .filter_map(|step| assigned_identifier(&step.note))
+        .collect::<Vec<_>>();
+    let mut candidates = Vec::new();
+    for line_number in 1..=source.lines().count() {
+        let at = line_range(source, line_number)?;
+        let line = source.get(at.clone())?;
+        let Some((target, _local, base, prefix)) = url_prefix_strip_assignment(line) else {
+            continue;
+        };
+        let base_is_tainted = base == finding.source.expr.trim()
+            || assigned.iter().any(|identifier| *identifier == base);
+        if !base_is_tainted {
+            continue;
+        }
+        candidates.push((at, target, base, prefix));
+    }
+    let [(line_at, target, base, prefix)] = candidates.as_slice() else {
+        return None;
+    };
+    let line = source.get(line_at.clone())?;
+    let (_, local, _, _) = url_prefix_strip_assignment(line)?;
+    if !traced_path_join_uses(finding, source, &local) {
+        return None;
+    }
+    let replacement = format!(
+        "path.posix.normalize('/' + String({base}).replace({prefix}, '').replace(/\\\\/g, '/')).replace(/^\\/+/, '')"
+    );
+    let mut changed_line = line.to_owned();
+    changed_line.replace_range(target.clone(), &replacement);
+    let mut changed = source.to_owned();
+    changed.replace_range(line_at.clone(), &changed_line);
+    Some(changed)
+}
+
+fn url_prefix_strip_assignment(line: &str) -> Option<(Range<usize>, String, String, String)> {
+    let statement_end = line.trim_end_matches(['\n', '\r']).trim_end().len();
+    let statement = line.get(..statement_end)?;
+    let indent = statement.len() - statement.trim_start_matches([' ', '\t']).len();
+    let declaration = statement.get(indent..)?.trim_end_matches(';').trim_end();
+    let body = declaration
+        .strip_prefix("const ")
+        .or_else(|| declaration.strip_prefix("let "))?;
+    let equal = body.find('=')?;
+    if body.as_bytes().get(equal + 1) == Some(&b'>') {
+        return None;
+    }
+    let local = body.get(..equal)?.trim();
+    if !simple_identifier(local) {
+        return None;
+    }
+    let rhs = body.get(equal + 1..)?.trim();
+    let replace_at = rhs.find(".replace(")?;
+    let base = rhs.get(..replace_at)?.trim();
+    if !simple_target(base) {
+        return None;
+    }
+    let open = replace_at + ".replace".len();
+    let close = matching_paren(rhs, open)?;
+    if !rhs.get(close + 1..)?.trim().is_empty() {
+        return None;
+    }
+    let arguments = split_top_level(rhs.get(open + 1..close)?, ',')?;
+    let [prefix, replacement] = arguments.as_slice() else {
+        return None;
+    };
+    let prefix = prefix.trim();
+    if !simple_target(prefix) || !matches!(replacement.trim(), "''" | "\"\"") {
+        return None;
+    }
+    let rhs_in_body = body.get(equal + 1..)?.find(rhs)? + equal + 1;
+    let body_in_line = statement.find(body)?;
+    let start = body_in_line + rhs_in_body;
+    Some((
+        start..start + rhs.len(),
+        local.to_owned(),
+        base.to_owned(),
+        prefix.to_owned(),
+    ))
+}
+
+fn traced_path_join_uses(finding: &Finding, source: &str, local: &str) -> bool {
+    finding.trace.iter().any(|step| {
+        step.file.as_deref().is_none_or(|file| file == finding.file)
+            && step.note.contains("path.join")
+            && line_range(source, step.line as usize)
+                .and_then(|at| source.get(at))
+                .is_some_and(|line| {
+                    line.contains("path.join") && expression_matches(line, local).len() == 1
+                })
+    })
 }
 
 /// Convert a narrow one-line shell template into an argument-vector call. Every executable and
@@ -1712,6 +1822,81 @@ try {\n\
 
         finding.sink.api = "fs.writeFile".to_owned();
         assert!(materialize_fix(&finding, source, &recipe).is_none());
+    }
+
+    #[test]
+    fn url_path_operator_normalizes_one_traced_prefix_strip() {
+        let source = "const path = require('node:path')\nconst requestPath = req.url\nconst relativePath = requestPath.replace(routePrefix, '')\nres.sendFile(path.join(PUBLIC, relativePath))\n";
+        let mut finding = finding(4);
+        finding.class = VulnClass::PathTraversal;
+        finding.source.expr = "req.url".to_owned();
+        finding.source.line = 2;
+        finding.sink.api = "res.sendFile".to_owned();
+        finding.trace = vec![
+            TraceStep {
+                file: None,
+                line: 2,
+                col: 7,
+                note: "assigned to `requestPath`".to_owned(),
+            },
+            TraceStep {
+                file: None,
+                line: 4,
+                col: 14,
+                note: "through path.join()".to_owned(),
+            },
+        ];
+        let changed = materialize_fix(
+            &finding,
+            source,
+            &typed_recipe(
+                "path-traversal",
+                "sendFile",
+                FixOperator::NormalizeUrlPathBelowRoot,
+            ),
+        )
+        .expect("the trace binds one URL path to one path.join below a root");
+        assert!(changed.contains(
+            "const relativePath = path.posix.normalize('/' + String(requestPath).replace(routePrefix, '').replace(/\\\\/g, '/')).replace(/^\\/+/, '')"
+        ));
+        assert!(changed.contains("res.sendFile(path.join(PUBLIC, relativePath))"));
+    }
+
+    #[test]
+    fn url_path_operator_declines_untraced_ambiguous_and_write_shapes() {
+        let source = "const path = require('node:path')\nconst requestPath = req.url\nconst first = requestPath.replace(routePrefix, '')\nconst second = requestPath.replace(routePrefix, '')\nres.sendFile(path.join(PUBLIC, first))\n";
+        let mut finding = finding(5);
+        finding.class = VulnClass::PathTraversal;
+        finding.source.expr = "req.url".to_owned();
+        finding.source.line = 2;
+        finding.sink.api = "res.sendFile".to_owned();
+        finding.trace = vec![
+            TraceStep {
+                file: None,
+                line: 2,
+                col: 7,
+                note: "assigned to `requestPath`".to_owned(),
+            },
+            TraceStep {
+                file: None,
+                line: 5,
+                col: 14,
+                note: "through path.join()".to_owned(),
+            },
+        ];
+        let recipe = typed_recipe(
+            "path-traversal",
+            "sendFile",
+            FixOperator::NormalizeUrlPathBelowRoot,
+        );
+        assert!(materialize_fix(&finding, source, &recipe).is_none());
+        finding
+            .trace
+            .retain(|step| !step.note.contains("path.join"));
+        let unique = source.replace("const second = requestPath.replace(routePrefix, '')\n", "");
+        assert!(materialize_fix(&finding, &unique, &recipe).is_none());
+        finding.sink.api = "fs.writeFile".to_owned();
+        assert!(materialize_fix(&finding, &unique, &recipe).is_none());
     }
 
     #[test]

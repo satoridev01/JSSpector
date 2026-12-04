@@ -1602,7 +1602,13 @@ def contact_emails_from_checkout(
         (
             path
             for path in paths
-            if len(path.parts) <= 3
+            # Nested READMEs commonly belong to embedded frameworks, examples, or
+            # generated applications. Their contact sections identify that
+            # component's maintainers, not necessarily the repository owner. Root
+            # documentation is the only unambiguous repository-level source; nested
+            # projects can still declare an explicit CONTACT/MAINTAINERS file or
+            # matching package metadata.
+            if len(path.parts) == 1
             and (
                 path.name.casefold().startswith("readme")
                 or path.name.casefold().startswith("contributing")

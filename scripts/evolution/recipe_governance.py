@@ -88,6 +88,7 @@ FIX_OPERATORS = frozenset(
         "use-path-basename-for-leaf-only-contract",
         "use-traced-path-basename-for-leaf-only-contract",
         "replace-shell-template-with-exec-file",
+        "escape-html-text-expression",
         "pin-ssrf-socket-lookup",
         "enforce-exact-host-allowlist",
         "enable-cloudflare-strict-public-fetch",

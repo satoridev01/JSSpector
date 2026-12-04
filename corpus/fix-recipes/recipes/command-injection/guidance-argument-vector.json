@@ -1,0 +1,12 @@
+{
+  "id": "guidance-argument-vector",
+  "class": "command-injection",
+  "sink": "process-execution",
+  "introduces": [],
+  "note": "Replace shell command construction with a fixed executable and a separate argument vector, keep shell execution disabled, and map any request-selectable executable through a finite application allowlist. Preserve the legitimate arguments without interpreting metacharacters.",
+  "before": "",
+  "after": "",
+  "proven": 6,
+  "offered": 12,
+  "first_try": 8
+}

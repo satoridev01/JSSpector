@@ -9,11 +9,13 @@
 //! "clean".
 
 mod browser;
+mod exploit_recipe_runtime;
 mod exploit_recipes;
 mod fix;
 mod mcp;
 mod payload;
 mod plan;
+mod recipe_runtime;
 mod recipes;
 mod reflected;
 mod sandbox;
@@ -23,6 +25,8 @@ mod stdio;
 
 use jss_core::{Finding, VulnClass};
 use serde::{Deserialize, Serialize};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
@@ -55,12 +59,40 @@ struct ExploitEntryHint {
 }
 
 const VERIFY_PROGRESS_PREFIX: &str = "@@JSSPECTOR_VERIFY@@";
+static VERIFY_PROGRESS_EPOCH: OnceLock<Instant> = OnceLock::new();
 
 fn emit_verify_progress(event: &str, finding: Option<&Finding>, evidence: Option<&str>) {
+    emit_verify_progress_timed(event, finding, evidence, None);
+}
+
+fn emit_verify_progress_timed(
+    event: &str,
+    finding: Option<&Finding>,
+    evidence: Option<&str>,
+    duration: Option<Duration>,
+) {
+    emit_verify_progress_detailed(event, finding, evidence, duration, &[]);
+}
+
+fn emit_verify_progress_detailed(
+    event: &str,
+    finding: Option<&Finding>,
+    evidence: Option<&str>,
+    duration: Option<Duration>,
+    attributes: &[(&str, serde_json::Value)],
+) {
     if std::env::var_os("JSS_VERIFY_PROGRESS").is_none() {
         return;
     }
-    let mut payload = serde_json::json!({"schema": 1, "event": event});
+    let elapsed = VERIFY_PROGRESS_EPOCH
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis();
+    let mut payload = serde_json::json!({
+        "schema": 1,
+        "event": event,
+        "elapsed_ms": elapsed,
+    });
     if let serde_json::Value::Object(fields) = &mut payload {
         if let Some(finding) = finding {
             fields.insert(
@@ -74,8 +106,46 @@ fn emit_verify_progress(event: &str, finding: Option<&Finding>, evidence: Option
                 serde_json::Value::String(evidence.to_owned()),
             );
         }
+        if let Some(duration) = duration {
+            fields.insert(
+                "duration_ms".to_owned(),
+                serde_json::Value::from(duration.as_millis() as u64),
+            );
+        }
+        for (name, value) in attributes {
+            fields.insert((*name).to_owned(), value.clone());
+        }
     }
     eprintln!("{VERIFY_PROGRESS_PREFIX}{payload}");
+}
+
+fn emit_recipe_progress(
+    kind: &str,
+    id: &str,
+    event: &str,
+    finding: &Finding,
+    outcome: Option<&str>,
+    duration: Option<Duration>,
+) {
+    let mut attributes = vec![
+        ("recipe_kind", serde_json::Value::String(kind.to_owned())),
+        ("recipe_id", serde_json::Value::String(id.to_owned())),
+        ("recipe_event", serde_json::Value::String(event.to_owned())),
+    ];
+    if let Some(outcome) = outcome {
+        attributes.push(("outcome", serde_json::Value::String(outcome.to_owned())));
+    }
+    emit_verify_progress_detailed(
+        "recipe_progress",
+        Some(finding),
+        None,
+        duration,
+        &attributes,
+    );
+}
+
+fn deterministic_fix_recipe(strategy: &str) -> Option<&str> {
+    strategy.strip_prefix("deterministic-recipe:")
 }
 
 fn outcome_name(outcome: &Outcome) -> &'static str {
@@ -93,9 +163,80 @@ fn prove_fix_with_progress(
     outcome: &Outcome,
     options: &FixOptions,
 ) -> FixOutcome {
+    let started = Instant::now();
     emit_verify_progress("fix_started", Some(finding), None);
     let result = fix::prove(target, finding, root, outcome, options);
-    emit_verify_progress("fix_finished", Some(finding), None);
+    let rejected = match &result {
+        FixOutcome::Proven { rejected, .. } | FixOutcome::Unproven { rejected, .. } => {
+            rejected.as_slice()
+        }
+        FixOutcome::Unsupported { .. } => &[],
+    };
+    for attempt in rejected {
+        if let Some(id) = deterministic_fix_recipe(&attempt.strategy) {
+            emit_recipe_progress("fix", id, "attempt", finding, None, None);
+            emit_recipe_progress("fix", id, "fix_materialized", finding, None, None);
+            emit_recipe_progress(
+                "fix",
+                id,
+                "proof_rejected",
+                finding,
+                Some(&attempt.reason),
+                None,
+            );
+        }
+    }
+    if let FixOutcome::Proven { strategy, .. } = &result
+        && let Some(id) = deterministic_fix_recipe(strategy)
+    {
+        emit_recipe_progress("fix", id, "attempt", finding, None, None);
+        emit_recipe_progress("fix", id, "fix_materialized", finding, None, None);
+        emit_recipe_progress(
+            "fix",
+            id,
+            "fix_proven",
+            finding,
+            Some("proven"),
+            Some(started.elapsed()),
+        );
+    }
+    let attributes = match &result {
+        FixOutcome::Proven {
+            strategy,
+            model,
+            attempts,
+            ..
+        } => vec![
+            ("outcome", serde_json::Value::String("proven".to_owned())),
+            ("strategy", serde_json::Value::String(strategy.clone())),
+            ("attempts", serde_json::Value::from(*attempts as u64)),
+            (
+                "model",
+                model.as_ref().map_or(serde_json::Value::Null, |model| {
+                    serde_json::Value::String(model.clone())
+                }),
+            ),
+        ],
+        FixOutcome::Unproven { attempts, .. } => vec![
+            ("outcome", serde_json::Value::String("unproven".to_owned())),
+            ("attempts", serde_json::Value::from(*attempts as u64)),
+        ],
+        FixOutcome::Unsupported { .. } => vec![(
+            "outcome",
+            serde_json::Value::String("unsupported".to_owned()),
+        )],
+    };
+    emit_verify_progress_detailed(
+        "fix_finished",
+        Some(finding),
+        Some(match &result {
+            FixOutcome::Proven { .. } => "proven",
+            FixOutcome::Unproven { .. } => "unproven",
+            FixOutcome::Unsupported { .. } => "unsupported",
+        }),
+        Some(started.elapsed()),
+        &attributes,
+    );
     result
 }
 
@@ -385,6 +526,10 @@ struct ExploitPreference {
 
 #[derive(Debug, Clone, Default)]
 struct ExploitCandidates {
+    /// The native planner could not identify a request entry, so a promoted typed recipe rebuilt
+    /// the primary plan from current-checkout evidence.  Kept separate from alternatives so every
+    /// later enrichment pass applies to the rescued plan too.
+    primary_recipe: Option<String>,
     preferred: Option<ExploitPreference>,
     alternatives: Vec<AlternativePlan>,
 }
@@ -462,6 +607,26 @@ fn run_with_policy(
             plan::plan_with_source(finding, source.as_deref())
         })
         .collect();
+    let recipes = exploit_recipes::Book::published(
+        exploit_options.recipes.as_deref(),
+        exploit_options.allow_unpublished_recipes,
+    );
+    let mut primary_recipes = vec![None; plans.len()];
+    for (index, (finding, planned)) in findings.iter().zip(plans.iter_mut()).enumerate() {
+        if planned.is_ok() {
+            continue;
+        }
+        for recipe in recipes.lookup_without_base(root, finding) {
+            emit_recipe_progress("exploit", recipe.id(), "match", finding, None, None);
+            let Some(resolved) = recipe.resolve_without_base(root, finding) else {
+                continue;
+            };
+            emit_recipe_progress("exploit", recipe.id(), "plan_rescued", finding, None, None);
+            primary_recipes[index] = Some(resolved.id);
+            *planned = Ok(resolved.plan);
+            break;
+        }
+    }
     // A coarse whole-query source can be forwarded into a helper and destructured there before one
     // member reaches a sink function. Retarget the request to that member and retain the source-
     // derived branch/shape siblings; otherwise the verifier may inject a selector such as
@@ -1253,46 +1418,42 @@ fn run_with_policy(
 
     // Reusable verified request-shape knowledge comes before fresh AI advice. Both are bounded
     // alternatives, never replacements for the native plan, and run through the identical sink
-    // marker, exploit oracle and negative controls. A recipe is executable only when its public
-    // fields fully reconstruct the previously verified shape; route/sibling knowledge remains
-    // guidance for the planner and is deliberately not executed here.
+    // marker, exploit oracle and negative controls. Schema-v1 route/sibling knowledge remains
+    // guidance only; a promoted schema-v2 recipe may select the corresponding compiled resolver,
+    // which recovers every concrete route, field and value from this checkout at runtime.
     let hints = exploit_hints();
-    let recipes = exploit_recipes::Book::published(
-        exploit_options.recipes.as_deref(),
-        exploit_options.allow_unpublished_recipes,
-    );
     let candidates: Vec<ExploitCandidates> = findings
         .iter()
         .zip(&plans)
-        .map(|(finding, planned)| {
+        .enumerate()
+        .map(|(index, (finding, planned))| {
             let Some(base) = planned.as_ref().ok() else {
                 return ExploitCandidates::default();
             };
             let mut alternatives = Vec::new();
-            let matched = recipes.lookup(finding);
-            let preferred = matched.iter().find_map(|recipe| {
-                recipe
-                    .oracle_profile
-                    .as_ref()
-                    .map(|oracle_profile| ExploitPreference {
-                        recipe: recipe.id.clone(),
-                        oracle_profile: oracle_profile.clone(),
-                    })
-            });
+            let matched = recipes.lookup_for(root, finding, base);
+            let mut preferred = None;
             for recipe in matched {
-                let Some(hint) = exploit_recipes::deterministic_hint(&recipe) else {
+                emit_recipe_progress("exploit", recipe.id(), "match", finding, None, None);
+                let Some(resolved) = recipe.resolve(root, finding, base) else {
                     continue;
                 };
-                let Some(plan) = alternative_plan(base, &hint) else {
-                    continue;
-                };
-                if alternatives
-                    .iter()
-                    .all(|alternative: &AlternativePlan| alternative.plan != plan)
+                if preferred.is_none()
+                    && let Some(oracle_profile) = recipe.oracle_profile()
+                {
+                    preferred = Some(ExploitPreference {
+                        recipe: recipe.id().to_owned(),
+                        oracle_profile: oracle_profile.to_owned(),
+                    });
+                }
+                if resolved.plan != *base
+                    && alternatives
+                        .iter()
+                        .all(|alternative: &AlternativePlan| alternative.plan != resolved.plan)
                 {
                     alternatives.push(AlternativePlan {
-                        plan,
-                        source: AlternativeSource::Recipe(recipe.id),
+                        plan: resolved.plan,
+                        source: AlternativeSource::Recipe(resolved.id),
                     });
                 }
             }
@@ -1308,6 +1469,7 @@ fn run_with_policy(
                 });
             }
             ExploitCandidates {
+                primary_recipe: primary_recipes[index].clone(),
                 preferred,
                 alternatives,
             }
@@ -1405,6 +1567,7 @@ fn run_with_policy(
                     ),
                 );
             }
+            let candidate_started = Instant::now();
             emit_verify_progress("candidate_started", Some(finding), None);
             let mut fix = None;
             let mut exploit_strategy = "native".to_owned();
@@ -1424,7 +1587,60 @@ fn run_with_policy(
                                 .activate_sink(finding)
                             {
                                 Ok(()) => {
+                                    let primary_recipe = candidates.primary_recipe.as_deref();
+                                    let primary_recipe_started = Instant::now();
+                                    if let Some(id) = primary_recipe {
+                                        emit_recipe_progress(
+                                            "exploit", id, "attempt", finding, None, None,
+                                        );
+                                        emit_verify_progress_detailed(
+                                            "exploit_recipe_primary_started",
+                                            Some(finding),
+                                            None,
+                                            None,
+                                            &[(
+                                                "exploit_recipe",
+                                                serde_json::Value::String(id.to_owned()),
+                                            )],
+                                        );
+                                    }
                                     let preference = candidates.preferred.as_ref();
+                                    let preference_is_primary = preference.is_some_and(|value| {
+                                        primary_recipe == Some(value.recipe.as_str())
+                                    });
+                                    let preference_started = Instant::now();
+                                    if let Some(preference) = preference {
+                                        if !preference_is_primary {
+                                            emit_recipe_progress(
+                                                "exploit",
+                                                &preference.recipe,
+                                                "attempt",
+                                                finding,
+                                                None,
+                                                None,
+                                            );
+                                        }
+                                        emit_verify_progress_detailed(
+                                            "exploit_recipe_preference_started",
+                                            Some(finding),
+                                            None,
+                                            None,
+                                            &[
+                                                (
+                                                    "exploit_recipe",
+                                                    serde_json::Value::String(
+                                                        preference.recipe.clone(),
+                                                    ),
+                                                ),
+                                                (
+                                                    "oracle_profile",
+                                                    serde_json::Value::String(
+                                                        preference.oracle_profile.clone(),
+                                                    ),
+                                                ),
+                                            ],
+                                        );
+                                    }
                                     let exercised = session.exercise_preferred(
                                         probe,
                                         preference.map(|value| value.oracle_profile.as_str()),
@@ -1434,8 +1650,113 @@ fn run_with_policy(
                                         session.verified_exploit_profile(probe.as_ref());
                                     let learnable_profile =
                                         session.learnable_verified_exploit_profile(probe.as_ref());
+                                    if let Some(id) = primary_recipe {
+                                        emit_verify_progress_detailed(
+                                            "exploit_recipe_primary_finished",
+                                            Some(finding),
+                                            Some(outcome_name(&primary)),
+                                            Some(primary_recipe_started.elapsed()),
+                                            &[(
+                                                "exploit_recipe",
+                                                serde_json::Value::String(id.to_owned()),
+                                            )],
+                                        );
+                                        if matches!(primary, Outcome::Verified { .. }) {
+                                            emit_recipe_progress(
+                                                "exploit",
+                                                id,
+                                                "sink_reached",
+                                                finding,
+                                                Some("verified"),
+                                                None,
+                                            );
+                                            emit_recipe_progress(
+                                                "exploit",
+                                                id,
+                                                "oracle_verified",
+                                                finding,
+                                                Some("verified"),
+                                                Some(primary_recipe_started.elapsed()),
+                                            );
+                                        } else {
+                                            emit_recipe_progress(
+                                                "exploit",
+                                                id,
+                                                "proof_rejected",
+                                                finding,
+                                                Some(outcome_name(&primary)),
+                                                Some(primary_recipe_started.elapsed()),
+                                            );
+                                        }
+                                    }
+                                    if let Some(preference) = preference {
+                                        let accelerated =
+                                            matches!(primary, Outcome::Verified { .. })
+                                                && primary_profile
+                                                    == Some(preference.oracle_profile.as_str())
+                                                && session.exploit_preference_accelerated(
+                                                    probe.as_ref(),
+                                                    &preference.oracle_profile,
+                                                );
+                                        emit_verify_progress_detailed(
+                                            "exploit_recipe_preference_finished",
+                                            Some(finding),
+                                            Some(outcome_name(&primary)),
+                                            Some(preference_started.elapsed()),
+                                            &[
+                                                (
+                                                    "exploit_recipe",
+                                                    serde_json::Value::String(
+                                                        preference.recipe.clone(),
+                                                    ),
+                                                ),
+                                                (
+                                                    "oracle_profile",
+                                                    serde_json::Value::String(
+                                                        preference.oracle_profile.clone(),
+                                                    ),
+                                                ),
+                                                (
+                                                    "accelerated",
+                                                    serde_json::Value::Bool(accelerated),
+                                                ),
+                                            ],
+                                        );
+                                        if !preference_is_primary
+                                            && matches!(primary, Outcome::Verified { .. })
+                                        {
+                                            emit_recipe_progress(
+                                                "exploit",
+                                                &preference.recipe,
+                                                "sink_reached",
+                                                finding,
+                                                Some("verified"),
+                                                None,
+                                            );
+                                            emit_recipe_progress(
+                                                "exploit",
+                                                &preference.recipe,
+                                                "oracle_verified",
+                                                finding,
+                                                Some("verified"),
+                                                Some(preference_started.elapsed()),
+                                            );
+                                        } else if !preference_is_primary {
+                                            emit_recipe_progress(
+                                                "exploit",
+                                                &preference.recipe,
+                                                "proof_rejected",
+                                                finding,
+                                                Some(outcome_name(&primary)),
+                                                Some(preference_started.elapsed()),
+                                            );
+                                        }
+                                    }
                                     if matches!(primary, Outcome::Verified { .. }) {
-                                        if let Some(preference) = preference
+                                        if let Some(id) = primary_recipe {
+                                            exploit_strategy = "recipe".to_owned();
+                                            exploit_recipe = Some(id.to_owned());
+                                        } else if let Some(preference) = preference
                                             && primary_profile
                                                 == Some(preference.oracle_profile.as_str())
                                             && session.exploit_preference_accelerated(
@@ -1455,6 +1776,7 @@ fn run_with_policy(
                                             else {
                                                 continue;
                                             };
+                                            let alternative_started = Instant::now();
                                             let (started, finished) = match alternative.source {
                                                 AlternativeSource::Recipe(_) => (
                                                     "exploit_recipe_started",
@@ -1464,7 +1786,29 @@ fn run_with_policy(
                                                     ("ai_plan_started", "ai_plan_finished")
                                                 }
                                             };
-                                            emit_verify_progress(started, Some(finding), None);
+                                            match &alternative.source {
+                                                AlternativeSource::Recipe(id) => {
+                                                    emit_recipe_progress(
+                                                        "exploit", id, "attempt", finding, None,
+                                                        None,
+                                                    );
+                                                    emit_verify_progress_detailed(
+                                                        started,
+                                                        Some(finding),
+                                                        None,
+                                                        None,
+                                                        &[(
+                                                            "exploit_recipe",
+                                                            serde_json::Value::String(id.clone()),
+                                                        )],
+                                                    )
+                                                }
+                                                AlternativeSource::Ai(_) => emit_verify_progress(
+                                                    started,
+                                                    Some(finding),
+                                                    None,
+                                                ),
+                                            }
                                             let exercised =
                                                 session.exercise(alternative_probe.as_ref());
                                             let advised = session.qualify(exercised);
@@ -1472,11 +1816,59 @@ fn run_with_policy(
                                                 .learnable_verified_exploit_profile(
                                                     alternative_probe.as_ref(),
                                                 );
-                                            emit_verify_progress(
-                                                finished,
-                                                Some(finding),
-                                                Some(outcome_name(&advised)),
-                                            );
+                                            match &alternative.source {
+                                                AlternativeSource::Recipe(id) => {
+                                                    emit_verify_progress_detailed(
+                                                        finished,
+                                                        Some(finding),
+                                                        Some(outcome_name(&advised)),
+                                                        Some(alternative_started.elapsed()),
+                                                        &[(
+                                                            "exploit_recipe",
+                                                            serde_json::Value::String(id.clone()),
+                                                        )],
+                                                    )
+                                                }
+                                                AlternativeSource::Ai(_) => {
+                                                    emit_verify_progress_timed(
+                                                        finished,
+                                                        Some(finding),
+                                                        Some(outcome_name(&advised)),
+                                                        Some(alternative_started.elapsed()),
+                                                    )
+                                                }
+                                            }
+                                            if let AlternativeSource::Recipe(id) =
+                                                &alternative.source
+                                            {
+                                                if matches!(advised, Outcome::Verified { .. }) {
+                                                    emit_recipe_progress(
+                                                        "exploit",
+                                                        id,
+                                                        "sink_reached",
+                                                        finding,
+                                                        Some("verified"),
+                                                        None,
+                                                    );
+                                                    emit_recipe_progress(
+                                                        "exploit",
+                                                        id,
+                                                        "oracle_verified",
+                                                        finding,
+                                                        Some("verified"),
+                                                        Some(alternative_started.elapsed()),
+                                                    );
+                                                } else {
+                                                    emit_recipe_progress(
+                                                        "exploit",
+                                                        id,
+                                                        "proof_rejected",
+                                                        finding,
+                                                        Some(outcome_name(&advised)),
+                                                        Some(alternative_started.elapsed()),
+                                                    );
+                                                }
+                                            }
                                             if matches!(advised, Outcome::Verified { .. }) {
                                                 match &alternative.source {
                                                     AlternativeSource::Recipe(id) => {
@@ -1641,10 +2033,25 @@ fn run_with_policy(
                 exploit_recipe,
                 ..verdict(finding, outcome)
             };
-            emit_verify_progress(
+            let mut attributes = vec![
+                (
+                    "outcome",
+                    serde_json::Value::String(outcome_name(&result.outcome).to_owned()),
+                ),
+                (
+                    "exploit_strategy",
+                    serde_json::Value::String(result.exploit_strategy.clone()),
+                ),
+            ];
+            if let Some(recipe) = &result.exploit_recipe {
+                attributes.push(("exploit_recipe", serde_json::Value::String(recipe.clone())));
+            }
+            emit_verify_progress_detailed(
                 "candidate_finished",
                 Some(finding),
                 Some(outcome_name(&result.outcome)),
+                Some(candidate_started.elapsed()),
+                &attributes,
             );
             reproduced |= matches!(&result.outcome, Outcome::Verified { .. });
             (index, result)
@@ -1711,6 +2118,8 @@ fn acquire_http_session_with(
     );
     let command = launch.map(|launch| launch.command.as_str());
     let key = sandbox::session_key(root, &app, declared);
+    let runtime_started = Instant::now();
+    emit_verify_progress("runtime_started", Some(finding), None);
     if let Some(index) = http.iter().position(|(existing, _)| *existing == key)
         && let Some(slot) = http.get_mut(index)
     {
@@ -1722,10 +2131,15 @@ fn acquire_http_session_with(
         // starting it while the old one is still in the slot would wait forever.
         slot.1 = Err("relaunching".to_owned());
         let gating = gating_env_sources(root, finding);
-        *slot = (
-            key,
-            sandbox::Session::start_in(root, &app, Some(declared), &gating, command),
+        let session = sandbox::Session::start_in(root, &app, Some(declared), &gating, command);
+        let status = if session.is_ok() { "ready" } else { "failed" };
+        emit_verify_progress_timed(
+            "runtime_finished",
+            Some(finding),
+            Some(status),
+            Some(runtime_started.elapsed()),
         );
+        *slot = (key, session);
         return index;
     }
     // Local verification plants process-global fixtures such as the `/tmp/jss-canary-read` fixtures
@@ -1743,6 +2157,13 @@ fn acquire_http_session_with(
     }
     let gating = gating_env_sources(root, finding);
     let session = sandbox::Session::start_in(root, &app, Some(declared), &gating, command);
+    let status = if session.is_ok() { "ready" } else { "failed" };
+    emit_verify_progress_timed(
+        "runtime_finished",
+        Some(finding),
+        Some(status),
+        Some(runtime_started.elapsed()),
+    );
     http.push((key, session));
     http.len() - 1
 }

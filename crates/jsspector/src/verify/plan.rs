@@ -775,6 +775,37 @@ pub fn plan_with_source(finding: &Finding, source: Option<&str>) -> Result<Plan,
     browser_probe(finding, source).map(Plan::Browser)
 }
 
+/// Rebuild an HTTP plan after a reviewed exploit recipe has resolved an otherwise ambiguous
+/// request entry.  The recipe supplies only the compiled [`Entry`] choice; the route, method,
+/// authentication requirements and every class-specific detail are still derived by the native
+/// planner from this finding and the current checkout.
+///
+/// This is intentionally not a generic fallback.  Callers must recover the entry name from the
+/// finding itself, and all ordinary planner refusals (unroutable entry, admin authentication,
+/// unsupported class, and so on) remain authoritative.
+pub(crate) fn plan_with_recipe_entry(
+    finding: &Finding,
+    source: Option<&str>,
+    entry: &Entry,
+) -> Result<Plan, Skip> {
+    if finding.source.kind != "http" {
+        return Err(Skip(format!(
+            "source is {}, not an HTTP request",
+            finding.source.kind
+        )));
+    }
+    let mut resolved = finding.clone();
+    resolved.source.expr = match entry {
+        Entry::Query(name) => format!("req.query.{name}"),
+        Entry::Body(Some(name)) => format!("req.body.{name}"),
+        Entry::Body(None) => "req.body".to_owned(),
+        Entry::PathParam(name) => format!("req.params.{name}"),
+        Entry::Header(name) => format!("req.headers.{name}"),
+        Entry::Url => "req.url".to_owned(),
+    };
+    plan_with_source(&resolved, source)
+}
+
 fn postmessage_probe(finding: &Finding) -> Result<BrowserProbe, Skip> {
     if finding.class != VulnClass::CodeInjection {
         return Err(Skip(format!(

@@ -29,6 +29,58 @@ import github  # noqa: E402
 import resources  # noqa: E402
 
 
+def anonymous_fix_recipe() -> dict:
+    value = {
+        "schema_version": 2,
+        "kind": "fix",
+        "class": "nosql-injection",
+        "sink": "mongodb-query",
+        "operator": "coerce-nosql-filter-leaf-to-string",
+        "applicability": {
+            "class": "nosql-injection",
+            "sink_family": "mongodb-query",
+            "source_shape": "untrusted-value-as-filter-field",
+            "flow_shape": "untrusted-filter-leaf",
+        },
+        "preconditions": ["argument-is-directly-tainted"],
+        "proof": [
+            "source-parses",
+            "original-exploit-blocked",
+            "benign-control-preserved",
+        ],
+        "maturity": "guidance",
+        "gates": {},
+        "stats": {},
+    }
+    value["id"] = controller.recipe_governance.canonical_id(value)
+    return value
+
+
+def anonymous_exploit_recipe() -> dict:
+    value = {
+        "schema_version": 2,
+        "kind": "exploit",
+        "applicability": {
+            "class": "nosql-injection",
+            "source_kind": "http",
+            "sink_family": "mongodb-query",
+            "entry_shape": "json-field",
+        },
+        "operators": [
+            {"route": "use-native-route"},
+            {"payload": "nosql-differential"},
+        ],
+        "payload_family": "nosql-differential",
+        "oracle_family": "query-result-differential",
+        "controls": ["match-none-eq", "planned-sink-marker"],
+        "maturity": "guidance",
+        "gates": {},
+        "stats": {},
+    }
+    value["id"] = controller.recipe_governance.canonical_id(value)
+    return value
+
+
 # The hardware the hand-tuned defaults were chosen on (a 10-core laptop whose Docker VM had 16 GiB).
 # Auto-sizing on it must reproduce those defaults, and tests must never probe the machine they run
 # on or read the operator's calibration profile.
@@ -586,7 +638,7 @@ class ControllerTests(unittest.TestCase):
                     {
                         "schema_version": 1,
                         "source_fingerprint": "verified",
-                        "recipe": {"id": "anonymous-recipe"},
+                        "recipe": anonymous_fix_recipe(),
                     }
                 )
                 + "\n",
@@ -609,6 +661,11 @@ class ControllerTests(unittest.TestCase):
                     "finding_fingerprint": "verified",
                     "decision": "publish_fixed",
                     "recipe": {"stage_sha256": bundle.recipe_stage_sha256},
+                    "reviewer": {
+                        "model": "claude-opus-5-5",
+                        "reasoning_effort": "medium",
+                        "duration_ms": 2000,
+                    },
                 }
                 bundle.verdict.write_text(json.dumps(raw), encoding="utf-8")
                 verdict = controller.peer_review.PeerReviewVerdict(
@@ -657,6 +714,16 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(len(reviewed.promotions), 1)
             self.assertEqual(reviewed.promotions[0].stage, stage)
             self.assertTrue(reviewed.promotions[0].attestation.is_file())
+            self.assertTrue(reviewed.promotions[0].governance_review.is_file())
+            governance = json.loads(
+                reviewed.promotions[0].governance_review.read_text(encoding="utf-8")
+            )
+            self.assertEqual(governance["policy"], "jsspector-recipe-governance")
+            self.assertNotIn("owner/repo", json.dumps(governance))
+            self.assertEqual(
+                reviewed.promotions[0].governance_review.stat().st_mode & 0o777,
+                0o600,
+            )
 
     def test_real_unfixed_exploit_promotes_only_its_exploit_recipe(self) -> None:
         finding = {
@@ -680,7 +747,7 @@ class ControllerTests(unittest.TestCase):
                     {
                         "schema_version": 1,
                         "source_fingerprint": "verified",
-                        "recipe": {"id": "anonymous-exploit-recipe"},
+                        "recipe": anonymous_exploit_recipe(),
                     }
                 )
                 + "\n",
@@ -707,6 +774,11 @@ class ControllerTests(unittest.TestCase):
                     "decision": "publish_unfixed",
                     "exploit_recipe": {
                         "stage_sha256": bundle.exploit_recipe_stage_sha256,
+                    },
+                    "reviewer": {
+                        "model": "claude-opus-5-5",
+                        "reasoning_effort": "medium",
+                        "duration_ms": 2000,
                     },
                 }
                 bundle.verdict.write_text(json.dumps(raw), encoding="utf-8")
@@ -762,6 +834,7 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(len(reviewed.promotions), 1)
             self.assertEqual(reviewed.promotions[0].kind, "exploit")
             self.assertEqual(reviewed.promotions[0].stage, stage)
+            self.assertTrue(reviewed.promotions[0].governance_review.is_file())
             self.assertEqual(reviewed.result.findings[0]["fix"]["outcome"], "unproven")
 
     def test_recipe_promotion_uses_the_attested_stage_and_pushes_by_default(self) -> None:
@@ -821,11 +894,13 @@ class ControllerTests(unittest.TestCase):
             "run",
             return_value=subprocess.CompletedProcess([], 0, "", ""),
         ) as run:
-            self.assertTrue(
+            self.assertEqual(
                 controller.promote_reviewed_recipe_batch(
                     promotions,
                     scanner=Path("/tmp/jsspector"),
-                )
+                    evolution_gate=lambda _promotions: "promote",
+                ),
+                "promote",
             )
 
         commands = [call.args[0] for call in run.call_args_list]
@@ -839,17 +914,66 @@ class ControllerTests(unittest.TestCase):
             str(promotions[-1].stage),
         )
 
+    def test_recipe_release_is_held_closed_without_the_ab_gate(self) -> None:
+        promotion = controller.RecipePromotion(
+            fingerprint="verified",
+            stage=Path("/tmp/fix.stage.json"),
+            attestation=Path("/tmp/verdict.json"),
+        )
+        with mock.patch.object(
+            controller,
+            "run",
+            return_value=subprocess.CompletedProcess([], 0, "", ""),
+        ) as run:
+            self.assertEqual(
+                controller.promote_reviewed_recipe_batch(
+                    (promotion,), scanner=Path("/tmp/jsspector")
+                ),
+                "held",
+            )
+        self.assertEqual(len(run.call_args_list), 1)
+        self.assertNotIn("--publish", run.call_args.args[0])
+
+    def test_reviewed_false_positives_become_private_negative_cases(self) -> None:
+        state = {
+            "reviews": {
+                "review": {
+                    "repository": "owner/repo",
+                    "revision": "a" * 40,
+                    "fingerprint": "finding",
+                    "class": "ssrf",
+                    "file": "server.js",
+                    "scanner_identity": {"kind": "flow"},
+                    "verdict": {"decision": "delete_false_positive"},
+                },
+                "positive": {
+                    "repository": "owner/other",
+                    "revision": "b" * 40,
+                    "fingerprint": "positive",
+                    "verdict": {"decision": "publish_unfixed"},
+                },
+            }
+        }
+        cases = controller.reviewed_negative_cases(state)
+        self.assertEqual(len(cases), 1)
+        self.assertEqual(cases[0]["repository"], "owner/repo")
+        self.assertEqual(cases[0]["expected_outcome"], "false_positive")
+        self.assertFalse(cases[0]["expected_fix"])
+
     def test_recorded_recipe_promotions_remain_resumable_until_release(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             stage = root / "fix.stage.json"
             attestation = root / "verdict.json"
+            governance_review = root / "governance.json"
             stage.write_text("{}\n", encoding="utf-8")
             attestation.write_text("{}\n", encoding="utf-8")
+            governance_review.write_text("{}\n", encoding="utf-8")
             promotion = controller.RecipePromotion(
                 fingerprint="verified",
                 stage=stage,
                 attestation=attestation,
+                governance_review=governance_review,
             )
             state: dict[str, object] = {}
             state_path = root / "state.json"
@@ -873,6 +997,10 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(recovered[0].stage, promotion.stage.resolve())
             self.assertEqual(
                 recovered[0].attestation, promotion.attestation.resolve()
+            )
+            self.assertEqual(
+                recovered[0].governance_review,
+                promotion.governance_review.resolve(),
             )
 
             controller.finish_recipe_promotions(
@@ -1120,6 +1248,8 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(
                     command[command.index("--fix-orchestrated-timeout") + 1], "600"
                 )
+                self.assertEqual(kwargs["environment"]["JSS_VERIFY_IMAGE_CACHE"], "1")
+                self.assertEqual(kwargs["environment"]["JSS_VERIFY_PROGRESS"], "1")
                 output = Path(command[command.index("--output") + 1])
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_text(

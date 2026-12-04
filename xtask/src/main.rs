@@ -108,6 +108,10 @@ enum Task {
         /// Checkout, issue-snapshot and diagnostic cache.
         #[arg(long, default_value = "target/self-heal")]
         cache: std::path::PathBuf,
+        /// Optional shared checkout and issue-snapshot cache. Diagnostics remain isolated under
+        /// `--cache`, while A/B configurations reuse identical pinned inputs from this directory.
+        #[arg(long)]
+        hydration_cache: Option<std::path::PathBuf>,
         /// Only recover this historical finding ID.
         #[arg(long, conflicts_with = "repo")]
         case: Option<String>,
@@ -124,6 +128,10 @@ enum Task {
         /// earlier self-heal generation. Intended for release/backfill measurement.
         #[arg(long, requires = "no_repair")]
         all_cases: bool,
+        /// Include reviewed false-positive and not-reproduced fixtures in a diagnostic audit.
+        /// A negative fixture passes only when it remains unverified; it is never repaired.
+        #[arg(long, requires_all = ["no_repair", "all_cases"])]
+        include_negative_cases: bool,
         /// Audit only cases whose Satori snapshot did not already contain a proven fix.
         #[arg(long, requires_all = ["no_repair", "all_cases"])]
         missing_fixes: bool,
@@ -160,6 +168,10 @@ enum Task {
         /// Previous audit.json. Fail if exploit or proven-fix coverage regresses.
         #[arg(long, requires = "no_repair")]
         baseline_audit: Option<std::path::PathBuf>,
+        /// Prebuilt scanner used for a read-only release/reference audit. The harness records its
+        /// version and digest and adapts to flags supported by that exact binary.
+        #[arg(long, requires = "no_repair")]
+        scanner: Option<std::path::PathBuf>,
         /// Required proven-fix coverage, as a fraction from 0 to 1.
         #[arg(long, value_parser = parse_fraction, requires = "no_repair")]
         minimum_fix_rate: Option<f64>,
@@ -275,11 +287,13 @@ fn main() -> Result<()> {
             bench,
             targets,
             cache,
+            hydration_cache,
             case,
             repo,
             limit,
             jobs,
             all_cases,
+            include_negative_cases,
             missing_fixes,
             no_fix,
             fix_attempts,
@@ -292,6 +306,7 @@ fn main() -> Result<()> {
             sync_fixes,
             promote_stages,
             baseline_audit,
+            scanner,
             minimum_fix_rate,
             audit_output,
             no_repair,
@@ -313,19 +328,23 @@ fn main() -> Result<()> {
             let bench = absolute(bench);
             let targets = absolute(targets);
             let cache = absolute(cache);
+            let hydration_cache = hydration_cache.map(absolute);
             let audit_output = audit_output.map(absolute);
             let stage_recipes = stage_recipes.map(absolute);
             let baseline_audit = baseline_audit.map(absolute);
+            let scanner = scanner.map(absolute);
             self_heal::run(&self_heal::Options {
                 root,
                 bench,
                 targets,
                 cache,
+                hydration_cache,
                 case,
                 repo,
                 limit,
                 jobs,
                 all_cases,
+                include_negative_cases,
                 missing_fixes,
                 no_fix,
                 fix_attempts,
@@ -338,6 +357,7 @@ fn main() -> Result<()> {
                 sync_fixes,
                 promote_stages,
                 baseline_audit,
+                scanner,
                 minimum_fix_rate,
                 audit_output,
                 repair: !no_repair,

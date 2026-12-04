@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "44c355bda82012b8",
+  "class": "command-injection",
+  "sink": "exec",
+  "introduces": ["execFile", "shell: false"],
+  "note": "When a shell template contains only fixed tokens and one direct request member, capture the executable and arguments from the current checkout and pass them separately to execFile with the shell disabled.",
+  "operator": "replace-shell-template-with-exec-file",
+  "maturity": "candidate",
+  "gates": {"peer_reviewed": true, "positive_fixtures": 1, "negative_fixtures": 1, "holdout_passed": false},
+  "stats": {"matched": 1, "attempted": 1, "materialized": 1, "fix_proven": 1, "independent_shapes": 1},
+  "applicability": {"class": "command-injection", "sink_family": "exec", "source_shape": "direct-request-member", "flow_shape": "single-shell-template-slot"},
+  "preconditions": ["fixed-shell-tokens", "child-process-binding", "no-shell-grammar"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 1,
+  "offered": 6,
+  "first_try": 2
+}

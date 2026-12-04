@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "fb52b343236ddb5e",
+  "class": "code-injection",
+  "sink": "eval",
+  "introduces": [],
+  "note": "When an assignment from eval already has a simple catch fallback for the same target, use that local fallback directly instead of interpreting attacker-controlled code. Identifiers and the fallback are captured from the current checkout, and the runtime controls must still prove exploit closure and benign behavior.",
+  "operator": "replace-eval-with-existing-fallback",
+  "maturity": "candidate",
+  "gates": {"peer_reviewed": true, "positive_fixtures": 1, "negative_fixtures": 1, "holdout_passed": false},
+  "stats": {"matched": 1, "attempted": 1, "materialized": 1, "fix_proven": 1, "independent_shapes": 1},
+  "applicability": {"class": "code-injection", "sink_family": "eval", "source_shape": "tainted-expression", "flow_shape": "eval-assignment-with-local-fallback"},
+  "preconditions": ["unique-eval-assignment", "same-target-catch-fallback"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 1,
+  "offered": 0,
+  "first_try": 0
+}

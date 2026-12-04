@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "09a3e08caa1d8e1b",
+  "class": "nosql-injection",
+  "sink": "",
+  "introduces": ["String"],
+  "note": "When a directly-tainted request member is used as a database filter leaf whose route contract is scalar, coerce that leaf to String so JSON operator objects cannot change query semantics. Apply only to a unique direct member expression on the sink line; the benign control must prove that the field really accepts a string.",
+  "operator": "coerce-nosql-filter-leaf-to-string",
+  "maturity": "candidate",
+  "gates": {"peer_reviewed": true, "positive_fixtures": 1, "negative_fixtures": 1, "holdout_passed": false},
+  "stats": {"matched": 1, "attempted": 1, "materialized": 1, "fix_proven": 1, "independent_shapes": 1},
+  "applicability": {"class": "nosql-injection", "sink_family": "any", "source_shape": "direct-request-member", "flow_shape": "untrusted-scalar-filter-leaf"},
+  "preconditions": ["unique-source-occurrence", "direct-sink-line-leaf"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 1,
+  "offered": 38,
+  "first_try": 33
+}

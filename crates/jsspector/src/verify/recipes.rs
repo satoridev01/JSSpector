@@ -1496,7 +1496,10 @@ fn operator_schema(
         FixOperator::UsePathBasenameForLeafOnlyContract => (
             "direct-request-member",
             "leaf-only-path-contract",
-            &["path-namespace-present", "unique-source-occurrence"],
+            &[
+                "path-namespace-present-or-injectable",
+                "unique-source-occurrence",
+            ],
         ),
         FixOperator::UseTracedPathBasenameForLeafOnlyContract => (
             "request-member-through-single-local",
@@ -1511,9 +1514,9 @@ fn operator_schema(
             "direct-request-member",
             "nested-read-below-local-root",
             &[
-                "path-and-fs-namespaces",
+                "path-and-fs-namespaces-present-or-injectable",
                 "existing-read-target",
-                "two-argument-path-call",
+                "path-call-or-literal-root-template",
             ],
         ),
         FixOperator::ConstrainArchiveEntryToCanonicalRoot => (
@@ -1546,11 +1549,11 @@ fn operator_schema(
             ],
         ),
         FixOperator::EscapeHtmlTextExpression => (
-            "tainted-html-text-expression",
+            "tainted-html-text-expression-or-traced-local",
             "unique-html-text-sink-expression",
             &[
                 "known-html-output-sink",
-                "unique-source-occurrence",
+                "unique-source-or-traced-template-occurrence",
                 "html-text-context",
                 "no-script-style-or-attribute-context",
             ],
@@ -1603,13 +1606,13 @@ fn operator_note(operator: FixOperator) -> String {
         FixOperator::ParameterizeSequelizeQueryTemplate => "When a Sequelize query template interpolates only quoted scalar values, replace every interpolation with a driver bind placeholder and derive the bind expressions from the current checkout. Preserve percent wildcards for LIKE values in the bind rather than in SQL, and decline dynamic SQL grammar, existing bind modes, or ambiguous call shapes.".to_owned(),
         FixOperator::CoerceNosqlFilterLeafToString => "When a directly-tainted request member is used as a scalar database filter leaf, coerce that unique leaf to String. The benign control must prove that the route contract accepts a string.".to_owned(),
         FixOperator::RejectQueryObjectForScalarContract => "When a directly-tainted request member is used as a scalar database filter leaf, reject object and array values while preserving scalar values unchanged. The benign control must prove the route's scalar contract.".to_owned(),
-        FixOperator::UsePathBasenameForLeafOnlyContract => "When the route contract accepts one leaf name, normalize the unique request member to a basename before it reaches the path sink. Capture the member from the current checkout and prove benign leaf access is preserved.".to_owned(),
+        FixOperator::UsePathBasenameForLeafOnlyContract => "When the route contract accepts one leaf name, normalize the unique request member to a basename before it reaches the path sink. Capture the member from the current checkout, reuse its path namespace or introduce an isolated one, and prove benign leaf access is preserved.".to_owned(),
         FixOperator::UseTracedPathBasenameForLeafOnlyContract => "When a route trace proves one request collection was assigned to a single local and that local appears once in a path template, normalize the local to a basename at that interpolation and prove benign leaf access is preserved.".to_owned(),
-        FixOperator::ConstrainPathToCanonicalRoot => "When nested paths are part of the route contract, resolve the requested path below the local root captured from the current path construction and reject candidates whose relative path escapes it. Prove legitimate nested access remains available.".to_owned(),
+        FixOperator::ConstrainPathToCanonicalRoot => "When nested paths are part of the route contract, capture the local serving root from a path call or one literal-root template, resolve the requested path below its canonical root, and reject candidates whose relative path escapes it. Reuse path and fs namespaces or introduce isolated ones, then prove legitimate nested access remains available.".to_owned(),
         FixOperator::ConstrainArchiveEntryToCanonicalRoot => "For an uploaded archive, capture the literal extraction root and entry-name expression from the current write sink, normalize separators, resolve the candidate below that root, and reject NUL, absolute, or parent-relative escapes before opening the validated target. Prove the exact ZIP Slip is blocked and an ordinary archive entry is still extracted.".to_owned(),
         FixOperator::NormalizeUrlPathBelowRoot => "When a traced URL path is stripped of a route prefix and then joined beneath an application root for sendFile, normalize it through a synthetic POSIX root, convert backslashes, and remove only the synthetic leading slash. Decline ambiguous assignments or flows and prove nested legitimate files remain reachable.".to_owned(),
         FixOperator::ReplaceShellTemplateWithExecFile => "When a shell template consists only of fixed tokens plus one request member, pass the fixed executable and arguments separately through execFile with the shell disabled. Capture every token from the current checkout.".to_owned(),
-        FixOperator::EscapeHtmlTextExpression => "When one simple tainted expression is inserted into an HTML text position, encode ampersand, angle brackets and both quote characters at that exact occurrence. Decline attribute, script, style, comment, ambiguous and already-encoded contexts, then require the browser exploit sandwich to prove closure and preserved visible text.".to_owned(),
+        FixOperator::EscapeHtmlTextExpression => "When one tainted expression is inserted into an HTML text position, encode ampersand, angle brackets and both quote characters at that exact occurrence. A unique assignment and template-interpolation trace may identify a complete fallback expression without changing its evaluation. Decline attribute, script, style, comment, ambiguous and already-encoded contexts, then require the browser exploit sandwich to prove closure and preserved visible text.".to_owned(),
         FixOperator::PinSsrfSocketLookup => "For a generic URL proxy, bind public-address validation to the socket lookup used by the HTTP request and repeat validation across redirects. The compiled operator supplies the guard; the public recipe contains no host, route, or payload.".to_owned(),
         FixOperator::EnforceExactHostAllowlist => "When the current checkout contains a finite set of literal HTTPS upstreams, derive an exact hostname allowlist locally, reject credentials and non-default ports, and validate every redirect.".to_owned(),
         FixOperator::EnableCloudflareStrictPublicFetch => "For a Cloudflare Worker accepting arbitrary public URLs, enable the platform strict-public-fetch guarantee in the nearest Wrangler configuration and validate that configuration with Wrangler.".to_owned(),
@@ -2372,6 +2375,19 @@ router.post('/login', async (req, res) => {\n\
                 .iter()
                 .any(|recipe| recipe.id == "guidance-filter-sanitization"),
             "the installed corpus must not collapse to the typed seed subset"
+        );
+        let rejected = EMBEDDED_FIX_FILES
+            .iter()
+            .filter_map(|(path, text)| {
+                let valid = serde_json::from_str::<Recipe>(text)
+                    .ok()
+                    .is_some_and(|recipe| valid_recipe(&recipe, &recipe.class));
+                (!valid).then_some(*path)
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            rejected.is_empty(),
+            "embedded recipes rejected by corpus validation: {rejected:?}"
         );
         assert_eq!(seeds().len(), EMBEDDED_FIX_FILES.len());
     }

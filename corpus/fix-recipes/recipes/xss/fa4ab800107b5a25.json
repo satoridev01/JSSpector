@@ -1,14 +1,14 @@
 {
   "schema_version": 2,
   "kind": "fix",
-  "id": "365ee941369b674c",
+  "id": "fa4ab800107b5a25",
   "class": "xss",
   "sink": "",
   "introduces": [
     "String",
     "replace"
   ],
-  "note": "When one simple tainted expression is inserted into an HTML text position, encode ampersand, angle brackets and both quote characters at that exact occurrence. Decline attribute, script, style, comment, ambiguous and already-encoded contexts, then require the browser exploit sandwich to prove closure and preserved visible text.",
+  "note": "When one tainted expression is inserted into an HTML text position, encode ampersand, angle brackets and both quote characters at that exact occurrence. A unique assignment and template-interpolation trace may identify a complete fallback expression without changing its evaluation. Decline attribute, script, style, comment, ambiguous and already-encoded contexts, then require the browser exploit sandwich to prove closure and preserved visible text.",
   "operator": "escape-html-text-expression",
   "maturity": "guidance",
   "gates": {
@@ -27,12 +27,12 @@
   "applicability": {
     "class": "xss",
     "sink_family": "any",
-    "source_shape": "tainted-html-text-expression",
+    "source_shape": "tainted-html-text-expression-or-traced-local",
     "flow_shape": "unique-html-text-sink-expression"
   },
   "preconditions": [
     "known-html-output-sink",
-    "unique-source-occurrence",
+    "unique-source-or-traced-template-occurrence",
     "html-text-context",
     "no-script-style-or-attribute-context"
   ],

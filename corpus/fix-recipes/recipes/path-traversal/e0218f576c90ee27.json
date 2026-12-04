@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "e0218f576c90ee27",
+  "class": "path-traversal",
+  "sink": "",
+  "introduces": ["basename"],
+  "note": "For a leaf-only route contract, reduce the unique direct request member to a platform-neutral basename. Capture the member from the current checkout, reuse its path namespace or introduce an isolated one, and prove benign leaf access remains available.",
+  "operator": "use-path-basename-for-leaf-only-contract",
+  "maturity": "guidance",
+  "gates": {"peer_reviewed": false, "positive_fixtures": 0, "negative_fixtures": 0, "holdout_passed": false},
+  "stats": {"matched": 0, "attempted": 0, "materialized": 0, "fix_proven": 0, "independent_shapes": 0},
+  "applicability": {"class": "path-traversal", "sink_family": "any", "source_shape": "direct-request-member", "flow_shape": "leaf-only-path-contract"},
+  "preconditions": ["path-namespace-present-or-injectable", "unique-source-occurrence"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 0,
+  "first_try": 0
+}

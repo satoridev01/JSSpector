@@ -241,7 +241,7 @@ fn matching_template_expression(source: &str, start: usize) -> Option<usize> {
 /// platform-neutral basename. This is deliberately inapplicable to local variables or ambiguous
 /// occurrences: those require data-flow rewriting rather than a source-level codemod.
 fn use_path_basename_for_leaf_contract(finding: &Finding, source: &str) -> Option<String> {
-    if finding.class != VulnClass::PathTraversal || !has_path_namespace(source) {
+    if finding.class != VulnClass::PathTraversal {
         return None;
     }
     let expression = finding.source.expr.trim();
@@ -255,12 +255,62 @@ fn use_path_basename_for_leaf_contract(finding: &Finding, source: &str) -> Optio
         return None;
     }
     let target = occurrences.into_iter().next()?;
-    let replacement = format!("path.basename(String({expression}).replace(/\\\\/g, '/'))");
+    let (path_namespace, binding) = path_namespace_for_operator(source)?;
+    let replacement =
+        format!("{path_namespace}.basename(String({expression}).replace(/\\\\/g, '/'))");
     let mut changed_line = line.to_owned();
     changed_line.replace_range(target, &replacement);
     let mut changed = source.to_owned();
     changed.replace_range(at, &changed_line);
-    Some(changed)
+    Some(match binding {
+        Some(binding) => insert_after_shebang(&changed, binding),
+        None => changed,
+    })
+}
+
+/// Reuse an existing `path` namespace or introduce an operator-owned one without colliding with
+/// application identifiers. The source syntax selects ESM versus CommonJS; the subsequent parse,
+/// build and dynamic proof reject a wrong inference before the candidate can be accepted.
+fn path_namespace_for_operator(source: &str) -> Option<(&'static str, Option<&'static str>)> {
+    if has_path_namespace(source) {
+        return Some(("path", None));
+    }
+    if find_word(source, "__jssPath").is_some() {
+        return None;
+    }
+    let esm = source.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("import ") || line.starts_with("export ")
+    });
+    Some((
+        "__jssPath",
+        Some(if esm {
+            "import * as __jssPath from 'node:path';\n"
+        } else {
+            "const __jssPath = require('node:path');\n"
+        }),
+    ))
+}
+
+fn fs_namespace_for_operator(source: &str) -> Option<(&'static str, Option<&'static str>)> {
+    if has_fs_namespace(source) {
+        return Some(("fs", None));
+    }
+    if find_word(source, "__jssFs").is_some() {
+        return None;
+    }
+    let esm = source.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("import ") || line.starts_with("export ")
+    });
+    Some((
+        "__jssFs",
+        Some(if esm {
+            "import * as __jssFs from 'node:fs';\n"
+        } else {
+            "const __jssFs = require('node:fs');\n"
+        }),
+    ))
 }
 
 /// Preserve a leaf-only route contract when the scanner proved one request collection was first
@@ -336,8 +386,6 @@ fn assigned_identifier(note: &str) -> Option<&str> {
 /// whose target may legitimately not exist yet.
 fn constrain_path_to_canonical_root(finding: &Finding, source: &str) -> Option<String> {
     if finding.class != VulnClass::PathTraversal
-        || !has_path_namespace(source)
-        || !has_fs_namespace(source)
         || !matches!(
             sink_callee(finding).as_str(),
             "readFile" | "readFileSync" | "createReadStream" | "readdir" | "readdirSync"
@@ -351,14 +399,20 @@ fn constrain_path_to_canonical_root(finding: &Finding, source: &str) -> Option<S
     }
     let at = line_range(source, finding.source.line as usize)?;
     let line = source.get(at.clone())?;
-    let (call, root) = path_call_with_request(line, expression)?;
+    let (call, root) = path_call_with_request(line, expression)
+        .or_else(|| literal_path_template_with_request(line, expression))?;
+    let (path_namespace, path_binding) = path_namespace_for_operator(source)?;
+    let (fs_namespace, fs_binding) = fs_namespace_for_operator(source)?;
     let replacement = format!(
-        "(() => {{ const __jssRoot = fs.realpathSync(path.resolve({root})); const __jssTarget = fs.realpathSync(path.resolve(__jssRoot, String({expression}).replace(/^[\\\\/]+/, ''))); const __jssRelative = path.relative(__jssRoot, __jssTarget); if (__jssRelative === '..' || __jssRelative.startsWith('..' + path.sep) || path.isAbsolute(__jssRelative)) throw new Error('invalid path'); return __jssTarget; }})()"
+        "(() => {{ const __jssRoot = {fs_namespace}.realpathSync({path_namespace}.resolve({root})); const __jssTarget = {fs_namespace}.realpathSync({path_namespace}.resolve(__jssRoot, String({expression}).replace(/^[\\\\/]+/, ''))); const __jssRelative = {path_namespace}.relative(__jssRoot, __jssTarget); if (__jssRelative === '..' || __jssRelative.startsWith('..' + {path_namespace}.sep) || {path_namespace}.isAbsolute(__jssRelative)) throw new Error('invalid path'); return __jssTarget; }})()"
     );
     let mut changed_line = line.to_owned();
     changed_line.replace_range(call, &replacement);
     let mut changed = source.to_owned();
     changed.replace_range(at, &changed_line);
+    for binding in [path_binding, fs_binding].into_iter().flatten() {
+        changed = insert_after_shebang(&changed, binding);
+    }
     Some(changed)
 }
 
@@ -607,22 +661,34 @@ fn escape_html_text_expression(finding: &Finding, source: &str) -> Option<String
     if finding.class != VulnClass::Xss
         || !matches!(
             sink_callee(finding).as_str(),
-            "innerHTML" | "outerHTML" | "insertAdjacentHTML" | "send" | "end" | "write"
+            "innerHTML" | "outerHTML" | "insertAdjacentHTML" | "send" | "end" | "write" | "html"
         )
     {
         return None;
     }
-    let expression = finding.source.expr.trim();
-    if !(simple_target(expression) || simple_member_expression(expression)) {
+    let source_expression = finding.source.expr.trim();
+    let direct = (simple_target(source_expression) || simple_member_expression(source_expression))
+        .then(|| {
+            let at = line_range(source, finding.sink.line as usize)?;
+            let line = source.get(at.clone())?;
+            let occurrences = expression_matches(line, source_expression);
+            let [target] = occurrences.as_slice() else {
+                return None;
+            };
+            Some((at, target.clone()))
+        })
+        .flatten();
+    let (at, target) = direct.or_else(|| traced_html_template_expression(finding, source))?;
+    let line = source.get(at.clone())?;
+    if !unambiguous_html_text_context(line, target.clone()) {
         return None;
     }
-    let at = line_range(source, finding.sink.line as usize)?;
-    let line = source.get(at.clone())?;
-    let occurrences = expression_matches(line, expression);
-    let [target] = occurrences.as_slice() else {
-        return None;
-    };
-    if !unambiguous_html_text_context(line, target.clone()) {
+    let expression = line.get(target.clone())?.trim();
+    if expression.is_empty()
+        || expression.contains([';', '\n', '\r'])
+        || expression.contains("escapeHtml(")
+        || expression.contains("replace(/&/g")
+    {
         return None;
     }
     let before = line.get(..target.start)?;
@@ -637,6 +703,66 @@ fn escape_html_text_expression(finding: &Finding, source: &str) -> Option<String
     let mut changed = source.to_owned();
     changed.replace_range(at, &changed_line);
     (changed != source).then_some(changed)
+}
+
+/// Resolve a source that was assigned to one local and then interpolated into one template. The
+/// trace identifies the roles, while the actual replacement range is recovered from source. The
+/// complete `${...}` expression is encoded so fallback semantics such as `value || default` stay
+/// intact (`String(value)` alone would turn `undefined` into a truthy string and break them).
+fn traced_html_template_expression(
+    finding: &Finding,
+    source: &str,
+) -> Option<(Range<usize>, Range<usize>)> {
+    let assigned = finding
+        .trace
+        .iter()
+        .filter(|step| {
+            step.line == finding.source.line
+                && step.file.as_deref().is_none_or(|file| file == finding.file)
+        })
+        .filter_map(|step| assigned_identifier(&step.note))
+        .collect::<Vec<_>>();
+    let [identifier] = assigned.as_slice() else {
+        return None;
+    };
+    if !simple_identifier(identifier) {
+        return None;
+    }
+    let interpolations = finding
+        .trace
+        .iter()
+        .filter(|step| {
+            step.note == "interpolated into a template"
+                && step.file.as_deref().is_none_or(|file| file == finding.file)
+        })
+        .collect::<Vec<_>>();
+    let [interpolation] = interpolations.as_slice() else {
+        return None;
+    };
+    let at = line_range(source, interpolation.line as usize)?;
+    let line = source.get(at.clone())?;
+    let occurrences = expression_matches(line, identifier);
+    let [occurrence] = occurrences.as_slice() else {
+        return None;
+    };
+    let expression = enclosing_template_expression(line, occurrence.clone())?;
+    (expression_matches(line.get(expression.clone())?, identifier).len() == 1)
+        .then_some((at, expression))
+}
+
+fn enclosing_template_expression(line: &str, target: Range<usize>) -> Option<Range<usize>> {
+    let mut result = None;
+    for (open, _) in line.match_indices("${") {
+        let start = open + 2;
+        let end = matching_template_expression(line, start)?;
+        if start <= target.start && target.end <= end {
+            if result.is_some() {
+                return None;
+            }
+            result = Some(start..end);
+        }
+    }
+    result
 }
 
 fn unambiguous_html_text_context(line: &str, target: Range<usize>) -> bool {
@@ -1089,6 +1215,32 @@ fn path_call_with_request(line: &str, expression: &str) -> Option<(Range<usize>,
         }
     }
     None
+}
+
+/// Capture a literal serving root from a template such as `public/css/${req.path}`. A static
+/// suffix would change the meaning of the requested path and is declined; the operator is for a
+/// request path appended below one literal root.
+fn literal_path_template_with_request(
+    line: &str,
+    expression: &str,
+) -> Option<(Range<usize>, String)> {
+    let marker = format!("${{{expression}}}");
+    let occurrences = line.match_indices(&marker).collect::<Vec<_>>();
+    let [(marker_at, _)] = occurrences.as_slice() else {
+        return None;
+    };
+    let open = line.get(..*marker_at)?.rfind('`')?;
+    let after_marker = marker_at + marker.len();
+    let close = after_marker + line.get(after_marker..)?.find('`')?;
+    if !line.get(after_marker..close)?.is_empty() {
+        return None;
+    }
+    let prefix = line.get(open + 1..*marker_at)?;
+    let root = prefix.strip_suffix('/')?;
+    if root.is_empty() || root.contains(['`', '$', '\0', '\n', '\r']) {
+        return None;
+    }
+    Some((open..close + 1, serde_json::to_string(root).ok()?))
 }
 
 fn matching_paren(source: &str, open: usize) -> Option<usize> {
@@ -1705,6 +1857,30 @@ try {\n\
     }
 
     #[test]
+    fn leaf_path_operator_introduces_an_isolated_path_binding_when_needed() {
+        let source = "import express from 'express'\nconst file = `public/css/${req.params.name}`\nrenderStaticFile(file)\n";
+        let mut finding = finding(2);
+        finding.class = VulnClass::PathTraversal;
+        finding.source.expr = "req.params.name".to_owned();
+        finding.source.line = 2;
+        finding.sink.api = "fs.readFile".to_owned();
+        let changed = materialize_fix(
+            &finding,
+            source,
+            &typed_recipe(
+                "path-traversal",
+                "",
+                FixOperator::UsePathBasenameForLeafOnlyContract,
+            ),
+        )
+        .expect("a unique leaf path should receive an isolated path binding");
+        assert!(changed.starts_with("import * as __jssPath from 'node:path';\n"));
+        assert!(changed.contains(
+            "`public/css/${__jssPath.basename(String(req.params.name).replace(/\\\\/g, '/'))}`"
+        ));
+    }
+
+    #[test]
     fn leaf_path_operator_never_wraps_a_request_collection_or_destructuring_rhs() {
         let source = "const path = require('node:path')\nconst { date } = req.params\nconst file = path.join(DATA, `archive/${date}.json`)\nfs.readFile(file, done)\n";
         let mut finding = finding(4);
@@ -1822,6 +1998,30 @@ try {\n\
 
         finding.sink.api = "fs.writeFile".to_owned();
         assert!(materialize_fix(&finding, source, &recipe).is_none());
+    }
+
+    #[test]
+    fn root_confinement_captures_a_literal_template_root_and_adds_namespaces() {
+        let source = "import express from 'express'\nconst file = `public/css/${req.path}`\nrenderStaticFile(file)\n";
+        let mut finding = finding(2);
+        finding.class = VulnClass::PathTraversal;
+        finding.source.expr = "req.path".to_owned();
+        finding.source.line = 2;
+        finding.sink.api = "fs.readFile".to_owned();
+        let changed = materialize_fix(
+            &finding,
+            source,
+            &typed_recipe(
+                "path-traversal",
+                "",
+                FixOperator::ConstrainPathToCanonicalRoot,
+            ),
+        )
+        .expect("one literal root and request path should be confined");
+        assert!(changed.contains("import * as __jssPath from 'node:path';"));
+        assert!(changed.contains("import * as __jssFs from 'node:fs';"));
+        assert!(changed.contains("__jssFs.realpathSync(__jssPath.resolve(\"public/css\"))"));
+        assert!(changed.contains("String(req.path).replace(/^[\\\\/]+/, '')"));
     }
 
     #[test]
@@ -2015,6 +2215,72 @@ try {\n\
         assert!(changed.contains("replace(/&/g, '&amp;')"));
         assert!(changed.contains("replace(/'/g, '&#39;')"));
         assert!(changed.contains("</h1>"));
+    }
+
+    #[test]
+    fn html_text_operator_follows_one_trace_and_preserves_a_fallback_expression() {
+        let source = "const errorDescription = c.req.query(\"error_description\")\nreturn c.html(`\n  <p>${errorDescription || error || \"No authorization code returned.\"}</p>\n`)\n";
+        let mut finding = finding(2);
+        finding.class = VulnClass::Xss;
+        finding.source.expr = "c.req.query(\"error_description\")".to_owned();
+        finding.source.line = 1;
+        finding.sink.api = "c.html".to_owned();
+        finding.trace = vec![
+            TraceStep {
+                file: None,
+                line: 1,
+                col: 7,
+                note: "assigned to `errorDescription`".to_owned(),
+            },
+            TraceStep {
+                file: None,
+                line: 3,
+                col: 9,
+                note: "interpolated into a template".to_owned(),
+            },
+        ];
+        let changed = materialize_fix(
+            &finding,
+            source,
+            &typed_recipe("xss", "html", FixOperator::EscapeHtmlTextExpression),
+        )
+        .expect("one traced HTML text interpolation should be encoded");
+        assert!(changed.contains(
+            "${String(errorDescription || error || \"No authorization code returned.\").replace(/&/g, '&amp;')"
+        ));
+        assert!(!changed.contains("${String(errorDescription).replace"));
+    }
+
+    #[test]
+    fn html_text_operator_declines_a_traced_script_interpolation() {
+        let source = "const value = req.query.value\nres.send(`<script>show(${value || \"none\"})</script>`)\n";
+        let mut finding = finding(2);
+        finding.class = VulnClass::Xss;
+        finding.source.expr = "req.query.value".to_owned();
+        finding.source.line = 1;
+        finding.sink.api = "res.send".to_owned();
+        finding.trace = vec![
+            TraceStep {
+                file: None,
+                line: 1,
+                col: 7,
+                note: "assigned to `value`".to_owned(),
+            },
+            TraceStep {
+                file: None,
+                line: 2,
+                col: 25,
+                note: "interpolated into a template".to_owned(),
+            },
+        ];
+        assert!(
+            materialize_fix(
+                &finding,
+                source,
+                &typed_recipe("xss", "send", FixOperator::EscapeHtmlTextExpression),
+            )
+            .is_none()
+        );
     }
 
     #[test]

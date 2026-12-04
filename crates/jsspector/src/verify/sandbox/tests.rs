@@ -4403,6 +4403,10 @@ fn the_image_starts_the_app_from_its_own_directory() {
         container_dir(path("a/@b/c-d")).as_deref(),
         Some("/app/a/@b/c-d")
     );
+    assert_eq!(
+        container_dir(path("app/api/[[...route]]/route.js")).as_deref(),
+        Some("/app/app/api/[[...route]]/route.js")
+    );
     assert_eq!(container_dir(path("../x")), None);
     assert_eq!(container_dir(path("a b")), None);
 

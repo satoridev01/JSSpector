@@ -5801,10 +5801,9 @@ pub(super) fn container_dir(app: &std::path::Path) -> Option<String> {
             return None;
         };
         let part = part.to_str()?;
-        if !part
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@'))
-        {
+        if !part.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'@' | b'[' | b']')
+        }) {
             return None;
         }
         out.push('/');

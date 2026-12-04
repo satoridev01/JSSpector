@@ -293,12 +293,18 @@ def recipe_evidence(
             )
         source = case.get("source") if isinstance(case.get("source"), dict) else {}
         sink = case.get("sink") if isinstance(case.get("sink"), dict) else {}
+        runtime = runtime_finding(result)
+        if runtime is not None:
+            source = runtime.get("source") if isinstance(runtime.get("source"), dict) else source
+            sink = runtime.get("sink") if isinstance(runtime.get("sink"), dict) else sink
+        flow = "traced" if runtime and runtime.get("trace") else "direct"
         shape = case.get("shape") or ":".join(
             part
             for part in (
                 str(case.get("class", "unknown")),
                 str(source.get("kind", "unknown")),
                 str(sink.get("family") or sink.get("api") or "unknown"),
+                flow,
             )
             if part
         )
@@ -331,6 +337,36 @@ def recipe_evidence(
                 }
             )
     return events
+
+
+def runtime_finding(result: dict[str, Any]) -> dict[str, Any] | None:
+    """Read only the private report already produced for this pinned case.
+
+    Public recipes remain anonymous; the richer source/sink/flow shape exists solely in the
+    permission-restricted evidence bundle used by governance.
+    """
+
+    report_path = result.get("dynamic_report") or result.get("static_report")
+    if not isinstance(report_path, str) or not report_path:
+        return None
+    try:
+        report = json.loads(Path(report_path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    findings = report.get("findings") if isinstance(report, dict) else None
+    if not isinstance(findings, list):
+        return None
+    fingerprint = result.get("fingerprint")
+    identity = result.get("identity")
+    for finding in findings:
+        if not isinstance(finding, dict):
+            continue
+        if (
+            isinstance(fingerprint, str)
+            and finding.get("fingerprint") == fingerprint
+        ) or (isinstance(identity, str) and finding.get("identity") == identity):
+            return finding
+    return None
 
 
 def historical_coverage(

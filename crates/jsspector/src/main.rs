@@ -1587,6 +1587,7 @@ mod repository_input_tests {
             "experiment.py",
             "peer_review.py",
             "preflight.py",
+            "recipe_governance.py",
         ] {
             assert!(directory.join(module).is_file(), "missing {module}");
         }
@@ -2145,6 +2146,10 @@ const ONLINE_CONTROLLER: &[(&str, &str)] = &[
     (
         "preflight.py",
         include_str!("../../../scripts/online/preflight.py"),
+    ),
+    (
+        "recipe_governance.py",
+        include_str!("../../../scripts/evolution/recipe_governance.py"),
     ),
 ];
 

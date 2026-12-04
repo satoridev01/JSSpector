@@ -56,6 +56,7 @@ fn materialize_operator(
         FixOperator::ReplaceShellTemplateWithExecFile => {
             replace_shell_template_with_exec_file(finding, original)
         }
+        FixOperator::EscapeHtmlTextExpression => escape_html_text_expression(finding, original),
         FixOperator::PinSsrfSocketLookup => pin_ssrf_socket_lookup(finding, original),
         FixOperator::EnforceExactHostAllowlist => enforce_exact_host_allowlist(finding, original),
         // This operator changes the nearest Wrangler configuration rather than the source file.
@@ -82,6 +83,7 @@ pub(super) fn recognize_fix_operator(
         FixOperator::ConstrainPathToCanonicalRoot,
         FixOperator::ConstrainArchiveEntryToCanonicalRoot,
         FixOperator::ReplaceShellTemplateWithExecFile,
+        FixOperator::EscapeHtmlTextExpression,
         FixOperator::PinSsrfSocketLookup,
         FixOperator::EnforceExactHostAllowlist,
     ]
@@ -485,6 +487,82 @@ fn replace_shell_template_with_exec_file(finding: &Finding, source: &str) -> Opt
     let mut changed = source.to_owned();
     changed.replace_range(at, &changed_line);
     add_child_process_binding(&changed, callee, replacement_callee)
+}
+
+/// Encode one tainted expression only when it is structurally in an HTML text position. This is
+/// intentionally narrower than a general XSS sanitizer: HTML escaping is not a valid repair for
+/// JavaScript, CSS, URL or attribute contexts. Ambiguous and already encoded expressions are
+/// declined, and the ordinary browser proof still has to show exploit closure and preserved text.
+fn escape_html_text_expression(finding: &Finding, source: &str) -> Option<String> {
+    if finding.class != VulnClass::Xss
+        || !matches!(
+            sink_callee(finding).as_str(),
+            "innerHTML" | "outerHTML" | "insertAdjacentHTML" | "send" | "end" | "write"
+        )
+    {
+        return None;
+    }
+    let expression = finding.source.expr.trim();
+    if !(simple_target(expression) || simple_member_expression(expression)) {
+        return None;
+    }
+    let at = line_range(source, finding.sink.line as usize)?;
+    let line = source.get(at.clone())?;
+    let occurrences = expression_matches(line, expression);
+    let [target] = occurrences.as_slice() else {
+        return None;
+    };
+    if !unambiguous_html_text_context(line, target.clone()) {
+        return None;
+    }
+    let before = line.get(..target.start)?;
+    if before.ends_with("String(") || before.ends_with("escapeHtml(") {
+        return None;
+    }
+    let replacement = format!(
+        "String({expression}).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\"/g, '&quot;').replace(/'/g, '&#39;')"
+    );
+    let mut changed_line = line.to_owned();
+    changed_line.replace_range(target.clone(), &replacement);
+    let mut changed = source.to_owned();
+    changed.replace_range(at, &changed_line);
+    (changed != source).then_some(changed)
+}
+
+fn unambiguous_html_text_context(line: &str, target: Range<usize>) -> bool {
+    let Some(before) = line.get(..target.start) else {
+        return false;
+    };
+    let Some(after) = line.get(target.end..) else {
+        return false;
+    };
+    let lower = before.to_ascii_lowercase();
+    let open = |tag: &str| lower.rfind(&format!("<{tag}"));
+    let close = |tag: &str| lower.rfind(&format!("</{tag}"));
+    if ["script", "style"]
+        .into_iter()
+        .any(|tag| open(tag).is_some_and(|start| close(tag).is_none_or(|end| start > end)))
+        || lower
+            .rfind("<!--")
+            .is_some_and(|start| lower.rfind("-->").is_none_or(|end| start > end))
+    {
+        return false;
+    }
+    let last_open = before.rfind('<');
+    let last_close = before.rfind('>');
+    if last_open.is_some_and(|start| last_close.is_none_or(|end| start > end)) {
+        return false;
+    }
+    let nearby = format!(
+        "{}{}",
+        before.to_ascii_lowercase(),
+        after.to_ascii_lowercase()
+    );
+    !nearby.contains("javascript:")
+        && !nearby.contains("data:text/html")
+        && !nearby.contains("srcdoc")
+        && !nearby.contains("onerror=")
+        && !nearby.contains("onclick=")
 }
 
 /// Replace a raw global fetch with a socket-pinned HTTP(S) implementation. The emitted helper is
@@ -1732,6 +1810,50 @@ try {\n\
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn html_text_operator_encodes_only_the_tainted_expression() {
+        let source =
+            "function page(req, res) {\n  res.send(`<h1>Hello ${req.query.name}</h1>`)\n}\n";
+        let mut finding = finding(2);
+        finding.class = VulnClass::Xss;
+        finding.source.expr = "req.query.name".to_owned();
+        finding.sink.api = "res.send".to_owned();
+        let changed = materialize_fix(
+            &finding,
+            source,
+            &typed_recipe("xss", "send", FixOperator::EscapeHtmlTextExpression),
+        )
+        .expect("a unique expression in HTML text should be encoded");
+        assert!(changed.contains("<h1>Hello ${String(req.query.name)"));
+        assert!(changed.contains("replace(/&/g, '&amp;')"));
+        assert!(changed.contains("replace(/'/g, '&#39;')"));
+        assert!(changed.contains("</h1>"));
+    }
+
+    #[test]
+    fn html_text_operator_declines_non_html_and_ambiguous_contexts() {
+        let mut finding = finding(1);
+        finding.class = VulnClass::Xss;
+        finding.source.expr = "req.query.name".to_owned();
+        finding.sink.api = "res.send".to_owned();
+        let recipe = typed_recipe("xss", "send", FixOperator::EscapeHtmlTextExpression);
+        for source in [
+            "res.send(`<a href=\"${req.query.name}\">profile</a>`)\n",
+            "res.send(`<script>show(${req.query.name})</script>`)\n",
+            "res.send(`<style>.x{color:${req.query.name}}</style>`)\n",
+            "res.send(`<!-- ${req.query.name} -->`)\n",
+            "res.send(`<p>${req.query.name} ${req.query.name}</p>`)\n",
+            "res.send(`<p>${String(req.query.name)}</p>`)\n",
+        ] {
+            assert!(
+                materialize_fix(&finding, source, &recipe).is_none(),
+                "unsafe or ambiguous context was edited: {source}"
+            );
+        }
+        finding.sink.api = "location.href".to_owned();
+        assert!(materialize_fix(&finding, "location.href = req.query.name\n", &recipe,).is_none());
     }
 
     #[test]

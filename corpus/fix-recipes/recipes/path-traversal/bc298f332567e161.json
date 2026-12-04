@@ -1,0 +1,59 @@
+{
+  "after": "",
+  "applicability": {
+    "class": "path-traversal",
+    "flow_shape": "literal-root-to-linked-nested-read",
+    "sink_family": "node-filesystem-read",
+    "source_shape": "direct-http-path-member"
+  },
+  "before": "",
+  "class": "path-traversal",
+  "first_try": 0,
+  "gates": {
+    "holdout_passed": false,
+    "negative_fixtures": 2,
+    "peer_reviewed": true,
+    "positive_fixtures": 1
+  },
+  "id": "bc298f332567e161",
+  "introduces": [
+    "realpathSync",
+    "relative",
+    "isAbsolute"
+  ],
+  "kind": "fix",
+  "maturity": "candidate",
+  "note": "For a Node filesystem read that preserves nested paths, capture a literal or intrinsic serving root from one unambiguous path call or literal-root template, redirect lexical and canonical escapes to a nonexistent in-root target through the original sink, and preserve the sink's asynchronous error channel. Require a direct HTTP path member and a structurally linked flow to the read sink. Reuse exact path and fs namespace bindings or introduce isolated ones, then prove legitimate nested access remains available.",
+  "offered": 0,
+  "operator": "constrain-path-to-canonical-root",
+  "preconditions": [
+    "blocked-path-preserves-original-sink-error-channel",
+    "exact-path-and-fs-namespaces-present-or-injectable",
+    "existing-read-target",
+    "literal-or-intrinsic-root",
+    "one-unambiguous-path-call-or-literal-root-template",
+    "source-flow-structurally-linked-to-read-sink"
+  ],
+  "proof": [
+    "source-parses",
+    "original-exploit-reproduces",
+    "exact-exploit-blocked",
+    "benign-control-preserved",
+    "vulnerable-control-restored",
+    "candidate-reapplied-and-blocked",
+    "source-parses-builds-and-tests-when-available"
+  ],
+  "proven": 0,
+  "schema_version": 2,
+  "sink": "",
+  "stats": {
+    "attempted": 2,
+    "duration_ms": 25404,
+    "fix_proven": 1,
+    "independent_shapes": 1,
+    "matched": 0,
+    "materialized": 1,
+    "regressions": 0,
+    "timed_out": 0
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "after": "",
+  "applicability": {
+    "class": "xss",
+    "flow_shape": "unique-request-context-html-response-single-scalar-interpolation-text",
+    "sink_family": "html",
+    "source_shape": "tainted-http-context-expression-in-response-html-template"
+  },
+  "before": "",
+  "class": "xss",
+  "first_try": 0,
+  "gates": {
+    "holdout_passed": false,
+    "negative_fixtures": 5,
+    "peer_reviewed": true,
+    "positive_fixtures": 1
+  },
+  "id": "80522f4d7c673af6",
+  "introduces": [
+    "String",
+    "replace"
+  ],
+  "kind": "fix",
+  "maturity": "candidate",
+  "note": "Encode one tainted HTTP scalar only in a literal HTML text position of the same request context's response html method. A traced assignment may preserve only a scalar fallback chain: additional identifiers must be proven request values and literals must contain no HTML-sensitive characters. Require the template as the complete first argument. Decline calls, sanitizers, trusted markup, DOM receivers, extra interpolations, JavaScript escapes, nested templates, attributes, scripts, styles, comments, raw-text elements, and ambiguous or encoded contexts. The browser proof sandwich must prove exploit closure and preserved visible text.",
+  "offered": 0,
+  "operator": "escape-html-text-expression",
+  "preconditions": [
+    "request-context-html-response-method",
+    "single-template-interpolation",
+    "unique-source-or-traced-template-occurrence",
+    "traced-expression-is-request-scalar-or-safe-literal-fallback-chain",
+    "whole-template-html-text-context",
+    "no-script-style-comment-attribute-or-raw-text-context",
+    "literal-static-html-without-javascript-escapes"
+  ],
+  "proof": [
+    "source-parses",
+    "original-exploit-reproduces",
+    "exact-exploit-blocked",
+    "benign-control-preserved",
+    "vulnerable-control-restored",
+    "candidate-reapplied-and-blocked",
+    "source-parses-builds-and-tests-when-available"
+  ],
+  "proven": 0,
+  "schema_version": 2,
+  "sink": "html",
+  "stats": {
+    "attempted": 5,
+    "duration_ms": 216284,
+    "fix_proven": 1,
+    "independent_shapes": 1,
+    "matched": 0,
+    "materialized": 1,
+    "regressions": 0,
+    "timed_out": 0
+  }
+}

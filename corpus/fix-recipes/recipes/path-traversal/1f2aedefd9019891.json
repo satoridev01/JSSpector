@@ -1,0 +1,57 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "1f2aedefd9019891",
+  "class": "path-traversal",
+  "sink": "createWriteStream",
+  "introduces": [
+    "Error",
+    "String",
+    "includes",
+    "isAbsolute",
+    "relative",
+    "replace",
+    "resolve",
+    "startsWith"
+  ],
+  "note": "For an uploaded archive, capture the literal extraction root and entry-name expression from the current write sink, normalize separators, resolve the candidate below that root, and reject NUL, absolute, or parent-relative escapes before opening the validated target. Prove the exact ZIP Slip is blocked and an ordinary archive entry is still extracted.",
+  "operator": "constrain-archive-entry-to-canonical-root",
+  "maturity": "candidate",
+  "gates": {
+    "peer_reviewed": true,
+    "positive_fixtures": 1,
+    "negative_fixtures": 1,
+    "holdout_passed": false
+  },
+  "stats": {
+    "matched": 1,
+    "attempted": 1,
+    "materialized": 1,
+    "fix_proven": 1,
+    "independent_shapes": 1
+  },
+  "applicability": {
+    "class": "path-traversal",
+    "sink_family": "createWriteStream",
+    "source_shape": "archive-entry-name",
+    "flow_shape": "archive-write-below-literal-root"
+  },
+  "preconditions": [
+    "archive-source",
+    "path-namespace-present",
+    "literal-extraction-root",
+    "unique-write-target"
+  ],
+  "proof": [
+    "source-parses",
+    "original-exploit-reproduces",
+    "exact-exploit-blocked",
+    "benign-control-preserved",
+    "vulnerable-control-restored"
+  ],
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 0,
+  "first_try": 0
+}

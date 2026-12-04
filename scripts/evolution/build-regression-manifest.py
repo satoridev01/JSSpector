@@ -11,6 +11,7 @@ their already-pinned current-engine evidence without converting private PoCs int
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -32,6 +33,54 @@ PRUNE = {
     "scanner-generations",
     "target-evidence",
 }
+
+
+def repository_partition(repository: str, seed: str, holdout_percent: int) -> str:
+    """Partition by repository so findings from one project can never leak across the split."""
+    if not 1 <= holdout_percent <= 99:
+        raise ValueError("holdout_percent must be between 1 and 99")
+    digest = hashlib.sha256(f"{seed}\0{repository.casefold()}".encode()).digest()
+    return "holdout" if int.from_bytes(digest[:8], "big") % 100 < holdout_percent else "train"
+
+
+def labelled_case(case: dict[str, Any], seed: str, holdout_percent: int) -> dict[str, Any]:
+    result = dict(case)
+    outcome = str(result.get("expected_outcome", "unknown")).casefold()
+    result["label"] = "positive" if outcome == "verified" else (
+        "negative" if outcome in {"false_positive", "not-reproduced", "rejected"} else "unknown"
+    )
+    result["partition"] = repository_partition(
+        str(result["repository"]), seed, holdout_percent
+    )
+    return result
+
+
+def external_negative_cases(path: Path | None) -> list[dict[str, Any]]:
+    """Load reviewed near-misses/false positives without copying them into public recipes."""
+    if path is None:
+        return []
+    value = json.loads(path.read_text(encoding="utf-8"))
+    cases = value.get("cases") if isinstance(value, dict) else value
+    if not isinstance(cases, list):
+        raise ValueError("negative case input must be a list or an object containing cases")
+    accepted: list[dict[str, Any]] = []
+    for number, raw in enumerate(cases, 1):
+        if not isinstance(raw, dict):
+            raise ValueError(f"negative case {number} must be an object")
+        case = dict(raw)
+        if not all(isinstance(case.get(key), str) and case[key] for key in ("repository", "revision")):
+            raise ValueError(f"negative case {number} requires repository and revision")
+        if not isinstance(case.get("finding_id") or case.get("scanner_fingerprint"), str):
+            raise ValueError(f"negative case {number} requires finding_id or scanner_fingerprint")
+        outcome = str(case.get("expected_outcome", "false_positive")).casefold()
+        if outcome not in {"false_positive", "not-reproduced", "rejected"}:
+            raise ValueError(f"negative case {number} has positive/unknown outcome {outcome}")
+        case["expected_outcome"] = outcome
+        case.setdefault("expected_exploitability", "not-exploitable")
+        case.setdefault("expected_fix", False)
+        case.setdefault("revision_source", "reviewed-negative-fixture")
+        accepted.append(case)
+    return accepted
 
 
 def command_json(argv: list[str], *, env: dict[str, str] | None = None) -> Any:
@@ -322,6 +371,13 @@ def main() -> int:
             "cases; they are reverified and never become recipes directly"
         ),
     )
+    parser.add_argument(
+        "--negative-cases",
+        type=Path,
+        help="reviewed false positives and near-misses kept as private negative fixtures",
+    )
+    parser.add_argument("--partition-seed", default="jsspector-recipe-v2")
+    parser.add_argument("--holdout-percent", type=int, default=25)
     args = parser.parse_args()
 
     if not shutil.which("satori-v2"):
@@ -394,12 +450,38 @@ def main() -> int:
             case for case in online_cases if case["finding_id"] not in existing
         )
 
-    cases.sort(key=lambda case: (case["repository"].lower(), case["finding_id"]))
+    negatives = external_negative_cases(args.negative_cases)
+    existing_identities = {
+        (case["repository"].casefold(), str(case.get("finding_id") or case.get("scanner_fingerprint")))
+        for case in cases
+    }
+    cases.extend(
+        case
+        for case in negatives
+        if (
+            case["repository"].casefold(),
+            str(case.get("finding_id") or case.get("scanner_fingerprint")),
+        )
+        not in existing_identities
+    )
+
+    cases = [
+        labelled_case(case, args.partition_seed, args.holdout_percent) for case in cases
+    ]
+
+    cases.sort(
+        key=lambda case: (
+            case["repository"].lower(),
+            str(case.get("finding_id") or case.get("scanner_fingerprint") or ""),
+        )
+    )
     manifest = {
         "schema_version": 2,
         "generated_at": datetime.now(timezone.utc).isoformat(),
         "source_organization": str(args.organization) if args.organization else None,
         "includes_verified_research": args.include_verified_research,
+        "partition_seed": args.partition_seed,
+        "holdout_percent": args.holdout_percent,
         "repositories": len({case["repository"] for case in cases}),
         "positive_repositories": len(
             {
@@ -408,13 +490,19 @@ def main() -> int:
                 if case["expected_outcome"] == "verified"
             }
         ),
+        "negative_repositories": len(
+            {case["repository"] for case in cases if case["label"] == "negative"}
+        ),
         "cases": cases,
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     grouped: dict[tuple[str, str], set[str]] = {}
     for case in cases:
-        if case["expected_outcome"] != "verified":
+        # Keep the legacy self-heal target list positive-only: that runner expects every named
+        # fingerprint to verify. Negative cases remain in the private manifest for the A/B and
+        # promotion harness, where their expected rejection is explicit.
+        if case.get("label") != "positive":
             continue
         key = (case["repository"], case["revision"])
         grouped.setdefault(key, set())
@@ -456,6 +544,8 @@ def main() -> int:
                         "file": case.get("file"),
                         "class": case.get("class"),
                         "title": case.get("title"),
+                        "label": case.get("label"),
+                        "partition": case.get("partition"),
                     }
                     for case in cases
                     if case["repository"] == repository
@@ -471,7 +561,8 @@ def main() -> int:
     args.index_output.write_text(json.dumps(index, indent=2, sort_keys=True) + "\n")
     print(
         f"wrote {len(cases)} cases across {manifest['repositories']} repositories "
-        f"({manifest['positive_repositories']} positive; {len(targets)} replayable targets; "
+        f"({manifest['positive_repositories']} positive, {manifest['negative_repositories']} "
+        f"negative; {len(targets)} replayable targets; "
         f"{len(grouped) - len(replayable)} missing fingerprints) "
         f"to {args.output}"
     )

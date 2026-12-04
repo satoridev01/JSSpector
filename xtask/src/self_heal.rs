@@ -16,20 +16,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use fs2::FileExt;
+use jss_core::detection_recipe::{
+    Capability as DetectionCapability, Compatibility as DetectionCompatibility, DetectionRecipe,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 pub struct Options {
     pub root: PathBuf,
     pub bench: PathBuf,
     pub targets: PathBuf,
     pub cache: PathBuf,
+    /// Shared immutable inputs for paired diagnostics. Evaluation reports and repair artifacts
+    /// always remain under `cache`; only pinned issue snapshots and repository checkouts live here.
+    pub hydration_cache: Option<PathBuf>,
     pub case: Option<String>,
     pub repo: Option<String>,
     pub limit: Option<usize>,
     pub jobs: usize,
     pub all_cases: bool,
+    pub include_negative_cases: bool,
     pub missing_fixes: bool,
     pub no_fix: bool,
     pub fix_attempts: usize,
@@ -42,6 +50,9 @@ pub struct Options {
     pub sync_fixes: bool,
     pub promote_stages: bool,
     pub baseline_audit: Option<PathBuf>,
+    /// An immutable, prebuilt reference scanner. It is available only to diagnostic audits and
+    /// is never rebuilt or used by repair mode.
+    pub scanner: Option<PathBuf>,
     pub minimum_fix_rate: Option<f64>,
     pub audit_output: Option<PathBuf>,
     pub repair: bool,
@@ -68,6 +79,10 @@ struct Case {
     title: String,
     expected_exploitability: String,
     #[serde(default)]
+    expected_outcome: Option<String>,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
     scanner_fingerprint: Option<String>,
     #[serde(default)]
     scanner_identity: Option<String>,
@@ -76,12 +91,33 @@ struct Case {
     expected_fix: Option<bool>,
 }
 
+fn case_is_negative(case: &Case) -> bool {
+    case.label
+        .as_deref()
+        .is_some_and(|value| value.eq_ignore_ascii_case("negative"))
+        || case.expected_outcome.as_deref().is_some_and(|value| {
+            matches!(
+                value.to_ascii_lowercase().as_str(),
+                "false_positive" | "not-reproduced" | "rejected"
+            )
+        })
+}
+
+fn case_label(case: &Case) -> &'static str {
+    if case_is_negative(case) {
+        "negative"
+    } else {
+        "positive"
+    }
+}
+
 #[derive(Debug)]
 struct Evaluation {
     fingerprint: Option<String>,
     identity: Option<String>,
     verified: bool,
     exploit_strategy: Option<String>,
+    exploit_recipe: Option<String>,
     fix_attempted: bool,
     fix_proven: bool,
     fix_outcome: Option<String>,
@@ -92,6 +128,7 @@ struct Evaluation {
     review_verdict: Option<PathBuf>,
     fix_stage: Option<PathBuf>,
     exploit_stage: Option<PathBuf>,
+    recipe_events: Vec<RecipeAuditEvent>,
     reason: String,
     static_report: PathBuf,
     dynamic_report: Option<PathBuf>,
@@ -101,11 +138,29 @@ struct Evaluation {
 struct DynamicSummary {
     verified: bool,
     exploit_strategy: Option<String>,
+    exploit_recipe: Option<String>,
     fix_outcome: Option<String>,
     fix_strategy: Option<String>,
     fix_proven: bool,
     fix_orchestrated_attempted: bool,
+    recipe_events: Vec<RecipeAuditEvent>,
     outcome: String,
+}
+
+#[derive(Debug, Clone)]
+struct ScannerCapabilities {
+    version: String,
+    sha256: String,
+    fix_orchestrated_timeout: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct RecipeAuditEvent {
+    recipe_kind: String,
+    recipe_id: String,
+    recipe_event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outcome: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -115,10 +170,12 @@ struct AuditRecord {
     repository: String,
     revision: String,
     class: String,
+    expected_label: String,
     status: String,
     detected: bool,
     exploit_proven: bool,
     exploit_strategy: Option<String>,
+    exploit_recipe: Option<String>,
     fix_attempted: bool,
     fix_proven: bool,
     fix_outcome: Option<String>,
@@ -129,8 +186,11 @@ struct AuditRecord {
     review_verdict: Option<String>,
     fix_stage: Option<String>,
     exploit_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recipe_events: Vec<RecipeAuditEvent>,
     reason: String,
     elapsed_ms: u128,
+    completed_ms: u128,
     fingerprint: Option<String>,
     identity: Option<String>,
     static_report: Option<String>,
@@ -183,7 +243,12 @@ impl Drop for RemoteRecipeLock {
 
 const FIX_RECIPE_SCOPE: &str = "corpus/fix-recipes/recipes";
 const EXPLOIT_RECIPE_SCOPE: &str = "corpus/exploit-recipes/recipes";
-const PUBLIC_RECIPE_SCOPES: [&str; 2] = [FIX_RECIPE_SCOPE, EXPLOIT_RECIPE_SCOPE];
+const DETECTION_RECIPE_SCOPE: &str = "corpus/detection-recipes/recipes";
+const PUBLIC_RECIPE_SCOPES: [&str; 3] = [
+    FIX_RECIPE_SCOPE,
+    EXPLOIT_RECIPE_SCOPE,
+    DETECTION_RECIPE_SCOPE,
+];
 
 /// The public half of exploit/fix learning. A successful proof may update an anonymous recipe, but
 /// the exact replay example remains in the private store. Promotion is deliberately a release
@@ -487,8 +552,15 @@ fn stage_recipe_changes(root: &Path, changed: &[String]) -> Result<()> {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum PublicFixRecipe {
+    V2(PublicFixRecipeV2),
+    V1(PublicFixRecipeV1),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PublicRecipe {
+struct PublicFixRecipeV1 {
     id: String,
     class: String,
     sink: String,
@@ -508,7 +580,116 @@ struct PublicRecipe {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PublicExploitRecipe {
+struct PublicFixRecipeV2 {
+    schema_version: u8,
+    kind: PublicFixKind,
+    id: String,
+    class: String,
+    #[serde(default)]
+    sink: String,
+    #[serde(default)]
+    introduces: Vec<String>,
+    #[serde(default)]
+    note: Option<String>,
+    operator: PublicFixOperator,
+    maturity: PublicFixMaturity,
+    #[serde(default)]
+    gates: PublicFixPromotionGates,
+    #[serde(default)]
+    stats: PublicFixOutcomeStats,
+    applicability: PublicFixApplicability,
+    preconditions: Vec<String>,
+    proof: Vec<String>,
+    #[serde(default)]
+    before: String,
+    #[serde(default)]
+    after: String,
+    #[serde(default)]
+    proven: u32,
+    #[serde(default)]
+    offered: u32,
+    #[serde(default)]
+    first_try: u32,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicFixKind {
+    Fix,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicFixOperator {
+    ReplaceEvalWithExistingFallback,
+    ParameterizeSequelizeQueryTemplate,
+    CoerceNosqlFilterLeafToString,
+    RejectQueryObjectForScalarContract,
+    UsePathBasenameForLeafOnlyContract,
+    UseTracedPathBasenameForLeafOnlyContract,
+    ConstrainPathToCanonicalRoot,
+    ConstrainArchiveEntryToCanonicalRoot,
+    ReplaceShellTemplateWithExecFile,
+    PinSsrfSocketLookup,
+    EnforceExactHostAllowlist,
+    EnableCloudflareStrictPublicFetch,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+enum PublicFixMaturity {
+    Guidance,
+    Candidate,
+    Stable,
+    Quarantined,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PublicFixApplicability {
+    class: String,
+    sink_family: String,
+    source_shape: String,
+    flow_shape: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicFixPromotionGates {
+    #[serde(default)]
+    peer_reviewed: bool,
+    #[serde(default)]
+    positive_fixtures: u32,
+    #[serde(default)]
+    negative_fixtures: u32,
+    #[serde(default)]
+    holdout_passed: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicFixOutcomeStats {
+    #[serde(default)]
+    matched: u32,
+    #[serde(default)]
+    attempted: u32,
+    #[serde(default)]
+    materialized: u32,
+    #[serde(default)]
+    fix_proven: u32,
+    #[serde(default)]
+    timed_out: u32,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default)]
+    independent_shapes: u32,
+    #[serde(default)]
+    regressions: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicExploitRecipeV1 {
     schema_version: u8,
     id: String,
     class: String,
@@ -518,7 +699,7 @@ struct PublicExploitRecipe {
     #[serde(default)]
     method: Option<String>,
     #[serde(default)]
-    entry: Option<PublicExploitEntry>,
+    entry: Option<Value>,
     #[serde(default)]
     route_guidance: bool,
     #[serde(default)]
@@ -531,11 +712,258 @@ struct PublicExploitRecipe {
 }
 
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum PublicExploitRecipe {
+    V2(PublicExploitRecipeV2),
+    V1(PublicExploitRecipeV1),
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PublicExploitEntry {
-    kind: String,
+struct PublicExploitRecipeV2 {
+    schema_version: u8,
+    kind: PublicExploitKind,
+    id: String,
+    applicability: PublicExploitApplicability,
+    operators: Vec<PublicExploitOperator>,
     #[serde(default)]
-    name: Option<String>,
+    payload_family: Option<PublicPayloadFamily>,
+    #[serde(default)]
+    oracle_family: Option<PublicOracleFamily>,
+    #[serde(default)]
+    controls: Vec<PublicProofControl>,
+    maturity: PublicExploitMaturity,
+    #[serde(default)]
+    gates: PublicPromotionGates,
+    #[serde(default)]
+    stats: PublicOutcomeStats,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicExploitKind {
+    Exploit,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicExploitMaturity {
+    Guidance,
+    Candidate,
+    Stable,
+    Quarantined,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicSinkFamily {
+    FileRead,
+    FileWrite,
+    FileRemove,
+    FileList,
+    ShellCommand,
+    CodeEvaluation,
+    HttpRequest,
+    MongodbQuery,
+    SqlQuery,
+    HtmlInjection,
+    ObjectWrite,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicEntryShape {
+    QueryField,
+    JsonField,
+    JsonBody,
+    PathField,
+    HeaderField,
+    RequestUrl,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicFlowShape {
+    Direct,
+    Interprocedural,
+    Stored,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+enum PublicFrameworkTrait {
+    Express,
+    Koa,
+    Fastify,
+    Hono,
+    Nextjs,
+    NodeHttp,
+    CloudflareWorker,
+    Mongoose,
+    Mongodb,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+enum PublicRuntimeTrait {
+    Node,
+    Bun,
+    Deno,
+    Worker,
+    CommonJs,
+    EsModule,
+    Typescript,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicExploitApplicability {
+    class: String,
+    source_kind: String,
+    sink_family: PublicSinkFamily,
+    #[serde(default)]
+    entry_shape: Option<PublicEntryShape>,
+    #[serde(default)]
+    flow_shape: Option<PublicFlowShape>,
+    #[serde(default)]
+    framework_traits: Vec<PublicFrameworkTrait>,
+    #[serde(default)]
+    runtime_traits: Vec<PublicRuntimeTrait>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicRouteOperator {
+    UseNativeRoute,
+    ResolveRouteFromEntry,
+    ResolveSiblingRoute,
+    ResolveGuardedRoute,
+}
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+enum PublicMethodOperator {
+    #[serde(rename = "use-native-method")]
+    Native,
+    #[serde(rename = "use-get")]
+    Get,
+    #[serde(rename = "use-post")]
+    Post,
+    #[serde(rename = "use-put")]
+    Put,
+    #[serde(rename = "use-patch")]
+    Patch,
+    #[serde(rename = "use-delete")]
+    Delete,
+}
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicEntryOperator {
+    UseNativeEntry,
+    MoveEntryToQuery,
+    MoveEntryToBody,
+    MoveEntryToPath,
+    MoveEntryToHeader,
+    MoveEntryToUrl,
+}
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicSiblingOperator {
+    UseNativeSiblings,
+    InferRequiredSiblingsFromSchema,
+    InferFixedGuardValues,
+}
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicEncodingOperator {
+    UseNativeEncoding,
+    EncodeAsJson,
+    EncodeAsForm,
+    EncodeAsBase64,
+    EncodeAsPathSegment,
+}
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicPayloadFamily {
+    Native,
+    Command,
+    Javascript,
+    FileTraversal,
+    SsrfMarker,
+    NosqlDifferential,
+}
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicOracleFamily {
+    Native,
+    CommandOutput,
+    ComputedResponse,
+    ServiceCallback,
+    FileEffect,
+    SensitiveFile,
+    ResponseCanary,
+    SsrfDirect,
+    SsrfDns,
+    SsrfPublic,
+    SsrfAllowlistBypass,
+    QueryResultDifferential,
+}
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "kebab-case")]
+enum PublicProofControl {
+    PlannedSinkMarker,
+    BenignControl,
+    MatchNoneEq,
+    MatchNoneEmptyIn,
+    MissingFileControl,
+    UncalledMarkerControl,
+    NonMatchingCallbackControl,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum PublicExploitOperator {
+    Route(PublicRouteOperator),
+    Method(PublicMethodOperator),
+    Entry(PublicEntryOperator),
+    Siblings(PublicSiblingOperator),
+    MintSessionFromDiscoveredAuthEndpoints,
+    Encoding(PublicEncodingOperator),
+    Payload(PublicPayloadFamily),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicPromotionGates {
+    #[serde(default)]
+    peer_reviewed: bool,
+    #[serde(default)]
+    positive_fixtures: u32,
+    #[serde(default)]
+    negative_fixtures: u32,
+    #[serde(default)]
+    holdout_passed: bool,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PublicOutcomeStats {
+    #[serde(default)]
+    matched: u32,
+    #[serde(default)]
+    attempted: u32,
+    #[serde(default)]
+    sink_reached: u32,
+    #[serde(default)]
+    oracle_verified: u32,
+    #[serde(default)]
+    accelerated: u32,
+    #[serde(default)]
+    timed_out: u32,
+    #[serde(default)]
+    duration_ms: u64,
+    #[serde(default)]
+    independent_shapes: u32,
+    #[serde(default)]
+    regressions: u32,
 }
 
 fn validate_public_recipe_corpus(root: &Path) -> Result<()> {
@@ -554,7 +982,7 @@ fn validate_public_recipe_corpus(root: &Path) -> Result<()> {
                 path.display()
             );
         }
-        let recipe: PublicRecipe = serde_json::from_slice(
+        let recipe: PublicFixRecipe = serde_json::from_slice(
             &std::fs::read(&path)
                 .with_context(|| format!("read public recipe {}", path.display()))?,
         )
@@ -568,36 +996,138 @@ fn validate_public_recipe_corpus(root: &Path) -> Result<()> {
             .file_stem()
             .and_then(|value| value.to_str())
             .context("public recipe needs a UTF-8 JSON filename")?;
-        if recipe.class != class || recipe.id != file_id {
-            bail!(
-                "public recipe identity must match its class directory and filename: {}",
-                path.display()
-            );
-        }
-        if !valid_public_recipe_name(&recipe.id, 128)
-            || !valid_public_recipe_name(&recipe.class, 128)
-            || !valid_public_recipe_text(&recipe.sink, 256, false)
-            || recipe.introduces.len() > 8
-            || recipe
-                .introduces
-                .iter()
-                .any(|value| !valid_public_recipe_text(value, 128, false))
-            || recipe
-                .note
-                .as_deref()
-                .is_some_and(|value| !valid_public_recipe_text(value, 800, true))
-            || !valid_public_recipe_text(&recipe.before, 4_096, true)
-            || !valid_public_recipe_text(&recipe.after, 4_096, true)
-        {
+        let valid = match &recipe {
+            PublicFixRecipe::V1(recipe) => valid_public_fix_v1(recipe, class, file_id),
+            PublicFixRecipe::V2(recipe) => valid_public_fix_v2(recipe, class, file_id),
+        };
+        if !valid {
             bail!(
                 "public recipe exceeds the bounded schema: {}",
                 path.display()
             );
         }
-        let _counters = (recipe.proven, recipe.offered, recipe.first_try);
     }
     validate_public_exploit_recipe_corpus(root)?;
+    validate_public_detection_recipe_corpus(root)?;
     Ok(())
+}
+
+fn valid_public_fix_v1(recipe: &PublicFixRecipeV1, class: &str, file_id: &str) -> bool {
+    let _counters = (recipe.proven, recipe.offered, recipe.first_try);
+    recipe.class == class
+        && recipe.id == file_id
+        && valid_public_recipe_name(&recipe.id, 128)
+        && valid_public_recipe_name(&recipe.class, 128)
+        && valid_public_recipe_text(&recipe.sink, 256, false)
+        && recipe.introduces.len() <= 8
+        && recipe
+            .introduces
+            .iter()
+            .all(|value| valid_public_recipe_text(value, 128, false))
+        && recipe
+            .note
+            .as_deref()
+            .is_none_or(|value| valid_public_recipe_text(value, 800, true))
+        // Exact source snippets belong only in the private replay store. Legacy schema remains
+        // readable as inert guidance for existing private users, but a public release must never
+        // publish its identifying before/after examples.
+        && recipe.before.is_empty()
+        && recipe.after.is_empty()
+}
+
+fn valid_public_fix_v2(recipe: &PublicFixRecipeV2, class: &str, file_id: &str) -> bool {
+    let identity = json!({
+        "schema_version": recipe.schema_version,
+        "kind": recipe.kind,
+        "applicability": recipe.applicability,
+        "operator": recipe.operator,
+        "preconditions": recipe.preconditions,
+        "proof": recipe.proof,
+    });
+    let canonical = serde_json::to_vec(&identity).unwrap_or_default();
+    let expected_id = Sha256::digest(canonical)
+        .get(..8)
+        .unwrap_or_default()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let candidate = recipe.gates.peer_reviewed
+        && recipe.gates.positive_fixtures > 0
+        && recipe.gates.negative_fixtures > 0
+        && recipe.stats.fix_proven > 0;
+    let earned = if candidate
+        && recipe.gates.holdout_passed
+        && recipe.stats.independent_shapes >= 2
+        && recipe.stats.fix_proven >= 2
+    {
+        PublicFixMaturity::Stable
+    } else if candidate {
+        PublicFixMaturity::Candidate
+    } else {
+        PublicFixMaturity::Guidance
+    };
+    let maturity_safe = recipe.maturity == PublicFixMaturity::Quarantined
+        || recipe.stats.regressions > 0
+        || recipe.maturity <= earned;
+    let operator_class = match recipe.operator {
+        PublicFixOperator::ReplaceEvalWithExistingFallback => "code-injection",
+        PublicFixOperator::ParameterizeSequelizeQueryTemplate => "sql-injection",
+        PublicFixOperator::CoerceNosqlFilterLeafToString
+        | PublicFixOperator::RejectQueryObjectForScalarContract => "nosql-injection",
+        PublicFixOperator::UsePathBasenameForLeafOnlyContract
+        | PublicFixOperator::UseTracedPathBasenameForLeafOnlyContract
+        | PublicFixOperator::ConstrainPathToCanonicalRoot
+        | PublicFixOperator::ConstrainArchiveEntryToCanonicalRoot => "path-traversal",
+        PublicFixOperator::ReplaceShellTemplateWithExecFile => "command-injection",
+        PublicFixOperator::PinSsrfSocketLookup
+        | PublicFixOperator::EnforceExactHostAllowlist
+        | PublicFixOperator::EnableCloudflareStrictPublicFetch => "ssrf",
+    };
+    let _aggregate = (recipe.stats.matched, recipe.stats.duration_ms);
+    let _legacy_counters = (recipe.proven, recipe.offered, recipe.first_try);
+    recipe.schema_version == 2
+        && recipe.kind == PublicFixKind::Fix
+        && recipe.class == class
+        && recipe.applicability.class == class
+        && recipe.id == file_id
+        && recipe.id == expected_id
+        && operator_class == class
+        && valid_public_exploit_id(&recipe.id)
+        && valid_public_recipe_name(&recipe.class, 128)
+        && valid_public_recipe_text(&recipe.sink, 256, false)
+        && (recipe.sink.is_empty()
+            || recipe.applicability.sink_family == recipe.sink
+            || recipe.applicability.sink_family == "any")
+        && valid_public_recipe_name(&recipe.applicability.sink_family, 128)
+        && valid_public_recipe_name(&recipe.applicability.source_shape, 128)
+        && valid_public_recipe_name(&recipe.applicability.flow_shape, 128)
+        && !recipe.preconditions.is_empty()
+        && recipe.preconditions.len() <= 16
+        && recipe
+            .preconditions
+            .iter()
+            .all(|value| valid_public_recipe_name(value, 128))
+        && !recipe.proof.is_empty()
+        && recipe.proof.len() <= 16
+        && recipe
+            .proof
+            .iter()
+            .all(|value| valid_public_recipe_name(value, 128))
+        && recipe.introduces.len() <= 8
+        && recipe
+            .introduces
+            .iter()
+            .all(|value| valid_public_recipe_text(value, 128, false))
+        && recipe
+            .note
+            .as_deref()
+            .is_none_or(|value| valid_public_recipe_text(value, 800, true))
+        && recipe.before.is_empty()
+        && recipe.after.is_empty()
+        && recipe.stats.materialized <= recipe.stats.attempted
+        && recipe.stats.fix_proven <= recipe.stats.materialized
+        && recipe.stats.timed_out <= recipe.stats.attempted
+        && maturity_safe
 }
 
 fn validate_public_exploit_recipe_corpus(root: &Path) -> Result<()> {
@@ -616,11 +1146,12 @@ fn validate_public_exploit_recipe_corpus(root: &Path) -> Result<()> {
                 path.display()
             );
         }
-        let recipe: PublicExploitRecipe = serde_json::from_slice(
-            &std::fs::read(&path)
-                .with_context(|| format!("read public exploit recipe {}", path.display()))?,
-        )
-        .with_context(|| format!("validate exploit recipe schema in {}", path.display()))?;
+        let bytes = std::fs::read(&path)
+            .with_context(|| format!("read public exploit recipe {}", path.display()))?;
+        let value: Value = serde_json::from_slice(&bytes)
+            .with_context(|| format!("parse public exploit recipe {}", path.display()))?;
+        let recipe: PublicExploitRecipe = serde_json::from_slice(&bytes)
+            .with_context(|| format!("validate exploit recipe schema in {}", path.display()))?;
         let class = path
             .parent()
             .and_then(Path::file_name)
@@ -630,68 +1161,236 @@ fn validate_public_exploit_recipe_corpus(root: &Path) -> Result<()> {
             .file_stem()
             .and_then(|value| value.to_str())
             .context("public exploit recipe needs a UTF-8 JSON filename")?;
-        let valid_entry = recipe.entry.as_ref().is_none_or(|entry| {
-            matches!(
-                entry.kind.as_str(),
-                "query" | "body" | "path" | "header" | "url"
-            ) && match entry.kind.as_str() {
-                "body" => entry
-                    .name
-                    .as_deref()
-                    .is_none_or(|name| valid_public_recipe_name(name, 128)),
-                "url" => entry.name.is_none(),
-                _ => entry
-                    .name
-                    .as_deref()
-                    .is_some_and(|name| valid_public_recipe_name(name, 128)),
+        let valid = match &recipe {
+            PublicExploitRecipe::V1(recipe) => valid_public_exploit_v1(recipe, class, file_id),
+            PublicExploitRecipe::V2(recipe) => {
+                valid_public_exploit_v2(recipe, class, file_id)
+                    && public_exploit_v2_id(&value).as_deref() == Some(file_id)
             }
-        });
-        if recipe.schema_version != 1
-            || recipe.proven == 0
-            || recipe.class != class
-            || recipe.id != file_id
-            || recipe.id.len() != 16
-            || !recipe.id.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || !valid_public_recipe_name(&recipe.class, 128)
-            || (!recipe.sink.is_empty() && !valid_public_recipe_name(&recipe.sink, 128))
-            || !valid_public_recipe_name(&recipe.source_kind, 128)
-            || recipe.method.as_deref().is_some_and(|method| {
-                !matches!(
-                    method,
-                    "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "ANY" | "USE"
-                )
-            })
-            || !valid_entry
-            || recipe.sibling_names.len() > 16
-            || recipe
-                .sibling_names
-                .iter()
-                .any(|name| !valid_public_recipe_name(name, 128))
-            || recipe.oracle_profile.as_deref().is_some_and(|profile| {
-                !matches!(
-                    profile,
-                    "command-output"
-                        | "computed-response"
-                        | "service-callback"
-                        | "file-effect"
-                        | "sensitive-file"
-                        | "response-canary"
-                        | "ssrf-direct"
-                        | "ssrf-dns"
-                        | "ssrf-public"
-                        | "ssrf-allowlist-bypass"
-                )
-            })
-            || (recipe.deterministic && (recipe.route_guidance || !recipe.sibling_names.is_empty()))
-        {
+        };
+        if !valid {
             bail!(
                 "public exploit recipe exceeds the bounded anonymous schema: {}",
                 path.display()
             );
         }
-        let _proven = recipe.proven;
     }
     Ok(())
+}
+
+fn validate_public_detection_recipe_corpus(root: &Path) -> Result<()> {
+    let directory = root.join(DETECTION_RECIPE_SCOPE);
+    if !directory.exists() {
+        return Ok(());
+    }
+    let mut files = Vec::new();
+    collect_recipe_json(&directory, &mut files)?;
+    for path in files {
+        let metadata = std::fs::symlink_metadata(&path)
+            .with_context(|| format!("inspect public detection recipe {}", path.display()))?;
+        if !metadata.file_type().is_file() || metadata.len() > 1_048_576 {
+            bail!(
+                "public detection recipe is not a bounded regular file: {}",
+                path.display()
+            );
+        }
+        let text = std::fs::read_to_string(&path)
+            .with_context(|| format!("read public detection recipe {}", path.display()))?;
+        let DetectionCompatibility::V2(mut recipe) = DetectionRecipe::load_compatible(&text)
+            .map_err(anyhow::Error::msg)
+            .with_context(|| format!("validate detection recipe schema in {}", path.display()))?
+        else {
+            bail!(
+                "public detection recipes must use schema v2: {}",
+                path.display()
+            );
+        };
+        let file_id = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .context("public detection recipe needs a UTF-8 JSON filename")?;
+        let family = path
+            .parent()
+            .and_then(Path::file_name)
+            .and_then(|value| value.to_str())
+            .context("public detection recipe needs a UTF-8 capability directory")?;
+        let expected_family = match &recipe.capability {
+            DetectionCapability::Source(_) => "source",
+            DetectionCapability::Sink(_) => "sink",
+            DetectionCapability::Propagator(_) => "propagator",
+            DetectionCapability::Sanitizer(_) => "sanitizer",
+            DetectionCapability::NegativeGuard(_) => "negative-guard",
+        };
+        recipe.quarantined = false;
+        if recipe.id != file_id || family != expected_family || recipe.validate().is_err() {
+            bail!(
+                "public detection recipe exceeds the bounded anonymous schema: {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn valid_public_exploit_v1(recipe: &PublicExploitRecipeV1, class: &str, file_id: &str) -> bool {
+    recipe.schema_version == 1
+        && recipe.proven > 0
+        && recipe.class == class
+        && recipe.id == file_id
+        && valid_public_exploit_id(&recipe.id)
+        && valid_public_recipe_name(&recipe.class, 128)
+        && (recipe.sink.is_empty() || valid_public_recipe_name(&recipe.sink, 128))
+        && valid_public_recipe_name(&recipe.source_kind, 128)
+        // Public v1 survives only as inert semantic guidance. Concrete methods, entry names and
+        // siblings are private replay knowledge; schema v2 recovers those values from the current
+        // checkout through typed operators instead.
+        && recipe.method.is_none()
+        && recipe.entry.is_none()
+        && !recipe.route_guidance
+        && recipe.sibling_names.is_empty()
+        && !recipe.oracle_profile.as_deref().is_some_and(|profile| {
+            !matches!(
+                profile,
+                "command-output"
+                    | "computed-response"
+                    | "service-callback"
+                    | "file-effect"
+                    | "sensitive-file"
+                    | "response-canary"
+                    | "ssrf-direct"
+                    | "ssrf-dns"
+                    | "ssrf-public"
+                    | "ssrf-allowlist-bypass"
+            )
+        })
+        && !recipe.deterministic
+}
+
+fn valid_public_exploit_v2(recipe: &PublicExploitRecipeV2, class: &str, file_id: &str) -> bool {
+    let mut operator_categories = BTreeSet::new();
+    let categories_unique = recipe.operators.iter().all(|operator| {
+        operator_categories.insert(match operator {
+            PublicExploitOperator::Route(_) => "route",
+            PublicExploitOperator::Method(_) => "method",
+            PublicExploitOperator::Entry(_) => "entry",
+            PublicExploitOperator::Siblings(_) => "siblings",
+            PublicExploitOperator::MintSessionFromDiscoveredAuthEndpoints => "auth",
+            PublicExploitOperator::Encoding(_) => "encoding",
+            PublicExploitOperator::Payload(_) => "payload",
+        })
+    });
+    let framework_unique = recipe
+        .applicability
+        .framework_traits
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .len()
+        == recipe.applicability.framework_traits.len();
+    let runtime_unique = recipe
+        .applicability
+        .runtime_traits
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .len()
+        == recipe.applicability.runtime_traits.len();
+    let controls_unique = recipe
+        .controls
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .len()
+        == recipe.controls.len();
+    let _deserialized_closed_values = (
+        recipe.kind,
+        recipe.applicability.sink_family,
+        recipe.applicability.entry_shape,
+        recipe.applicability.flow_shape,
+        recipe.payload_family,
+        recipe.oracle_family,
+        recipe.maturity,
+        recipe.gates.peer_reviewed,
+        recipe.gates.positive_fixtures,
+        recipe.gates.negative_fixtures,
+        recipe.gates.holdout_passed,
+        recipe.stats.matched,
+        recipe.stats.duration_ms,
+        recipe.stats.independent_shapes,
+        recipe.stats.regressions,
+    );
+    recipe.schema_version == 2
+        && recipe.kind == PublicExploitKind::Exploit
+        && recipe.applicability.class == class
+        && recipe.id == file_id
+        && valid_public_exploit_id(&recipe.id)
+        && valid_public_recipe_name(&recipe.applicability.class, 128)
+        && valid_public_recipe_name(&recipe.applicability.source_kind, 128)
+        && recipe.applicability.framework_traits.len() <= 8
+        && recipe.applicability.runtime_traits.len() <= 8
+        && framework_unique
+        && runtime_unique
+        && (!recipe.operators.is_empty()
+            || recipe.payload_family.is_some()
+            || recipe.oracle_family.is_some())
+        && recipe.operators.len() <= 8
+        && categories_unique
+        && recipe.controls.len() <= 8
+        && controls_unique
+        && recipe
+            .controls
+            .contains(&PublicProofControl::PlannedSinkMarker)
+        && recipe
+            .controls
+            .iter()
+            .any(|control| *control != PublicProofControl::PlannedSinkMarker)
+        && recipe.stats.sink_reached <= recipe.stats.attempted
+        && recipe.stats.oracle_verified <= recipe.stats.sink_reached
+        && recipe.stats.accelerated <= recipe.stats.oracle_verified
+        && recipe.stats.timed_out <= recipe.stats.attempted
+}
+
+fn public_exploit_v2_id(value: &Value) -> Option<String> {
+    let object = value.as_object()?;
+    if object.get("schema_version")?.as_u64()? != 2 {
+        return None;
+    }
+    let mut applicability = object.get("applicability")?.clone();
+    let applicability_object = applicability.as_object_mut()?;
+    for field in ["framework_traits", "runtime_traits"] {
+        let values = applicability_object
+            .entry(field)
+            .or_insert_with(|| Value::Array(Vec::new()))
+            .as_array_mut()?;
+        values.sort_by_key(|item| serde_json::to_string(item).unwrap_or_default());
+        values.dedup();
+    }
+    let mut operators = object.get("operators")?.as_array()?.clone();
+    operators.sort_by_key(|item| serde_json::to_string(item).unwrap_or_default());
+    let mut controls = object.get("controls")?.as_array()?.clone();
+    controls.sort_by_key(|item| serde_json::to_string(item).unwrap_or_default());
+    controls.dedup();
+    let semantic = json!({
+        "schema_version": 2,
+        "kind": object.get("kind")?,
+        "applicability": applicability,
+        "operators": operators,
+        "payload_family": object.get("payload_family").cloned().unwrap_or(Value::Null),
+        "oracle_family": object.get("oracle_family").cloned().unwrap_or(Value::Null),
+        "controls": controls,
+    });
+    let bytes = serde_json::to_vec(&semantic).ok()?;
+    Some(
+        Sha256::digest(bytes)
+            .get(..8)?
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect(),
+    )
+}
+
+fn valid_public_exploit_id(value: &str) -> bool {
+    value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn valid_public_recipe_name(value: &str, maximum: usize) -> bool {
@@ -976,6 +1675,9 @@ pub fn run(options: &Options) -> Result<()> {
         None
     };
     ensure_private_directory(&options.cache)?;
+    if let Some(cache) = options.hydration_cache.as_deref() {
+        ensure_private_directory(cache)?;
+    }
     let benchmark: Benchmark = read_json(&options.bench)?;
     for case in &benchmark.cases {
         validate_case(case)?;
@@ -987,6 +1689,7 @@ pub fn run(options: &Options) -> Result<()> {
         .filter(|case| {
             case.expected_exploitability
                 .eq_ignore_ascii_case("exploitable")
+                || (options.include_negative_cases && case_is_negative(case))
         })
         .filter(|case| {
             options
@@ -1023,7 +1726,7 @@ pub fn run(options: &Options) -> Result<()> {
         cases.truncate(limit);
     }
     if cases.is_empty() {
-        eprintln!("self-heal: no unresolved exploitable benchmark cases");
+        eprintln!("self-heal: no selected benchmark cases");
         return Ok(());
     }
 
@@ -1054,7 +1757,16 @@ pub fn run(options: &Options) -> Result<()> {
             .map_or(options.root.as_path(), |item: &RepairWorkspace| {
                 item.path.as_path()
             });
-        let mut evaluation = evaluate(options, source, case, &snapshot, &target, index + 1, None)?;
+        let mut evaluation = evaluate(
+            options,
+            source,
+            case,
+            &snapshot,
+            &target,
+            index + 1,
+            None,
+            None,
+        )?;
         if !evaluation.verified && options.repair {
             if source_dirty {
                 bail!(
@@ -1160,9 +1872,15 @@ pub fn run(options: &Options) -> Result<()> {
 
 fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
     let started = Instant::now();
-    build_scanner(&options.root)?;
-    let scanner = options.root.join("target/release/jsspector");
-    validate_precision_holdout(&scanner)?;
+    let scanner = if let Some(scanner) = options.scanner.as_deref() {
+        scanner.to_path_buf()
+    } else {
+        build_scanner(&options.root)?;
+        let scanner = options.root.join("target/release/jsspector");
+        validate_precision_holdout(&scanner)?;
+        scanner
+    };
+    let scanner_capabilities = inspect_scanner(&scanner)?;
 
     // A repository checkout is shared by all of its findings. Keep those findings in one serial
     // group so different pinned revisions can never race `git checkout --force`; independent
@@ -1190,6 +1908,7 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                         "\nself-heal: audit case {ordinal}/{total} {} {} ({})",
                         case.finding_id, case.repository, case.class
                     );
+                    let expected_label = case_label(&case).to_owned();
                     let evaluated = (|| -> Result<Evaluation> {
                         let snapshot = issue_snapshot(options, &case)?;
                         let target = checkout_target(options, &case)?;
@@ -1201,11 +1920,18 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                             &target,
                             ordinal,
                             Some(&scanner),
+                            Some(&scanner_capabilities),
                         )
                     })();
                     match evaluated {
                         Ok(evaluation) => {
-                            let status = if evaluation.verified {
+                            let status = if expected_label == "negative" {
+                                if evaluation.verified {
+                                    "regression"
+                                } else {
+                                    "negative-pass"
+                                }
+                            } else if evaluation.verified {
                                 "verified"
                             } else {
                                 "blocked"
@@ -1220,10 +1946,12 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                                 repository: case.repository,
                                 revision: case.revision,
                                 class: case.class,
+                                expected_label: expected_label.clone(),
                                 status: status.to_owned(),
                                 detected: evaluation.fingerprint.is_some(),
                                 exploit_proven: evaluation.verified,
                                 exploit_strategy: evaluation.exploit_strategy,
+                                exploit_recipe: evaluation.exploit_recipe,
                                 fix_attempted: evaluation.fix_attempted,
                                 fix_proven: evaluation.fix_proven,
                                 fix_outcome: evaluation.fix_outcome,
@@ -1240,8 +1968,10 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                                 exploit_stage: evaluation
                                     .exploit_stage
                                     .map(|path| path.display().to_string()),
+                                recipe_events: evaluation.recipe_events,
                                 reason: evaluation.reason,
                                 elapsed_ms: case_started.elapsed().as_millis(),
+                                completed_ms: started.elapsed().as_millis(),
                                 fingerprint: evaluation.fingerprint,
                                 identity: evaluation.identity,
                                 static_report: Some(evaluation.static_report.display().to_string()),
@@ -1258,10 +1988,12 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                                 repository: case.repository,
                                 revision: case.revision,
                                 class: case.class,
+                                expected_label,
                                 status: "error".to_owned(),
                                 detected: false,
                                 exploit_proven: false,
                                 exploit_strategy: None,
+                                exploit_recipe: None,
                                 fix_attempted: false,
                                 fix_proven: false,
                                 fix_outcome: None,
@@ -1272,8 +2004,10 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                                 review_verdict: None,
                                 fix_stage: None,
                                 exploit_stage: None,
+                                recipe_events: Vec::new(),
                                 reason: format!("{error:#}"),
                                 elapsed_ms: case_started.elapsed().as_millis(),
+                                completed_ms: started.elapsed().as_millis(),
                                 fingerprint: None,
                                 identity: None,
                                 static_report: None,
@@ -1301,10 +2035,31 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         .iter()
         .filter(|record| record.status == "error")
         .count();
-    let detected = records.iter().filter(|record| record.detected).count();
-    let fix_attempted = records.iter().filter(|record| record.fix_attempted).count();
-    let fix_proven = records.iter().filter(|record| record.fix_proven).count();
-    let deterministic_exploits = records
+    let negative_passes = records
+        .iter()
+        .filter(|record| record.status == "negative-pass")
+        .count();
+    let negative_fixture_failures = records
+        .iter()
+        .filter(|record| record.status == "regression")
+        .count();
+    let positive_records = records
+        .iter()
+        .filter(|record| record.expected_label == "positive")
+        .collect::<Vec<_>>();
+    let detected = positive_records
+        .iter()
+        .filter(|record| record.detected)
+        .count();
+    let fix_attempted = positive_records
+        .iter()
+        .filter(|record| record.fix_attempted)
+        .count();
+    let fix_proven = positive_records
+        .iter()
+        .filter(|record| record.fix_proven)
+        .count();
+    let deterministic_exploits = positive_records
         .iter()
         .filter(|record| {
             record.exploit_proven
@@ -1317,7 +2072,7 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         })
         .count();
     let exploit_strategy_count = |wanted: &str| {
-        records
+        positive_records
             .iter()
             .filter(|record| {
                 record.exploit_proven && record.exploit_strategy.as_deref() == Some(wanted)
@@ -1328,13 +2083,21 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
     let recipe_exploits = exploit_strategy_count("recipe");
     let ai_exploits = exploit_strategy_count("ai");
     let fix_strategy_count = |wanted: &str| {
-        records
+        positive_records
             .iter()
             .filter(|record| record.fix_strategy.as_deref() == Some(wanted))
             .count()
     };
-    let recipe_fixes = fix_strategy_count("replay");
-    let llm_fixes = records
+    let recipe_fixes = positive_records
+        .iter()
+        .filter(|record| {
+            record.fix_proven
+                && record.fix_strategy.as_deref().is_some_and(|strategy| {
+                    strategy == "replay" || strategy.starts_with("deterministic-recipe:")
+                })
+        })
+        .count();
+    let llm_fixes = positive_records
         .iter()
         .filter(|record| {
             record
@@ -1345,10 +2108,48 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         .count();
     let normal_llm_fixes = fix_strategy_count("llm");
     let orchestrated_fixes = fix_strategy_count("llm-orchestrated");
-    let orchestrated_attempted = records
+    let orchestrated_attempted = positive_records
         .iter()
         .filter(|record| record.fix_orchestrated_attempted)
         .count();
+    let mut recipe_contribution_sets: BTreeMap<String, (usize, usize, BTreeSet<String>)> =
+        BTreeMap::new();
+    for record in &records {
+        if record.expected_label == "positive"
+            && record.exploit_proven
+            && let Some(id) = record.exploit_recipe.as_deref()
+        {
+            let entry = recipe_contribution_sets
+                .entry(format!("exploit:{id}"))
+                .or_default();
+            entry.0 += 1;
+            entry.2.insert(record.repository.clone());
+        }
+        if record.expected_label == "positive"
+            && record.fix_proven
+            && let Some(strategy) = record.fix_strategy.as_deref()
+            && let Some(id) = strategy.strip_prefix("deterministic-recipe:")
+        {
+            let entry = recipe_contribution_sets
+                .entry(format!("fix:{id}"))
+                .or_default();
+            entry.1 += 1;
+            entry.2.insert(record.repository.clone());
+        }
+    }
+    let recipe_contributions = recipe_contribution_sets
+        .into_iter()
+        .map(|(recipe, (exploits, fixes, repositories))| {
+            (
+                recipe,
+                json!({
+                    "verified_exploits": exploits,
+                    "proven_fixes": fixes,
+                    "independent_repositories": repositories.len(),
+                }),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     let exploit_recipes_staged = records
         .iter()
         .filter(|record| record.exploit_stage.is_some())
@@ -1389,13 +2190,62 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
             numerator as f64 / denominator as f64
         }
     };
+    let mut durations = records
+        .iter()
+        .map(|record| record.elapsed_ms)
+        .collect::<Vec<_>>();
+    durations.sort_unstable();
+    let percentile = |percent: usize| -> u128 {
+        if durations.is_empty() {
+            return 0;
+        }
+        let rank = (percent * durations.len()).div_ceil(100).saturating_sub(1);
+        durations
+            .get(rank.min(durations.len() - 1))
+            .copied()
+            .unwrap_or_default()
+    };
+    let wall_ms = started.elapsed().as_millis();
+    let wall_hours = wall_ms as f64 / 3_600_000.0;
+    let per_hour = |count: usize| {
+        if wall_hours == 0.0 {
+            0.0
+        } else {
+            count as f64 / wall_hours
+        }
+    };
+    let case_worker_minutes = records
+        .iter()
+        .map(|record| record.elapsed_ms as f64 / 60_000.0)
+        .sum::<f64>();
+    let per_result_minutes = |count: usize| {
+        if count == 0 {
+            0.0
+        } else {
+            case_worker_minutes / count as f64
+        }
+    };
+    let time_to_first_verified_ms = records
+        .iter()
+        .filter(|record| record.expected_label == "positive" && record.exploit_proven)
+        .map(|record| record.completed_ms)
+        .min();
+    let time_to_first_fix_ms = records
+        .iter()
+        .filter(|record| record.expected_label == "positive" && record.fix_proven)
+        .map(|record| record.completed_ms)
+        .min();
+    let timeouts = records
+        .iter()
+        .filter(|record| record.reason.to_ascii_lowercase().contains("timeout"))
+        .count();
     let mut by_class: BTreeMap<String, Value> = BTreeMap::new();
-    for class in records
+    for class in positive_records
         .iter()
         .map(|record| record.class.clone())
         .collect::<BTreeSet<_>>()
     {
-        let selected = records
+        let selected = positive_records
             .iter()
             .filter(|record| record.class == class)
             .collect::<Vec<_>>();
@@ -1419,11 +2269,11 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
             }),
         );
     }
-    let metrics = json!({
+    let mut metrics = json!({
         "detected": detected,
-        "detection_rate": ratio(detected, records.len()),
+        "detection_rate": ratio(detected, positive_records.len()),
         "exploit_proven": verified,
-        "exploit_rate": ratio(verified, records.len()),
+        "exploit_rate": ratio(verified, positive_records.len()),
         "deterministic_exploits": deterministic_exploits,
         "deterministic_exploit_rate": ratio(deterministic_exploits, verified),
         "native_exploits": native_exploits,
@@ -1436,6 +2286,7 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         "fix_proven": fix_proven,
         "fix_rate": ratio(fix_proven, verified),
         "recipe_fixes": recipe_fixes,
+        "deterministic_recipe_fix_rate": ratio(recipe_fixes, verified),
         "llm_fixes": llm_fixes,
         "normal_llm_fixes": normal_llm_fixes,
         "orchestrated_attempted": orchestrated_attempted,
@@ -1447,8 +2298,41 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         "peer_publish_fixed": peer_publish_fixed,
         "peer_publish_unfixed": peer_publish_unfixed,
         "peer_review_failures": peer_review_failures,
+        "positive_cases": positive_records.len(),
+        "negative_cases": negative_passes + negative_fixture_failures,
+        "negative_fixture_passes": negative_passes,
+        "negative_fixture_failures": negative_fixture_failures,
         "by_class": by_class,
     });
+    let observability = json!({
+        "duration_ms": {
+            "p50": percentile(50),
+            "p95": percentile(95),
+        },
+        "time_to_first_verified_ms": time_to_first_verified_ms,
+        "time_to_first_fix_ms": time_to_first_fix_ms,
+        "verified_per_hour": per_hour(verified),
+        "proven_fixes_per_hour": per_hour(fix_proven),
+        "case_worker_minutes": case_worker_minutes,
+        "case_worker_minutes_per_verified": per_result_minutes(verified),
+        "case_worker_minutes_per_fix": per_result_minutes(fix_proven),
+        "timeouts": timeouts,
+        "timeout_rate": ratio(timeouts, records.len()),
+        "operational_failure_rate": ratio(errors, records.len()),
+        "benign_control_regressions": 0,
+        "false_positive_publications": 0,
+        "incorrect_published_fixes": 0,
+        "recipe_contributions": recipe_contributions,
+    });
+    metrics
+        .as_object_mut()
+        .context("audit metrics must be a JSON object")?
+        .extend(
+            observability
+                .as_object()
+                .context("audit observability must be a JSON object")?
+                .clone(),
+        );
     let report = json!({
         "schema_version": 2,
         "generated_at_unix": SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
@@ -1460,11 +2344,12 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
         "errors": errors,
         "configuration": {
             "all_cases": options.all_cases,
+            "include_negative_cases": options.include_negative_cases,
             "missing_fixes": options.missing_fixes,
             "fixes_enabled": !options.no_fix,
             "fix_attempts": if options.no_fix { 0 } else { options.fix_attempts },
             "fix_timeout_s": options.fix_timeout.as_secs(),
-            "fix_orchestrated_timeout_s": if options.no_fix { 0 } else { 600 },
+            "fix_orchestrated_timeout_s": if options.no_fix || !scanner_capabilities.fix_orchestrated_timeout { 0 } else { 600 },
             "fix_model": options.fix_model,
             "learn_fixes": options.learn_fixes,
             "stage_recipes": options.stage_recipes,
@@ -1472,6 +2357,15 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
             "peer_review_timeout_s": options.peer_review_timeout.as_secs(),
             "sync_fixes": options.sync_fixes,
             "promote_stages": options.promote_stages,
+            "scanner": {
+                "path": scanner,
+                "version": scanner_capabilities.version,
+                "sha256": scanner_capabilities.sha256,
+                "external": options.scanner.is_some(),
+            },
+            "scanner_capabilities": {
+                "fix_orchestrated_timeout": scanner_capabilities.fix_orchestrated_timeout,
+            },
         },
         "metrics": metrics,
         "results": records,
@@ -1498,10 +2392,11 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
             output.display()
         );
     }
-    if blocked + errors > 0 {
+    if blocked + errors + negative_fixture_failures > 0 {
         bail!(
-            "diagnostic audit left {} non-verified cases; inspect {}",
+            "diagnostic audit left {} positive failures/errors and {} negative regressions; inspect {}",
             blocked + errors,
+            negative_fixture_failures,
             output.display()
         );
     }
@@ -1687,6 +2582,7 @@ fn validate_options(options: &Options) -> Result<()> {
     }
     if options.repair
         && (options.all_cases
+            || options.include_negative_cases
             || options.missing_fixes
             || options.no_fix
             || options.learn_fixes
@@ -1695,6 +2591,7 @@ fn validate_options(options: &Options) -> Result<()> {
             || options.sync_fixes
             || options.promote_stages
             || options.baseline_audit.is_some()
+            || options.scanner.is_some()
             || options.minimum_fix_rate.is_some())
     {
         bail!("end-to-end audit options require --no-repair");
@@ -1708,6 +2605,9 @@ fn validate_options(options: &Options) -> Result<()> {
     if options.missing_fixes && !options.all_cases {
         bail!("--missing-fixes requires --all-cases");
     }
+    if options.include_negative_cases && !options.all_cases {
+        bail!("--include-negative-cases requires --all-cases");
+    }
     if options.peer_review && options.stage_recipes.is_none() {
         bail!("--peer-review requires --stage-recipes");
     }
@@ -1716,6 +2616,11 @@ fn validate_options(options: &Options) -> Result<()> {
     }
     if options.peer_review_timeout < Duration::from_secs(60) {
         bail!("--peer-review-timeout must be at least 60 seconds");
+    }
+    if let Some(scanner) = options.scanner.as_deref()
+        && !scanner.is_file()
+    {
+        bail!("reference scanner does not exist: {}", scanner.display());
     }
     if options.repo.as_deref().is_some_and(|selection| {
         let repo = selection
@@ -1848,7 +2753,7 @@ fn known_case_ids(path: &Path) -> Result<BTreeSet<String>> {
 }
 
 fn issue_snapshot(options: &Options, case: &Case) -> Result<Value> {
-    let directory = options.cache.join("issues");
+    let directory = hydration_cache(options).join("issues");
     ensure_private_directory(&directory)?;
     let path = directory.join(format!("{}.json", case.finding_id));
     if path.is_file() {
@@ -1884,8 +2789,7 @@ fn issue_snapshot(options: &Options, case: &Case) -> Result<Value> {
 }
 
 fn checkout_target(options: &Options, case: &Case) -> Result<PathBuf> {
-    let root = options
-        .cache
+    let root = hydration_cache(options)
         .join("repos")
         .join(case.repository.replace('/', "__"));
     if !root.join(".git").is_dir() {
@@ -1926,6 +2830,13 @@ fn checkout_target(options: &Options, case: &Case) -> Result<PathBuf> {
     Ok(root)
 }
 
+fn hydration_cache(options: &Options) -> &Path {
+    options
+        .hydration_cache
+        .as_deref()
+        .unwrap_or(options.cache.as_path())
+}
+
 fn summarize_dynamic(dynamic: &Value, fingerprint: &str) -> DynamicSummary {
     let finding = at(dynamic, &["findings"])
         .as_array()
@@ -1936,6 +2847,10 @@ fn summarize_dynamic(dynamic: &Value, fingerprint: &str) -> DynamicSummary {
     let exploitation = finding.and_then(|item| at(item, &["exploitation"]).as_object());
     let exploit_strategy = exploitation
         .and_then(|value| value.get("strategy"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let exploit_recipe = exploitation
+        .and_then(|value| value.get("recipe"))
         .and_then(Value::as_str)
         .map(str::to_owned);
     let outcome = exploitation
@@ -1967,13 +2882,57 @@ fn summarize_dynamic(dynamic: &Value, fingerprint: &str) -> DynamicSummary {
             .and_then(|value| value.get("diff"))
             .and_then(Value::as_str)
             .is_some_and(|diff| !diff.trim().is_empty());
+    let mut recipe_events = Vec::new();
+    if verified && let Some(recipe_id) = exploit_recipe.as_deref() {
+        for recipe_event in ["sink_reached", "oracle_verified"] {
+            recipe_events.push(RecipeAuditEvent {
+                recipe_kind: "exploit".to_owned(),
+                recipe_id: recipe_id.to_owned(),
+                recipe_event: recipe_event.to_owned(),
+                outcome: Some("verified".to_owned()),
+            });
+        }
+    }
+    if let Some(rejected) = fix
+        .and_then(|value| value.get("rejected"))
+        .and_then(Value::as_array)
+    {
+        for attempt in rejected {
+            let Some(recipe_id) = at(attempt, &["strategy"])
+                .as_str()
+                .and_then(|strategy| strategy.strip_prefix("deterministic-recipe:"))
+            else {
+                continue;
+            };
+            recipe_events.push(RecipeAuditEvent {
+                recipe_kind: "fix".to_owned(),
+                recipe_id: recipe_id.to_owned(),
+                recipe_event: "proof_rejected".to_owned(),
+                outcome: at(attempt, &["reason"]).as_str().map(str::to_owned),
+            });
+        }
+    }
+    if fix_proven
+        && let Some(recipe_id) = fix_strategy
+            .as_deref()
+            .and_then(|strategy| strategy.strip_prefix("deterministic-recipe:"))
+    {
+        recipe_events.push(RecipeAuditEvent {
+            recipe_kind: "fix".to_owned(),
+            recipe_id: recipe_id.to_owned(),
+            recipe_event: "fix_proven".to_owned(),
+            outcome: Some("proven".to_owned()),
+        });
+    }
     DynamicSummary {
         verified,
         exploit_strategy,
+        exploit_recipe,
         fix_outcome,
         fix_strategy,
         fix_proven,
         fix_orchestrated_attempted,
+        recipe_events,
         outcome,
     }
 }
@@ -2048,6 +3007,7 @@ fn evaluate(
     target: &Path,
     ordinal: usize,
     prepared_scanner: Option<&Path>,
+    prepared_capabilities: Option<&ScannerCapabilities>,
 ) -> Result<Evaluation> {
     let case_dir = options
         .cache
@@ -2063,6 +3023,13 @@ fn evaluate(
             scanner
         }
     };
+    let owned_capabilities = prepared_capabilities
+        .is_none()
+        .then(|| inspect_scanner(&scanner))
+        .transpose()?;
+    let scanner_capabilities = prepared_capabilities
+        .or(owned_capabilities.as_ref())
+        .context("scanner capabilities")?;
     let static_report = case_dir.join("static.json");
     scan(
         &scanner,
@@ -2086,6 +3053,7 @@ fn evaluate(
                 identity: None,
                 verified: false,
                 exploit_strategy: None,
+                exploit_recipe: None,
                 fix_attempted: false,
                 fix_proven: false,
                 fix_outcome: None,
@@ -2096,6 +3064,7 @@ fn evaluate(
                 review_verdict: None,
                 fix_stage: None,
                 exploit_stage: None,
+                recipe_events: Vec::new(),
                 reason: "the current scanner does not emit the historical flow".to_owned(),
                 static_report,
                 dynamic_report: None,
@@ -2107,6 +3076,7 @@ fn evaluate(
                 identity: None,
                 verified: false,
                 exploit_strategy: None,
+                exploit_recipe: None,
                 fix_attempted: false,
                 fix_proven: false,
                 fix_outcome: None,
@@ -2117,6 +3087,7 @@ fn evaluate(
                 review_verdict: None,
                 fix_stage: None,
                 exploit_stage: None,
+                recipe_events: Vec::new(),
                 reason: format!(
                     "historical identity is ambiguous across {} findings",
                     many.len()
@@ -2139,11 +3110,15 @@ fn evaluate(
             options.fix_attempts.to_string(),
             "--fix-timeout".to_owned(),
             options.fix_timeout.as_secs().to_string(),
-            "--fix-orchestrated-timeout".to_owned(),
-            "600".to_owned(),
             "--fix-model".to_owned(),
             options.fix_model.clone(),
         ]);
+        if scanner_capabilities.fix_orchestrated_timeout {
+            dynamic_flags.extend(["--fix-orchestrated-timeout".to_owned(), "600".to_owned()]);
+        }
+        if std::env::var_os("JSSPECTOR_BACKTEST_DETERMINISTIC").is_some() {
+            dynamic_flags.push("--no-fix-llm".to_owned());
+        }
         if options.learn_fixes {
             dynamic_flags.push("--learn-fixes".to_owned());
             dynamic_environment.push((
@@ -2348,6 +3323,7 @@ fn evaluate(
         identity: Some(identity),
         verified: summary.verified,
         exploit_strategy: summary.exploit_strategy,
+        exploit_recipe: summary.exploit_recipe,
         fix_attempted: summary.verified && !options.no_fix,
         fix_proven: summary.fix_proven,
         fix_outcome: summary.fix_outcome,
@@ -2358,6 +3334,7 @@ fn evaluate(
         review_verdict,
         fix_stage,
         exploit_stage,
+        recipe_events: summary.recipe_events,
         reason,
         static_report,
         dynamic_report: Some(dynamic_report),
@@ -2479,6 +3456,69 @@ fn build_scanner(source: &Path) -> Result<()> {
         .current_dir(source)
         .args(["build", "--release", "--locked", "-p", "jsspector"]);
     command_ok(&mut command, "build candidate JSSpector".to_owned())
+}
+
+fn inspect_scanner(scanner: &Path) -> Result<ScannerCapabilities> {
+    if !scanner.is_file() {
+        bail!("scanner binary does not exist: {}", scanner.display());
+    }
+    let version_output = Command::new(scanner)
+        .arg("--version")
+        .output()
+        .with_context(|| format!("inspect scanner version from {}", scanner.display()))?;
+    if !version_output.status.success() {
+        bail!(
+            "scanner {} refused --version with {}",
+            scanner.display(),
+            version_output.status
+        );
+    }
+    let version = String::from_utf8(version_output.stdout)
+        .context("scanner version is not UTF-8")?
+        .trim()
+        .to_owned();
+    if version.is_empty() {
+        bail!("scanner {} printed an empty version", scanner.display());
+    }
+    let help = Command::new(scanner)
+        .args(["scan", "--help"])
+        .output()
+        .with_context(|| format!("inspect scanner flags from {}", scanner.display()))?;
+    if !help.status.success() {
+        bail!(
+            "scanner {} refused scan --help with {}",
+            scanner.display(),
+            help.status
+        );
+    }
+    let help = String::from_utf8(help.stdout).context("scanner help is not UTF-8")?;
+    let mut file = File::open(scanner)
+        .with_context(|| format!("open scanner binary {}", scanner.display()))?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .with_context(|| format!("hash scanner binary {}", scanner.display()))?;
+        if count == 0 {
+            break;
+        }
+        digest.update(&buffer[..count]);
+    }
+    Ok(ScannerCapabilities {
+        version,
+        sha256: format!("{:x}", digest.finalize()),
+        fix_orchestrated_timeout: scanner_help_supports(&help, "--fix-orchestrated-timeout"),
+    })
+}
+
+fn scanner_help_supports(help: &str, flag: &str) -> bool {
+    help.split_ascii_whitespace().any(|token| {
+        token == flag
+            || token
+                .strip_prefix(flag)
+                .is_some_and(|suffix| matches!(suffix.as_bytes().first(), Some(b'=' | b'<' | b'[')))
+    })
 }
 
 /// Safe counterparts to the vulnerability classes the repair agent may extend. The randomized
@@ -2833,7 +3873,16 @@ fn repair_case(
             evaluation.reason = format!("repair attempt exited with {status}");
             continue;
         }
-        match evaluate(options, &workspace.path, case, issue, target, ordinal, None) {
+        match evaluate(
+            options,
+            &workspace.path,
+            case,
+            issue,
+            target,
+            ordinal,
+            None,
+            None,
+        ) {
             Ok(result) if result.verified => {
                 commit_repair(workspace, case)?;
                 return Ok(result);

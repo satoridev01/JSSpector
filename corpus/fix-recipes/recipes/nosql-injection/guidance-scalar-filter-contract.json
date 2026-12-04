@@ -1,0 +1,12 @@
+{
+  "id": "guidance-scalar-filter-contract",
+  "class": "nosql-injection",
+  "sink": "database-query",
+  "introduces": [],
+  "note": "Treat every request-derived value used as a scalar database filter leaf according to the route contract: reject object and array values, or coerce the value only when the legitimate contract is a string. Do not sanitize only the field used by one proof request; preserve all benign scalar fields and verify the complete filter.",
+  "before": "",
+  "after": "",
+  "proven": 33,
+  "offered": 125,
+  "first_try": 120
+}

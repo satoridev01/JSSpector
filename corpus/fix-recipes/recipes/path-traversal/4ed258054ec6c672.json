@@ -1,0 +1,49 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "4ed258054ec6c672",
+  "class": "path-traversal",
+  "sink": "",
+  "introduces": [
+    "basename"
+  ],
+  "note": "For a leaf-only route contract, reduce a single local proven by the data-flow trace to a platform-neutral basename at its unique path template interpolation.",
+  "operator": "use-traced-path-basename-for-leaf-only-contract",
+  "maturity": "guidance",
+  "gates": {
+    "peer_reviewed": false,
+    "positive_fixtures": 0,
+    "negative_fixtures": 0,
+    "holdout_passed": false
+  },
+  "stats": {
+    "matched": 0,
+    "attempted": 0,
+    "materialized": 0,
+    "fix_proven": 0,
+    "independent_shapes": 0
+  },
+  "applicability": {
+    "class": "path-traversal",
+    "sink_family": "any",
+    "source_shape": "request-member-through-single-local",
+    "flow_shape": "leaf-only-path-template"
+  },
+  "preconditions": [
+    "path-namespace-present",
+    "unique-source-assignment",
+    "unique-template-interpolation"
+  ],
+  "proof": [
+    "source-parses",
+    "original-exploit-reproduces",
+    "exact-exploit-blocked",
+    "benign-control-preserved",
+    "vulnerable-control-restored"
+  ],
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 0,
+  "first_try": 0
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "6182d8aa7334a562",
+  "class": "ssrf",
+  "sink": "fetch",
+  "introduces": ["Set", "URL", "manual"],
+  "note": "When the current checkout contains a finite set of literal HTTPS upstreams, derive an exact hostname allowlist locally, reject credentials and non-default ports, and validate each redirect.",
+  "operator": "enforce-exact-host-allowlist",
+  "maturity": "candidate",
+  "gates": {"peer_reviewed": true, "positive_fixtures": 1, "negative_fixtures": 1, "holdout_passed": false},
+  "stats": {"matched": 1, "attempted": 1, "materialized": 1, "fix_proven": 1, "independent_shapes": 1},
+  "applicability": {"class": "ssrf", "sink_family": "fetch", "source_shape": "direct-url-input", "flow_shape": "finite-literal-upstream-set"},
+  "preconditions": ["literal-https-upstreams", "exact-host-comparison"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 19,
+  "first_try": 11
+}

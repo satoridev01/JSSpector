@@ -2728,10 +2728,25 @@ impl Session {
         if let Some(write) = &probe.stored_write {
             return self.stored_benign_status(probe, write);
         }
+        // An archive traversal is exercised with a binary multipart ZIP. The generic benign
+        // request cannot represent that body and commonly gets a route-level 400, which would let
+        // a candidate preserve only the upload error path and still look safe. Drive one ordinary
+        // in-root archive entry instead and require the planned write sink to execute. Fix proof
+        // can then show both halves of the contract: traversal is rejected, normal extraction is
+        // preserved.
+        if probe.class == jss_core::VulnClass::PathTraversal && probe.archive_upload {
+            return self.archive_benign_status(probe);
+        }
         // A fixed-upstream SSRF route can legitimately answer 4xx/5xx even though it still reached
         // its intended outbound client. In Docker, send a per-session token to a public-looking IP
         // on the second internal network and require that exact hit. Local verification cannot
         // provide that network, so it retains the exact-sink observation as a weaker fallback.
+        // A candidate relaunch restarts the application. In-memory sessions (and tokens signed by
+        // an ephemeral key) from the original exploit may therefore be invalid even though the
+        // route still has exactly the same authentication contract. Mint a session for this app
+        // instance before observing the benign request; otherwise an auth rejection can look like
+        // preserved behavior or a successful fix.
+        let credential = self.credential_for(probe).ok()?;
         let marker_before =
             (probe.class == jss_core::VulnClass::Ssrf).then(|| self.begin_sink_observation());
         let isolated_token = (probe.class == jss_core::VulnClass::Ssrf
@@ -2750,6 +2765,7 @@ impl Session {
         } else {
             payload::benign(probe)
         };
+        let benign = self.with_credential(&benign, credential.as_ref());
         let (benign_body, status, _) = self.fetch_meta(&benign)?;
         let status = status?;
         if let Some(marker_before) = marker_before {
@@ -3247,16 +3263,25 @@ impl Session {
         self.probe_setup.borrow_mut().clear();
         self.prepare_probe_resources(probe);
         let outcome = match (attempt, read_oracle) {
-            (Some(attempt), _) => match self.prepare_exact_replay_fixture(probe, &attempt, None) {
-                Ok(()) => match self.send(&attempt) {
-                    Some(poc) => Outcome::Verified {
-                        how: format!("{} {}", poc.method, poc.target),
-                        poc,
+            (Some(attempt), _) => {
+                // The retained request belongs to the app instance that established the proof.
+                // Relaunching after a candidate commonly invalidates its cookie/JWT. Refresh only
+                // the credential headers, keeping the method, target, body, and oracle identical.
+                let attempt = match self.credential_for(probe) {
+                    Ok(credential) => self.with_credential(&attempt, credential.as_ref()),
+                    Err(outcome) => return *outcome,
+                };
+                match self.prepare_exact_replay_fixture(probe, &attempt, None) {
+                    Ok(()) => match self.send(&attempt) {
+                        Some(poc) => Outcome::Verified {
+                            how: format!("{} {}", poc.method, poc.target),
+                            poc,
+                        },
+                        None => Outcome::NotReproduced { tried: 1 },
                     },
-                    None => Outcome::NotReproduced { tried: 1 },
-                },
-                Err(reason) => Outcome::Skipped { reason },
-            },
+                    Err(reason) => Outcome::Skipped { reason },
+                }
+            }
             (None, Some(oracle)) => {
                 match self.prepare_exact_replay_fixture(probe, &oracle.present, Some(&oracle)) {
                     Ok(()) => match self.credential_for(probe) {
@@ -3298,6 +3323,10 @@ impl Session {
         };
         let attempt =
             payload::rebinding_from_verified_ssrf(&original, &format!("{SSRF_REBIND_URL}{token}"))?;
+        let attempt = match self.credential_for(probe) {
+            Ok(credential) => self.with_credential(&attempt, credential.as_ref()),
+            Err(outcome) => return Some(*outcome),
+        };
         self.driver_errors.borrow_mut().clear();
         self.driver_successes.set(0);
         self.proof_sink_hit.set(false);

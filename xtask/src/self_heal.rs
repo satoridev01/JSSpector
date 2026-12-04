@@ -629,6 +629,7 @@ enum PublicFixOperator {
     UseTracedPathBasenameForLeafOnlyContract,
     ConstrainPathToCanonicalRoot,
     ConstrainArchiveEntryToCanonicalRoot,
+    NormalizeUrlPathBelowRoot,
     ReplaceShellTemplateWithExecFile,
     EscapeHtmlTextExpression,
     PinSsrfSocketLookup,
@@ -1078,7 +1079,8 @@ fn valid_public_fix_v2(recipe: &PublicFixRecipeV2, class: &str, file_id: &str) -
         PublicFixOperator::UsePathBasenameForLeafOnlyContract
         | PublicFixOperator::UseTracedPathBasenameForLeafOnlyContract
         | PublicFixOperator::ConstrainPathToCanonicalRoot
-        | PublicFixOperator::ConstrainArchiveEntryToCanonicalRoot => "path-traversal",
+        | PublicFixOperator::ConstrainArchiveEntryToCanonicalRoot
+        | PublicFixOperator::NormalizeUrlPathBelowRoot => "path-traversal",
         PublicFixOperator::ReplaceShellTemplateWithExecFile => "command-injection",
         PublicFixOperator::EscapeHtmlTextExpression => "xss",
         PublicFixOperator::PinSsrfSocketLookup

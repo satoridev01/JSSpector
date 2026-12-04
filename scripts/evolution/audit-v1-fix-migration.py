@@ -54,7 +54,7 @@ PROFILE_TARGETS: dict[str, dict[str, frozenset[str]]] = {
     },
     "path/url-below-root": {
         "ids": frozenset({"guidance-url-path-below-root"}),
-        "operators": frozenset(),
+        "operators": frozenset({"normalize-url-path-below-root"}),
     },
     "path/canonical-root": {
         "ids": frozenset({"guidance-path-contract"}),

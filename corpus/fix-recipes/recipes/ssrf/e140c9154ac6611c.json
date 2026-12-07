@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "e140c9154ac6611c",
+  "class": "ssrf",
+  "sink": "fetch",
+  "introduces": [],
+  "note": "When an Edge or Worker route already sends the requested URL through a fixed HTTPS content gateway in Markdown mode and later falls back to a direct fetch whose response is consumed as HTML, route only that unsafe fallback through the checkout-local gateway in its explicit HTML-response mode. The compiled operator derives the authority from source, requires interpolation after the literal authority, preserves the HTML response contract, and the full proof still checks direct SSRF, DNS rebinding, route availability, and vulnerable-source restoration.",
+  "operator": "bind-ssrf-to-existing-https-gateway",
+  "maturity": "candidate",
+  "gates": {"peer_reviewed": true, "positive_fixtures": 1, "negative_fixtures": 3, "holdout_passed": false},
+  "stats": {"matched": 1, "attempted": 1, "materialized": 1, "fix_proven": 1, "independent_shapes": 1},
+  "applicability": {"class": "ssrf", "sink_family": "fetch", "source_shape": "direct-url-input", "flow_shape": "existing-fixed-https-html-gateway"},
+  "preconditions": ["global-fetch-sink", "existing-fixed-https-gateway", "gateway-markdown-mode", "html-consuming-fallback"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 0,
+  "first_try": 0
+}

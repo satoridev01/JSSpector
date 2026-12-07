@@ -22,9 +22,9 @@
 //!    sandwich proves that persistent database or application state did not merely make the exploit
 //!    disappear between attempts;
 //! 5. a benign request to the same route still gets the HTTP status it got before the change, and
-//!    for an XSS whose page showed a plain value sent the same way, still shows it. A DOM XSS is
-//!    proven only through that shown value: its page is served as a static file, so the status
-//!    alone says nothing about the page's behavior.
+//!    every available functional control still holds: shown XSS text, stored/path values, ordinary
+//!    archive extraction, or recognizable HTML returned through an SSRF content-gateway fallback.
+//!    Status alone is never accepted when the repair replaces the dangerous operation.
 //!
 //! The fifth control is what keeps a change that merely breaks the route, or drops the reflected
 //! value, from passing as a fix.
@@ -137,6 +137,10 @@ pub enum FixOutcome {
         diff: String,
         /// The status a benign request got before and after the change.
         benign_status: u16,
+        /// Dynamic controls that passed. This distinguishes a live functional check from merely
+        /// preserving an HTTP status when an independent reviewer consumes the JSON report.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        proof_controls: Vec<String>,
         /// Candidates tried, this one included.
         attempts: usize,
         /// The recipes shown to the LLM.
@@ -367,6 +371,45 @@ impl Target<'_> {
         }
         Ok(())
     }
+
+    /// A separate functional control for a direct SSRF fallback rebound to an existing HTTPS
+    /// content gateway. The normal SSRF control uses a verifier-private marker that the external
+    /// gateway cannot and must not reach, so compare the same public benign HTML route before and
+    /// after the candidate instead.
+    fn gateway_html_benign(&mut self, gateway_prefix: &str) -> Option<Benign> {
+        match self {
+            Self::Http { session, probe } => {
+                let (status, shows_value) =
+                    session.gateway_html_benign_status_and_value(probe, gateway_prefix)?;
+                Some(Benign {
+                    status,
+                    shows: shows_value.then(|| {
+                        "returning recognizable benign HTML through the planned fallback sink"
+                            .to_owned()
+                    }),
+                    at: None,
+                    path_value: None,
+                })
+            }
+            Self::ReflectedXss { .. } | Self::Browser { .. } => None,
+        }
+    }
+
+    fn keeps_gateway_html(&mut self, before: &Benign, gateway_prefix: &str) -> Result<(), String> {
+        let after = self.gateway_html_benign(gateway_prefix).ok_or_else(|| {
+            "the gateway fallback no longer returns a response for benign public HTML".to_owned()
+        })?;
+        if after.status != before.status {
+            return Err(format!(
+                "the gateway fallback now gets HTTP {} instead of HTTP {} for benign public HTML",
+                after.status, before.status
+            ));
+        }
+        if let (Some(shows), None) = (&before.shows, &after.shows) {
+            return Err(format!("the gateway fallback no longer keeps {shows}"));
+        }
+        Ok(())
+    }
 }
 
 /// A full replacement for one file.
@@ -398,6 +441,7 @@ pub fn prove(
             seen: Vec::new(),
             state: ProofState::default(),
             attempts: 0,
+            proof_controls: Vec::new(),
         },
         offered: Vec::new(),
         llm_attempts: 0,
@@ -882,6 +926,7 @@ impl Search {
             model: self.proven_model.take(),
             file: candidate.file,
             benign_status: benign,
+            proof_controls: std::mem::take(&mut self.trial.proof_controls),
             attempts: self.trial.attempts,
             recipes: self.offered.clone(),
             rejected: std::mem::take(&mut self.trial.rejected),
@@ -896,6 +941,8 @@ struct Trial {
     seen: Vec<String>,
     state: ProofState,
     attempts: usize,
+    /// Controls passed by the most recently proven candidate.
+    proof_controls: Vec<String>,
 }
 
 /// What the proof needs to remember across candidates: each changed file's original content, read
@@ -969,7 +1016,10 @@ impl Trial {
         self.seen.push(candidate.content.clone());
         let original = self.state.original(root, &candidate.file).ok();
         match check(target, finding, root, &candidate, benign, &mut self.state) {
-            Ok(()) => Some(candidate),
+            Ok(controls) => {
+                self.proof_controls = controls;
+                Some(candidate)
+            }
             Err(reason) => {
                 if let Some(original) = original {
                     self.reject_candidate(
@@ -1000,6 +1050,10 @@ impl Trial {
         self.seen.push(candidate.content.clone());
         let original = self.state.original(root, &candidate.file)?;
         validate_cloudflare_public_fetch(root, &candidate, &original, deadline)?;
+        self.proof_controls = vec![
+            "the platform compiler accepted the controller-authored deployment transformation"
+                .to_owned(),
+        ];
         Ok(candidate)
     }
 }
@@ -1277,7 +1331,7 @@ pub(crate) fn check(
     candidate: &Candidate,
     benign: &Benign,
     state: &mut ProofState,
-) -> Result<(), String> {
+) -> Result<Vec<String>, String> {
     let original = state.original(root, &candidate.file)?;
     if candidate.content == original {
         return Err("the change is empty".to_owned());
@@ -1290,6 +1344,53 @@ pub(crate) fn check(
     let safe_sink_replacement =
         replaces_shell_with_argument_api(finding, &original, &candidate.content)
             || replaces_ssrf_with_pinned_request(finding, &original, &candidate.content);
+    let fixed_https_gateway =
+        replaces_ssrf_with_existing_https_gateway(finding, &original, &candidate.content)
+            .then(|| recipe_runtime::fixed_https_gateway_prefix(finding, &candidate.content))
+            .flatten();
+    let gateway_benign = if let Some(gateway_prefix) = fixed_https_gateway.as_deref() {
+        let control = target.gateway_html_benign(gateway_prefix).ok_or_else(|| {
+            "the existing fallback cannot return the public benign HTML control before the change"
+                .to_owned()
+        })?;
+        if control.shows.is_none() {
+            return Err(
+                "the existing fallback did not return recognizable public benign HTML before the change"
+                    .to_owned(),
+            );
+        }
+        Some(control)
+    } else {
+        None
+    };
+    let proof_controls = || {
+        let mut controls = vec![
+            "the exact verified exploit was blocked by the candidate".to_owned(),
+            "the vulnerable source was restored and the exact exploit reproduced".to_owned(),
+            "the candidate was reapplied and the exact exploit remained blocked".to_owned(),
+            "the benign route status was preserved".to_owned(),
+        ];
+        if finding.class == VulnClass::Ssrf {
+            controls.push("the isolated DNS-rebinding replay was blocked".to_owned());
+        }
+        if fixed_https_gateway.is_some() {
+            controls.push(
+                "the same route returned recognizable benign HTML through the planned gateway fallback before and after the candidate"
+                    .to_owned(),
+            );
+        } else if benign.shows.is_some() {
+            controls.push("the available functional benign control was preserved".to_owned());
+        }
+        controls
+    };
+    if std::env::var_os("JSS_VERIFY_DEBUG").is_some() && finding.class == VulnClass::Ssrf {
+        eprintln!(
+            "[verify] fix sink replacement pinned={} fixed-https-gateway={} arg={:?}",
+            safe_sink_replacement,
+            fixed_https_gateway.is_some(),
+            finding.sink.arg.trim()
+        );
+    }
     if candidate.file == sink_file(finding)
         && !functional_control
         && !safe_sink_replacement
@@ -1385,7 +1486,17 @@ pub(crate) fn check(
                         )
                     })?;
                 match target.reproduce() {
-                    Outcome::NotReproduced { .. } => return target.keeps(benign),
+                    Outcome::NotReproduced { .. } => {
+                        if let Some(gateway_prefix) = fixed_https_gateway.as_deref() {
+                            target.keeps_gateway_html(
+                                gateway_benign.as_ref().expect("set above"),
+                                gateway_prefix,
+                            )
+                        } else {
+                            target.keeps(benign)
+                        }?;
+                        return Ok(proof_controls());
+                    }
                     Outcome::Verified { how, .. } => {
                         return Err(format!(
                             "the exploit reproduces with the candidate on fresh persistent state ({how})"
@@ -1435,7 +1546,12 @@ pub(crate) fn check(
             ));
         }
     }
-    target.keeps(benign)
+    if let Some(gateway_prefix) = fixed_https_gateway.as_deref() {
+        target.keeps_gateway_html(gateway_benign.as_ref().expect("set above"), gateway_prefix)
+    } else {
+        target.keeps(benign)
+    }?;
+    Ok(proof_controls())
 }
 
 /// The file the sink is in.
@@ -1537,6 +1653,19 @@ fn replaces_ssrf_with_pinned_request(finding: &Finding, original: &str, changed:
             && (direct_request || selected_transport)
             && changed.contains("lookup:"))
             || axios_agent_request)
+}
+
+/// A Worker may already use a fixed HTTPS content gateway for the same arbitrary public URL and
+/// then fall back to a vulnerable direct fetch. Reusing that checkout-local gateway preserves the
+/// route without connecting the application network to the requested authority. The dynamic
+/// exploit and rebinding controls still have to fail, and the route must retain its HTTP contract.
+fn replaces_ssrf_with_existing_https_gateway(
+    finding: &Finding,
+    original: &str,
+    changed: &str,
+) -> bool {
+    recipe_runtime::bind_ssrf_to_existing_https_gateway(finding, original).as_deref()
+        == Some(changed)
 }
 
 /// Reject the common SSRF "fix" that resolves and checks a hostname, then gives the original URL
@@ -2614,6 +2743,27 @@ const response = await safeGet(req.body.url);\n";
             &f,
             original,
             &pinned.replace("proxy: false, ", "")
+        ));
+    }
+
+    #[test]
+    fn an_ssrf_direct_fallback_may_reuse_an_existing_fixed_https_gateway() {
+        let f = finding(
+            VulnClass::Ssrf,
+            "worker.js",
+            ("fetch", "targetUrl", 4, 1),
+            ("request.url", 1, 1),
+            &[],
+        );
+        let original = "export default {\nasync fetch(request) {\nawait fetch(`https://reader.example/${targetUrl}`, { headers: { 'X-Return-Format': 'markdown' } })\nconst response = await fetch(targetUrl, { headers: { 'Accept': 'text/html' } })\nconst rawHtml = await response.text()\nreturn rawHtml.match(/<body/i)\n}}\n";
+        let changed = recipe_runtime::bind_ssrf_to_existing_https_gateway(&f, original).unwrap();
+        assert!(replaces_ssrf_with_existing_https_gateway(
+            &f, original, &changed
+        ));
+        assert!(!replaces_ssrf_with_existing_https_gateway(
+            &f,
+            original,
+            "await fetch(`https://${targetUrl}/read`)\nawait fetch(`https://${targetUrl}/read`)\n"
         ));
     }
 

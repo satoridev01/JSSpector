@@ -91,6 +91,7 @@ FIX_OPERATORS = frozenset(
         "replace-shell-template-with-exec-file",
         "escape-html-text-expression",
         "pin-ssrf-socket-lookup",
+        "bind-ssrf-to-existing-https-gateway",
         "enforce-exact-host-allowlist",
         "enable-cloudflare-strict-public-fetch",
     }

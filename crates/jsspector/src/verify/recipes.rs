@@ -191,6 +191,7 @@ pub enum FixOperator {
     ReplaceShellTemplateWithExecFile,
     EscapeHtmlTextExpression,
     PinSsrfSocketLookup,
+    BindSsrfToExistingHttpsGateway,
     EnforceExactHostAllowlist,
     EnableCloudflareStrictPublicFetch,
 }
@@ -1036,6 +1037,7 @@ fn valid_recipe(recipe: &Recipe, class: &str) -> bool {
             FixOperator::ReplaceShellTemplateWithExecFile => recipe.class == "command-injection",
             FixOperator::EscapeHtmlTextExpression => recipe.class == "xss",
             FixOperator::PinSsrfSocketLookup
+            | FixOperator::BindSsrfToExistingHttpsGateway
             | FixOperator::EnforceExactHostAllowlist
             | FixOperator::EnableCloudflareStrictPublicFetch => recipe.class == "ssrf",
         })
@@ -1102,6 +1104,7 @@ fn operator_name(operator: FixOperator) -> &'static str {
         FixOperator::ReplaceShellTemplateWithExecFile => "replace-shell-template-with-exec-file",
         FixOperator::EscapeHtmlTextExpression => "escape-html-text-expression",
         FixOperator::PinSsrfSocketLookup => "pin-ssrf-socket-lookup",
+        FixOperator::BindSsrfToExistingHttpsGateway => "bind-ssrf-to-existing-https-gateway",
         FixOperator::EnforceExactHostAllowlist => "enforce-exact-host-allowlist",
         FixOperator::EnableCloudflareStrictPublicFetch => "enable-cloudflare-strict-public-fetch",
     }
@@ -1186,6 +1189,9 @@ fn rate(recipe: &Recipe) -> f64 {
 /// from anonymous recipe content rather than repository identities, so learned recipes participate
 /// without growing a second hand-maintained taxonomy.
 fn ssrf_family(recipe: &Recipe) -> &'static str {
+    if recipe.executable_operator() == Some(FixOperator::BindSsrfToExistingHttpsGateway) {
+        return "existing-https-gateway";
+    }
     let text = format!(
         "{} {} {} {}",
         recipe.id,
@@ -1563,6 +1569,16 @@ fn operator_schema(
             "generic-public-url-proxy",
             &["global-fetch-sink", "http-or-https", "socket-bound-lookup"],
         ),
+        FixOperator::BindSsrfToExistingHttpsGateway => (
+            "direct-url-input",
+            "existing-fixed-https-html-gateway",
+            &[
+                "global-fetch-sink",
+                "existing-fixed-https-gateway",
+                "gateway-markdown-mode",
+                "html-consuming-fallback",
+            ],
+        ),
         FixOperator::EnforceExactHostAllowlist => (
             "direct-url-input",
             "finite-literal-upstream-set",
@@ -1614,6 +1630,7 @@ fn operator_note(operator: FixOperator) -> String {
         FixOperator::ReplaceShellTemplateWithExecFile => "When a shell template consists only of fixed tokens plus one request member, pass the fixed executable and arguments separately through execFile with the shell disabled. Capture every token from the current checkout.".to_owned(),
         FixOperator::EscapeHtmlTextExpression => "When one tainted expression is inserted into an HTML text position, encode ampersand, angle brackets and both quote characters at that exact occurrence. A unique assignment and template-interpolation trace may identify a complete fallback expression without changing its evaluation. Decline attribute, script, style, comment, ambiguous and already-encoded contexts, then require the browser exploit sandwich to prove closure and preserved visible text.".to_owned(),
         FixOperator::PinSsrfSocketLookup => "For a generic URL proxy, bind public-address validation to the socket lookup used by the HTTP request and repeat validation across redirects. The compiled operator supplies the guard; the public recipe contains no host, route, or payload.".to_owned(),
+        FixOperator::BindSsrfToExistingHttpsGateway => "When the same Edge route already sends a requested URL through a fixed HTTPS content gateway in Markdown mode and later consumes a direct fallback as raw HTML, route that fallback through the checkout-local gateway in explicit HTML-response mode. Capture the authority from source, require interpolation after it, preserve the HTML response contract, and prove direct and DNS-rebinding exploits are blocked while the route remains available.".to_owned(),
         FixOperator::EnforceExactHostAllowlist => "When the current checkout contains a finite set of literal HTTPS upstreams, derive an exact hostname allowlist locally, reject credentials and non-default ports, and validate every redirect.".to_owned(),
         FixOperator::EnableCloudflareStrictPublicFetch => "For a Cloudflare Worker accepting arbitrary public URLs, enable the platform strict-public-fetch guarantee in the nearest Wrangler configuration and validate that configuration with Wrangler.".to_owned(),
     }
@@ -2696,8 +2713,11 @@ router.post('/login', async (req, res) => {\n\
                 .map(ssrf_family)
                 .collect::<BTreeSet<_>>()
                 .len(),
-            4
+            5
         );
+        assert!(generic.iter().any(|recipe| {
+            recipe.executable_operator() == Some(FixOperator::BindSsrfToExistingHttpsGateway)
+        }));
     }
 
     #[test]

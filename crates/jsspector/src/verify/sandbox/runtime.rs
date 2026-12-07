@@ -7558,6 +7558,7 @@ http.createServer((req, res) => {
 /// `crypto` with `randomUUID`, so a worker's own `fetch`/`crypto` calls run against the real runtime.
 pub(super) const WORKER_HOST_JS: &str = r#"
 import http from 'node:http';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { register } from 'node:module';
@@ -7589,6 +7590,43 @@ try {
 
 const port = Number(process.env.PORT || 3000);
 const target = path.resolve(process.cwd(), process.argv[2] || '');
+
+// Functional fixture for a Worker route that already uses a fixed HTTPS content gateway and whose
+// unsafe direct fallback is being rebound to it. The verifier passes the captured gateway prefix,
+// a reserved input URL and a per-run marker on one internal request header. That header is removed
+// before the application sees the Request. Only fetches made while handling that request are
+// intercepted: Markdown mode deliberately fails, the original direct fallback receives HTML, and
+// explicit HTML gateway mode receives the same HTML. This proves the fallback branch without
+// granting an untrusted checkout Internet access or weakening TLS/DNS isolation.
+const nativeFetch = globalThis.fetch.bind(globalThis);
+const gatewayFixture = new AsyncLocalStorage();
+function fixtureHtml(marker) {
+  const text = `${marker} legitimate gateway fallback content `.repeat(8);
+  return `<!doctype html><html><head><title>${marker}</title></head><body><main>${text}</main></body></html>`;
+}
+globalThis.fetch = async (input, init) => {
+  const fixture = gatewayFixture.getStore();
+  if (fixture) {
+    let url = '';
+    try { url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url; } catch (_) {}
+    let headers;
+    try {
+      headers = new Headers(input && input.headers ? input.headers : undefined);
+      if (init && init.headers) new Headers(init.headers).forEach((value, name) => headers.set(name, value));
+    } catch (_) { headers = new Headers(); }
+    if (url === fixture.input) {
+      return new Response(fixtureHtml(fixture.marker), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+    }
+    if (url === fixture.gateway + fixture.input) {
+      const mode = String(headers.get('X-Respond-With') || headers.get('X-Return-Format') || '').toLowerCase();
+      if (mode === 'html') {
+        return new Response(fixtureHtml(fixture.marker), { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+      }
+      return new Response('fixture has no markdown representation', { status: 422, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+    }
+  }
+  return nativeFetch(input, init);
+};
 
 let handler = null;
 let env = {};
@@ -7713,6 +7751,15 @@ http.createServer(async (req, res) => {
   // `https` so the request models deployed TLS traffic rather than a redirectable plain-http hit.
   const host = req.headers.host || 'localhost';
   const url = 'https://' + host + req.url;
+  let fixture = null;
+  const fixtureHeader = req.headers['x-jsspector-gateway-fixture'];
+  if (typeof fixtureHeader === 'string') {
+    const pieces = fixtureHeader.split('|');
+    if (pieces.length === 3 && pieces[0].startsWith('https://') && pieces[1].startsWith('https://jsspector.invalid/')) {
+      fixture = { gateway: pieces[0], input: pieces[1], marker: pieces[2] };
+    }
+    delete req.headers['x-jsspector-gateway-fixture'];
+  }
   let request;
   try {
     const init = { method: req.method || 'GET', headers: req.headers, duplex: 'half' };
@@ -7725,8 +7772,11 @@ http.createServer(async (req, res) => {
   }
   let response;
   try {
-    response = await handler(request, env, makeContext());
+    response = fixture
+      ? await gatewayFixture.run(fixture, () => handler(request, env, makeContext()))
+      : await handler(request, env, makeContext());
   } catch (e) {
+    console.error('[worker-host] handler error: ' + (e && (e.stack || e.message) || e));
     try { if (!res.headersSent) res.statusCode = 500; if (!res.writableEnded) res.end(); } catch (x) {}
     return;
   }

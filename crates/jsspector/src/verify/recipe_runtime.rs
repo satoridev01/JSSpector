@@ -161,6 +161,9 @@ fn materialize_operator(
         }
         FixOperator::EscapeHtmlTextExpression => escape_html_text_expression(finding, original),
         FixOperator::PinSsrfSocketLookup => pin_ssrf_socket_lookup(finding, original),
+        FixOperator::BindSsrfToExistingHttpsGateway => {
+            bind_ssrf_to_existing_https_gateway(finding, original)
+        }
         FixOperator::EnforceExactHostAllowlist => enforce_exact_host_allowlist(finding, original),
         // This operator changes the nearest Wrangler configuration rather than the source file.
         // `fix::Search` materializes and validates it through the platform-specific path.
@@ -189,6 +192,7 @@ pub(super) fn recognize_fix_operator(
         FixOperator::ReplaceShellTemplateWithExecFile,
         FixOperator::EscapeHtmlTextExpression,
         FixOperator::PinSsrfSocketLookup,
+        FixOperator::BindSsrfToExistingHttpsGateway,
         FixOperator::EnforceExactHostAllowlist,
     ]
     .into_iter()
@@ -1371,6 +1375,232 @@ fn non_node_fetch_runtime(source: &str) -> bool {
     ]
     .iter()
     .any(|marker| compact.contains(marker))
+}
+
+/// Reuse a fixed HTTPS content gateway that the same Worker already uses for the same requested
+/// URL. This covers a common edge-runtime shape: a gateway first returns normalized text, followed
+/// by an unsafe direct-fetch fallback that consumes raw HTML. The gateway expression is captured
+/// from the checkout; recipes do not store a hostname. The fallback explicitly requests HTML from
+/// that gateway, so this is not a second copy of the already-failed text extraction. The URL
+/// interpolation must occur strictly after a literal HTTPS authority, so request data can never
+/// alter the scheme, credentials, host, or port.
+pub(super) fn bind_ssrf_to_existing_https_gateway(
+    finding: &Finding,
+    source: &str,
+) -> Option<String> {
+    if finding.class != VulnClass::Ssrf
+        || sink_callee(finding) != "fetch"
+        || !non_node_fetch_runtime(source)
+    {
+        return None;
+    }
+    let argument = finding.sink.arg.trim();
+    if argument.is_empty()
+        || !argument.chars().enumerate().all(|(index, character)| {
+            character == '_'
+                || character == '$'
+                || character.is_ascii_alphanumeric() && (index > 0 || !character.is_ascii_digit())
+        })
+    {
+        return None;
+    }
+    let sink_line = line_range(source, finding.sink.line as usize)?;
+    let before_sink = source.get(..sink_line.start)?;
+    let normalized_before_sink = before_sink.to_ascii_lowercase();
+    if !(normalized_before_sink.contains("x-return-format")
+        || normalized_before_sink.contains("x-respond-with"))
+        || !normalized_before_sink.contains("markdown")
+    {
+        return None;
+    }
+    let gateway = before_sink
+        .match_indices("fetch")
+        .filter_map(|(at, _)| {
+            let before = before_sink.as_bytes().get(at.wrapping_sub(1)).copied();
+            let after = before_sink.as_bytes().get(at + 5).copied();
+            if before
+                .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+                || after
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$'))
+            {
+                return None;
+            }
+            let open = at + 5 + before_sink.get(at + 5..)?.find('(')?;
+            if !before_sink.get(at + 5..open)?.trim().is_empty() {
+                return None;
+            }
+            let close = matching_paren(before_sink, open)?;
+            let arguments = split_top_level(before_sink.get(open + 1..close)?, ',')?;
+            let first = arguments.first()?.trim();
+            fixed_https_gateway_template(first, argument).then(|| first.to_owned())
+        })
+        .last()?;
+
+    let line = source.get(sink_line.clone())?;
+    let fetch_at = find_word(line, "fetch")?;
+    let open = fetch_at + 5 + line.get(fetch_at + 5..)?.find('(')?;
+    if !line.get(fetch_at + 5..open)?.trim().is_empty() {
+        return None;
+    }
+    let tail = line.get(open + 1..)?;
+    let end = tail.find(',').or_else(|| tail.find(')'))?;
+    let raw = tail.get(..end)?;
+    if raw.trim() != argument {
+        return None;
+    }
+    let response = line
+        .get(..fetch_at)?
+        .split_once('=')?
+        .0
+        .split_whitespace()
+        .last()?;
+    if !response.chars().enumerate().all(|(index, character)| {
+        character == '_'
+            || character == '$'
+            || character.is_ascii_alphanumeric() && (index > 0 || !character.is_ascii_digit())
+    }) {
+        return None;
+    }
+    let global_open = sink_line.start + open;
+    let global_close = matching_paren(source, global_open)?;
+    let after_call = source
+        .get(global_close + 1..)?
+        .chars()
+        .take(2500)
+        .collect::<String>();
+    if !after_call.contains(&format!("await {response}.text()"))
+        || !["<title", "<body", "<article"]
+            .iter()
+            .any(|marker| after_call.contains(marker))
+    {
+        return None;
+    }
+
+    let call_tail = source.get(sink_line.start + open + 1 + end..global_close)?;
+    let headers_at = find_word(call_tail, "headers")?;
+    let after_headers = call_tail.get(headers_at + "headers".len()..)?;
+    let colon = after_headers.find(':')?;
+    if !after_headers.get(..colon)?.trim().is_empty() {
+        return None;
+    }
+    let object_rel = colon + 1 + after_headers.get(colon + 1..)?.find('{')?;
+    if !after_headers.get(colon + 1..object_rel)?.trim().is_empty() {
+        return None;
+    }
+    let object_open = sink_line.start + open + 1 + end + headers_at + "headers".len() + object_rel;
+    let object_close = matching_brace(source, object_open)?;
+    if object_close > global_close {
+        return None;
+    }
+    let headers = source.get(object_open + 1..object_close)?;
+    if headers.to_ascii_lowercase().contains("x-respond-with")
+        || headers.to_ascii_lowercase().contains("x-return-format")
+    {
+        return None;
+    }
+    let accept_key = ["'Accept'", "\"Accept\"", "Accept"]
+        .iter()
+        .filter_map(|key| headers.find(key).map(|at| (at, *key)))
+        .min_by_key(|(at, _)| *at)?;
+    if headers[accept_key.0 + accept_key.1.len()..].contains("Accept") {
+        return None;
+    }
+    let after_accept = headers.get(accept_key.0 + accept_key.1.len()..)?;
+    let accept_colon = after_accept.find(':')?;
+    let value_tail = after_accept.get(accept_colon + 1..)?.trim_start();
+    let quote = value_tail.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let value_end = value_tail.get(1..)?.find(quote)? + 2;
+    let value_start = object_open
+        + 1
+        + accept_key.0
+        + accept_key.1.len()
+        + accept_colon
+        + 1
+        + after_accept.get(accept_colon + 1..)?.len()
+        - value_tail.len();
+    let value_range = value_start..value_start + value_end;
+    let accept_line_start = source[..value_start].rfind('\n').map_or(0, |at| at + 1);
+    let indent = &source[accept_line_start..value_start][..source[accept_line_start..value_start]
+        .len()
+        - source[accept_line_start..value_start].trim_start().len()];
+
+    let leading = raw.len() - raw.trim_start().len();
+    let trailing = raw.len() - raw.trim_end().len();
+    let mut changed = source.to_owned();
+    let argument_range =
+        sink_line.start + open + 1 + leading..sink_line.start + open + 1 + raw.len() - trailing;
+    let mut edits = vec![
+        (value_range, "'text/plain'".to_owned()),
+        (
+            object_open + 1..object_open + 1,
+            format!("\n{indent}'X-Respond-With': 'html',"),
+        ),
+        (argument_range, gateway),
+    ];
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    for (range, replacement) in edits {
+        changed.replace_range(range, &replacement);
+    }
+    Some(changed)
+}
+
+fn fixed_https_gateway_template(expression: &str, argument: &str) -> bool {
+    let Some(body) = expression
+        .strip_prefix('`')
+        .and_then(|body| body.strip_suffix('`'))
+    else {
+        return false;
+    };
+    let marker = format!("${{{argument}}}");
+    let mut occurrences = body.match_indices(&marker);
+    let Some((at, _)) = occurrences.next() else {
+        return false;
+    };
+    if occurrences.next().is_some() || body.contains("${") && body.matches("${").count() != 1 {
+        return false;
+    }
+    let prefix = &body[..at];
+    let Some(authority_and_path) = prefix.strip_prefix("https://") else {
+        return false;
+    };
+    let Some(slash) = authority_and_path.find('/') else {
+        return false;
+    };
+    let authority = &authority_and_path[..slash];
+    !authority.is_empty()
+        && !authority.contains(['@', '[', ']', ':', '\\', '`'])
+        && authority.split('.').count() >= 2
+        && authority
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || matches!(character, '.' | '-'))
+}
+
+/// The literal, attacker-independent prefix of a fixed HTTPS gateway at the finding's sink after
+/// [`bind_ssrf_to_existing_https_gateway`] materialized it. Fix proof uses this only to configure a
+/// verifier-owned, in-process gateway fixture; the value is derived from the checkout and is never
+/// stored in a recipe.
+pub(super) fn fixed_https_gateway_prefix(finding: &Finding, source: &str) -> Option<String> {
+    if finding.class != VulnClass::Ssrf || sink_callee(finding) != "fetch" {
+        return None;
+    }
+    let argument = finding.sink.arg.trim();
+    let sink_line = line_range(source, finding.sink.line as usize)?;
+    let line = source.get(sink_line.clone())?;
+    let fetch_at = find_word(line, "fetch")?;
+    let open = fetch_at + 5 + line.get(fetch_at + 5..)?.find('(')?;
+    let global_open = sink_line.start + open;
+    let global_close = matching_paren(source, global_open)?;
+    let arguments = split_top_level(source.get(global_open + 1..global_close)?, ',')?;
+    let expression = arguments.first()?.trim();
+    if !fixed_https_gateway_template(expression, argument) {
+        return None;
+    }
+    let body = expression.strip_prefix('`')?.strip_suffix('`')?;
+    let marker = format!("${{{argument}}}");
+    Some(body.strip_suffix(&marker)?.to_owned())
 }
 
 /// Derive an exact allowlist only from literal HTTPS upstreams already present in the current
@@ -3207,6 +3437,46 @@ try {\n\
             "export const runtime = \"edge\"\nasync function handler(req) {\n  return fetch(req.query.url)\n}\n",
             "Deno.serve((req) => fetch(req.query.url))\n\n\n\nfetch(req.query.url)\n",
             "export default { async fetch(req) { return fetch(req.query.url) } }\n\n\n\nfetch(req.query.url)\n",
+        ] {
+            assert!(materialize_fix(&finding, source, &recipe).is_none());
+        }
+    }
+
+    #[test]
+    fn edge_ssrf_operator_reuses_a_checkout_local_fixed_https_gateway() {
+        let source = "export default {\n  async fetch(request) {\n    const targetUrl = new URL(request.url).searchParams.get('url')\n    const primary = await fetch(`https://reader.example/${targetUrl}`, { headers: { 'X-Return-Format': 'markdown' } })\n    const response = await fetch(targetUrl, {\n      headers: { 'Accept': 'text/html' },\n      redirect: 'follow'\n    })\n    const rawHtml = await response.text()\n    return rawHtml.match(/<body/i)\n  }\n}\n";
+        let mut finding = finding(5);
+        finding.class = VulnClass::Ssrf;
+        finding.source.expr = "request.url".to_owned();
+        finding.sink.arg = "targetUrl".to_owned();
+        finding.sink.api = "fetch".to_owned();
+        let recipe = typed_recipe("ssrf", "fetch", FixOperator::BindSsrfToExistingHttpsGateway);
+        let changed = materialize_fix(&finding, source, &recipe).unwrap();
+        assert!(
+            changed
+                .contains("const primary = await fetch(`https://reader.example/${targetUrl}`, {")
+        );
+        assert!(changed.contains("fetch(`https://reader.example/${targetUrl}`, {"));
+        assert!(changed.contains("'X-Respond-With': 'html'"));
+        assert!(changed.contains("'Accept': 'text/plain'"));
+        assert_eq!(changed.matches("https://reader.example/").count(), 2);
+        assert_eq!(
+            fixed_https_gateway_prefix(&finding, &changed).as_deref(),
+            Some("https://reader.example/")
+        );
+    }
+
+    #[test]
+    fn edge_ssrf_gateway_operator_declines_dynamic_authorities_and_ambiguity() {
+        let mut finding = finding(5);
+        finding.class = VulnClass::Ssrf;
+        finding.sink.arg = "targetUrl".to_owned();
+        finding.sink.api = "fetch".to_owned();
+        let recipe = typed_recipe("ssrf", "fetch", FixOperator::BindSsrfToExistingHttpsGateway);
+        for source in [
+            "export default {\n  async fetch(request) {\n    const targetUrl = new URL(request.url).searchParams.get('url')\n    await fetch(`https://${targetUrl}/read`)\n    return fetch(targetUrl)\n  }\n}\n",
+            "export default {\n  async fetch(request) {\n    const targetUrl = new URL(request.url).searchParams.get('url')\n    await fetch(`http://reader.example/${targetUrl}`)\n    return fetch(targetUrl)\n  }\n}\n",
+            "export default {\n  async fetch(request) {\n    const targetUrl = new URL(request.url).searchParams.get('url')\n    await fetch(`https://reader.example/${otherUrl}`)\n    return fetch(targetUrl)\n  }\n}\n",
         ] {
             assert!(materialize_fix(&finding, source, &recipe).is_none());
         }

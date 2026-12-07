@@ -147,6 +147,7 @@ class ReviewedResult:
     inconclusive: int = 0
     failed: int = 0
     promotions: tuple[RecipePromotion, ...] = ()
+    held_recipe_stages: int = 0
     cancelled: bool = False
 
 
@@ -646,6 +647,48 @@ def read_state(path: Path) -> dict[str, Any]:
         raise RuntimeError(f"invalid online pending sync state: {path}")
     state["schema_version"] = max(2, int(state.get("schema_version", 1)))
     return state
+
+
+def hold_unrecoverable_recipe_promotions(
+    state: dict[str, Any], *, held_at: str | None = None
+) -> tuple[tuple[str, str], ...]:
+    """Retire resumable entries that cannot satisfy the current release boundary.
+
+    Early recipe-promotion state did not persist the derived governance receipt.  Retrying those
+    entries first recorded their stage into the corpus and then failed the aggregate A/B gate,
+    forever leaving the same work pending.  Preserve every path and attestation for audit, but mark
+    the entry terminally held before any corpus mutation.  Missing stage artifacts are handled the
+    same way: an interrupted release without its immutable inputs is not safely resumable.
+    """
+
+    entries = state.get("recipe_promotions", {})
+    if not isinstance(entries, dict):
+        return ()
+    timestamp = held_at or datetime.now(UTC).isoformat()
+    held: list[tuple[str, str]] = []
+    for key, entry in entries.items():
+        if (
+            not isinstance(key, str)
+            or not isinstance(entry, dict)
+            or entry.get("status") not in {"awaiting-sync", "pending", "recorded"}
+        ):
+            continue
+        reason: str | None = None
+        for field in ("stage", "attestation", "governance_review"):
+            value = entry.get(field)
+            if not isinstance(value, str) or not value:
+                reason = f"missing-{field.replace('_', '-')}"
+                break
+            if not Path(value).is_file():
+                reason = f"unavailable-{field.replace('_', '-')}"
+                break
+        if reason is None:
+            continue
+        entry["status"] = "held"
+        entry["hold_reason"] = reason
+        entry["held_at"] = timestamp
+        held.append((key, reason))
+    return tuple(held)
 
 
 def completed_repositories(state: dict[str, Any]) -> frozenset[str]:
@@ -2323,11 +2366,21 @@ def fix_learning_flag() -> str:
     )
 
 
-def staged_fixes_by_fingerprint(paths: tuple[Path, ...]) -> dict[str, Path]:
-    """Index valid controller-owned stages without trusting their filenames."""
+def reviewable_stages_by_fingerprint(
+    paths: tuple[Path, ...], *, kind: str
+) -> tuple[dict[str, Path], dict[str, str]]:
+    """Index private review stages and identify those that cannot be publicly promoted.
+
+    The scanner deliberately retains schema-v1 guidance for private analysis when a proven change
+    has no allowlisted compiled operator.  That evidence is useful to ``jsspector evolve``, but it
+    cannot cross the public recipe boundary.  Keep it in the private peer-review bundle so an
+    approved real finding can become a targeted scanner-evolution candidate, while marking it held
+    before any public corpus mutation.
+    """
 
     indexed: dict[str, Path] = {}
-    ambiguous: set[str] = set()
+    held: dict[str, str] = {}
+    seen: set[str] = set()
     for path in paths:
         try:
             staged = read_json(path)
@@ -2343,14 +2396,24 @@ def staged_fixes_by_fingerprint(paths: tuple[Path, ...]) -> dict[str, Path]:
             or not isinstance(recipe, dict)
         ):
             continue
-        if fingerprint in indexed or fingerprint in ambiguous:
+        if fingerprint in seen:
             # Ambiguous stages are deliberately not offered for promotion.  The verified fix can
             # still be reviewed and published without evolving the shared corpus.
             indexed.pop(fingerprint, None)
-            ambiguous.add(fingerprint)
+            held[fingerprint] = "ambiguous-stages"
+            continue
+        seen.add(fingerprint)
+        if recipe.get("kind") != kind:
+            held[fingerprint] = "recipe-kind-mismatch"
             continue
         indexed[fingerprint] = path
-    return indexed
+        if recipe.get("schema_version") != recipe_governance.SCHEMA_VERSION:
+            held[fingerprint] = "requires-compiled-operator"
+            continue
+        if recipe_governance.validate_recipe(recipe):
+            held[fingerprint] = "invalid-governance-schema"
+            continue
+    return indexed, held
 
 
 def write_governance_review(
@@ -2785,9 +2848,14 @@ def review_repository(
     false_positive = 0
     inconclusive = 0
     failed = 0
+    held_recipe_stages = 0
     cancelled = False
-    fix_stages = staged_fixes_by_fingerprint(result.fix_stages)
-    exploit_stages = staged_fixes_by_fingerprint(result.exploit_stages)
+    fix_stages, held_fix_stages = reviewable_stages_by_fingerprint(
+        result.fix_stages, kind="fix"
+    )
+    exploit_stages, held_exploit_stages = reviewable_stages_by_fingerprint(
+        result.exploit_stages, kind="exploit"
+    )
     for index, finding in enumerate(result.findings):
         fingerprint = finding["fingerprint"]
         fix_stage = fix_stages.get(fingerprint)
@@ -2981,83 +3049,113 @@ def review_repository(
                 and verdict.recipe_action == "promote"
                 and fix_stage is not None
             ):
-                try:
-                    if not isinstance(fix_stage_value, dict):
-                        raise ValueError("fix stage is not an object")
-                    governance_review = write_governance_review(
-                        run_dir / "recipe-governance-reviews",
-                        stage=fix_stage_value,
-                        verdict=verdict,
-                        kind="fix",
-                    )
-                except (OSError, RuntimeError, ValueError) as error:
+                hold_reason = held_fix_stages.get(fingerprint)
+                if hold_reason is not None:
+                    held_recipe_stages += 1
                     log(
-                        f"RECIPE_GOVERNANCE_REVIEW_REJECTED "
-                        f"fingerprint={fingerprint} kind=fix reason={error}"
+                        f"RECIPE_STAGE_HELD fingerprint={fingerprint} kind=fix "
+                        f"reason={hold_reason}"
                     )
                     emit_event(
-                        "recipe_governance_review_finished",
+                        "recipe_stage_held",
+                        repository=result.repository,
                         fingerprint=fingerprint,
                         recipe_kind="fix",
-                        success=False,
-                        message=str(error),
+                        reason=hold_reason,
                     )
                 else:
-                    promotions.append(
-                        RecipePromotion(
-                            fingerprint=fingerprint,
-                            stage=fix_stage,
-                            attestation=bundle.verdict,
+                    try:
+                        if not isinstance(fix_stage_value, dict):
+                            raise ValueError("fix stage is not an object")
+                        governance_review = write_governance_review(
+                            run_dir / "recipe-governance-reviews",
+                            stage=fix_stage_value,
+                            verdict=verdict,
                             kind="fix",
-                            governance_review=governance_review,
                         )
-                    )
-                    emit_event(
-                        "recipe_governance_review_finished",
-                        fingerprint=fingerprint,
-                        recipe_kind="fix",
-                        success=True,
-                        recipe_sha256=read_json(governance_review)["recipe_sha256"],
-                    )
+                    except (OSError, RuntimeError, ValueError) as error:
+                        log(
+                            f"RECIPE_GOVERNANCE_REVIEW_REJECTED "
+                            f"fingerprint={fingerprint} kind=fix reason={error}"
+                        )
+                        emit_event(
+                            "recipe_governance_review_finished",
+                            fingerprint=fingerprint,
+                            recipe_kind="fix",
+                            success=False,
+                            message=str(error),
+                        )
+                    else:
+                        promotions.append(
+                            RecipePromotion(
+                                fingerprint=fingerprint,
+                                stage=fix_stage,
+                                attestation=bundle.verdict,
+                                kind="fix",
+                                governance_review=governance_review,
+                            )
+                        )
+                        emit_event(
+                            "recipe_governance_review_finished",
+                            fingerprint=fingerprint,
+                            recipe_kind="fix",
+                            success=True,
+                            recipe_sha256=read_json(governance_review)["recipe_sha256"],
+                        )
             if verdict.promotes_exploit_recipe and exploit_stage is not None:
-                try:
-                    if not isinstance(exploit_stage_value, dict):
-                        raise ValueError("exploit stage is not an object")
-                    governance_review = write_governance_review(
-                        run_dir / "recipe-governance-reviews",
-                        stage=exploit_stage_value,
-                        verdict=verdict,
-                        kind="exploit",
-                    )
-                except (OSError, RuntimeError, ValueError) as error:
+                hold_reason = held_exploit_stages.get(fingerprint)
+                if hold_reason is not None:
+                    held_recipe_stages += 1
                     log(
-                        f"RECIPE_GOVERNANCE_REVIEW_REJECTED "
-                        f"fingerprint={fingerprint} kind=exploit reason={error}"
+                        f"RECIPE_STAGE_HELD fingerprint={fingerprint} kind=exploit "
+                        f"reason={hold_reason}"
                     )
                     emit_event(
-                        "recipe_governance_review_finished",
+                        "recipe_stage_held",
+                        repository=result.repository,
                         fingerprint=fingerprint,
                         recipe_kind="exploit",
-                        success=False,
-                        message=str(error),
+                        reason=hold_reason,
                     )
                 else:
-                    promotions.append(
-                        RecipePromotion(
-                            fingerprint=fingerprint,
-                            stage=exploit_stage,
-                            attestation=bundle.verdict,
+                    try:
+                        if not isinstance(exploit_stage_value, dict):
+                            raise ValueError("exploit stage is not an object")
+                        governance_review = write_governance_review(
+                            run_dir / "recipe-governance-reviews",
+                            stage=exploit_stage_value,
+                            verdict=verdict,
                             kind="exploit",
-                            governance_review=governance_review,
                         )
-                    )
-                    emit_event(
-                        "recipe_governance_review_finished",
-                        fingerprint=fingerprint,
-                        recipe_kind="exploit",
-                        success=True,
-                        recipe_sha256=read_json(governance_review)["recipe_sha256"],
-                    )
+                    except (OSError, RuntimeError, ValueError) as error:
+                        log(
+                            f"RECIPE_GOVERNANCE_REVIEW_REJECTED "
+                            f"fingerprint={fingerprint} kind=exploit reason={error}"
+                        )
+                        emit_event(
+                            "recipe_governance_review_finished",
+                            fingerprint=fingerprint,
+                            recipe_kind="exploit",
+                            success=False,
+                            message=str(error),
+                        )
+                    else:
+                        promotions.append(
+                            RecipePromotion(
+                                fingerprint=fingerprint,
+                                stage=exploit_stage,
+                                attestation=bundle.verdict,
+                                kind="exploit",
+                                governance_review=governance_review,
+                            )
+                        )
+                        emit_event(
+                            "recipe_governance_review_finished",
+                            fingerprint=fingerprint,
+                            recipe_kind="exploit",
+                            success=True,
+                            recipe_sha256=read_json(governance_review)["recipe_sha256"],
+                        )
 
     reviewed_report = dict(result.report)
     reviewed_report["findings"] = approved
@@ -3079,6 +3177,7 @@ def review_repository(
         inconclusive=inconclusive,
         failed=failed,
         promotions=tuple(promotions),
+        held_recipe_stages=held_recipe_stages,
         cancelled=cancelled,
     )
 
@@ -3155,6 +3254,13 @@ def promote_reviewed_recipe_batch(
 
     if not promotions:
         return "nothing"
+    if any(
+        promotion.governance_review is None
+        or not promotion.governance_review.is_file()
+        for promotion in promotions
+    ):
+        log("RECIPE_EVOLUTION_HELD reason=missing-governance-review")
+        return "held"
     if not promote_reviewed_recipes(promotions, scanner=scanner, publish=False):
         return "failed"
     if evolution_gate is None:
@@ -3338,6 +3444,12 @@ def queue_recipe_promotions(
         raise ValueError(f"invalid recipe promotion status: {status}")
     if status == "awaiting-sync" and not sync_key_value:
         raise ValueError("awaiting-sync recipe promotions require a sync key")
+    if publish and any(
+        promotion.governance_review is None
+        or not promotion.governance_review.is_file()
+        for promotion in promotions
+    ):
+        raise ValueError("published recipe promotions require a governance review")
 
     keys: list[str] = []
     with state_lock:
@@ -3478,10 +3590,9 @@ def pending_recipe_promotions(state: dict[str, Any]) -> tuple[RecipePromotion, .
         stage = entry.get("stage")
         attestation = entry.get("attestation")
         governance_review = entry.get("governance_review")
-        if not all(isinstance(value, str) and value for value in (fingerprint, stage, attestation)):
-            continue
-        if governance_review is not None and (
-            not isinstance(governance_review, str) or not governance_review
+        if not all(
+            isinstance(value, str) and value
+            for value in (fingerprint, stage, attestation, governance_review)
         ):
             continue
         promotion = RecipePromotion(
@@ -3497,17 +3608,12 @@ def pending_recipe_promotions(state: dict[str, Any]) -> tuple[RecipePromotion, .
                     else "fix"
                 )
             ),
-            governance_review=(
-                Path(governance_review) if isinstance(governance_review, str) else None
-            ),
+            governance_review=Path(governance_review),
         )
         if (
             promotion.stage.is_file()
             and promotion.attestation.is_file()
-            and (
-                promotion.governance_review is None
-                or promotion.governance_review.is_file()
-            )
+            and promotion.governance_review.is_file()
         ):
             recovered.append(promotion)
     return tuple(recovered)
@@ -3527,6 +3633,12 @@ def queue_pending_synchronization(
 
     if result.report is None or result.revision is None or not result.findings:
         raise ValueError("cannot queue an incomplete Satori synchronization")
+    if publish_recipes and any(
+        promotion.governance_review is None
+        or not promotion.governance_review.is_file()
+        for promotion in promotions
+    ):
+        raise ValueError("published recipe promotions require a governance review")
     key = sync_key(result.repository, result.revision, result.findings)
     path = run_dir / "sync-pending" / f"{key}.json"
     write_json(path, result.report)
@@ -3558,6 +3670,11 @@ def queue_pending_synchronization(
                 "kind": promotion.kind,
                 "stage": str(promotion.stage.resolve()),
                 "attestation": str(promotion.attestation.resolve()),
+                "governance_review": (
+                    str(promotion.governance_review.resolve())
+                    if promotion.governance_review is not None
+                    else None
+                ),
                 "publish": publish_recipes,
                 "status": "awaiting-sync",
                 "sync_key": key,
@@ -4810,12 +4927,28 @@ def main(argv: list[str] | None = None) -> int:
         # cache entries; a later epoch can therefore replay the same frozen inventory.
         state_path = run_dir / "state.json"
         state = read_state(state_path)
+    held_legacy_promotions = hold_unrecoverable_recipe_promotions(state)
+    if held_legacy_promotions:
+        write_json(state_path, state)
     LOG_PATH = run_dir / "online.log"
     EVENT_RECORDER = experiment.EventRecorder(
         run_dir / "events.jsonl",
         experiment_id=args.experiment_id or stamp,
         policy_version=peer_review.POLICY,
     )
+    if held_legacy_promotions:
+        reasons: dict[str, int] = {}
+        for _key, reason in held_legacy_promotions:
+            reasons[reason] = reasons.get(reason, 0) + 1
+        log(
+            f"RECIPE_LEGACY_HELD count={len(held_legacy_promotions)} "
+            f"reasons={json.dumps(reasons, sort_keys=True, separators=(',', ':'))}"
+        )
+        emit_event(
+            "recipe_legacy_held",
+            count=len(held_legacy_promotions),
+            reasons=reasons,
+        )
     snapshot_configuration = dict(vars(args))
     # Epoch identity belongs in the snapshot metadata, not in the configuration hash: two runs
     # with different names but identical policy must compare as the same experiment treatment.
@@ -4977,7 +5110,7 @@ def main(argv: list[str] | None = None) -> int:
         "peer_review_failed": 0,
         "recipe_staged": 0,
         "recipe_promoted": 0,
-        "recipe_held": 0,
+        "recipe_held": len(held_legacy_promotions),
         "recipe_quarantined": 0,
         "recipe_promotion_failed": 0,
         "exploit_recipe_staged": 0,
@@ -5610,6 +5743,7 @@ def main(argv: list[str] | None = None) -> int:
             counters["peer_review_false_positive"] += reviewed.false_positive
             counters["peer_review_inconclusive"] += reviewed.inconclusive
             counters["peer_review_failed"] += reviewed.failed
+            counters["recipe_held"] += reviewed.held_recipe_stages
 
         if args.peer_review_mode == "shadow":
             with state_lock:

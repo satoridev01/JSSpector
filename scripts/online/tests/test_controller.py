@@ -861,6 +861,175 @@ class ControllerTests(unittest.TestCase):
             command[command.index("--attestation") + 1], str(promotion.attestation)
         )
 
+    def test_untyped_fix_stage_is_held_for_compiled_operator_evolution(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            stage = Path(temporary) / "fix.stage.json"
+            stage.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source_fingerprint": "verified",
+                        "recipe": {
+                            "schema_version": 1,
+                            "kind": "fix",
+                            "id": "private-guidance",
+                            "class": "ssrf",
+                            "sink": "fetch",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            indexed, held = controller.reviewable_stages_by_fingerprint(
+                (stage,), kind="fix"
+            )
+
+        self.assertEqual(indexed, {"verified": stage})
+        self.assertEqual(held, {"verified": "requires-compiled-operator"})
+
+    def test_schema_v2_fix_stage_remains_eligible_for_peer_governance(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            stage = Path(temporary) / "fix.stage.json"
+            stage.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source_fingerprint": "verified",
+                        "recipe": anonymous_fix_recipe(),
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            indexed, held = controller.reviewable_stages_by_fingerprint(
+                (stage,), kind="fix"
+            )
+
+        self.assertEqual(indexed, {"verified": stage})
+        self.assertEqual(held, {})
+
+    def test_peer_approved_untyped_fix_is_held_for_compiled_evolution(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+            "fix": {"outcome": "proven"},
+        }
+        args = Namespace(
+            claude_cli="claude",
+            peer_review_model="claude-opus-5-5",
+            peer_review_reasoning="medium",
+            peer_review_timeout=600,
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            stage = root / "fix.stage.json"
+            stage.write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "source_fingerprint": "verified",
+                        "recipe": {
+                            "schema_version": 1,
+                            "kind": "fix",
+                            "id": "private-guidance",
+                            "class": "ssrf",
+                            "sink": "fetch",
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            result = controller.ResearchResult(
+                repository="owner/repo",
+                revision="abc123",
+                report={"findings": [finding]},
+                findings=(finding,),
+                fix_attempted=True,
+                fix_proven=True,
+                fix_stages=(stage,),
+            )
+            state = {"schema_version": 2, "processed": {}, "synced": {}, "reviews": {}}
+
+            def approved_fix(bundle, _config, **_kwargs):
+                self.assertEqual(
+                    bundle.recipe_stage_sha256, controller.file_sha256(stage)
+                )
+                raw = {
+                    "finding_fingerprint": "verified",
+                    "decision": "publish_fixed",
+                    "reviewer": {
+                        "model": "claude-opus-5-5",
+                        "reasoning_effort": "medium",
+                        "duration_ms": 2000,
+                    },
+                }
+                bundle.verdict.write_text(json.dumps(raw), encoding="utf-8")
+                return controller.peer_review.PeerReviewRun(
+                    bundle=bundle,
+                    elapsed_s=2.0,
+                    returncode=0,
+                    verdict=controller.peer_review.PeerReviewVerdict(
+                        decision="publish_fixed",
+                        fingerprint="verified",
+                        reviewed_commit="abc123",
+                        artifact_sha256=bundle.artifact_sha256,
+                        exploit_verdict="real",
+                        exploit_reproduced=True,
+                        cia=("confidentiality",),
+                        sink_observed=True,
+                        fix_status="verified",
+                        diff_sha256="a" * 64,
+                        exploit_blocked=True,
+                        legitimate_behavior_preserved=True,
+                        recipe_action="promote",
+                        recipe_stage_sha256=bundle.recipe_stage_sha256,
+                        recipe_anonymous=True,
+                        recipe_safe_to_publish=True,
+                        dissent=(),
+                        operational_errors=(),
+                        raw=raw,
+                    ),
+                    collaboration_receipt=self.peer_receipt(bundle),
+                )
+
+            with (
+                mock.patch.object(
+                    controller.peer_review,
+                    "run_peer_review",
+                    side_effect=approved_fix,
+                ),
+                mock.patch.object(controller, "emit_event") as emit_event,
+            ):
+                reviewed = controller.review_repository(
+                    result,
+                    checkout=checkout,
+                    args=args,
+                    run_dir=root,
+                    lane="no-ai",
+                    state=state,
+                    state_path=root / "state.json",
+                    state_lock=threading.Lock(),
+                )
+
+        self.assertEqual(reviewed.promotions, ())
+        self.assertEqual(reviewed.held_recipe_stages, 1)
+        emit_event.assert_any_call(
+            "recipe_stage_held",
+            repository="owner/repo",
+            fingerprint="verified",
+            recipe_kind="fix",
+            reason="requires-compiled-operator",
+        )
+        self.assertFalse(
+            any(
+                call.args and call.args[0] == "recipe_governance_review_finished"
+                for call in emit_event.call_args_list
+            )
+        )
+
     def test_exploit_recipe_uses_the_separate_promotion_boundary(self) -> None:
         promotion = controller.RecipePromotion(
             fingerprint="verified",
@@ -881,58 +1050,83 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(run.call_args.args[0][1], "promote-exploit-stage")
 
     def test_recipe_release_batches_many_stages_into_one_publish(self) -> None:
-        promotions = tuple(
-            controller.RecipePromotion(
-                fingerprint=f"verified-{index}",
-                stage=Path(f"/tmp/fix-{index}.stage.json"),
-                attestation=Path(f"/tmp/verdict-{index}.json"),
+        with tempfile.TemporaryDirectory() as temporary:
+            governance_review = Path(temporary) / "governance.json"
+            governance_review.write_text("{}\n", encoding="utf-8")
+            promotions = tuple(
+                controller.RecipePromotion(
+                    fingerprint=f"verified-{index}",
+                    stage=Path(f"/tmp/fix-{index}.stage.json"),
+                    attestation=Path(f"/tmp/verdict-{index}.json"),
+                    governance_review=governance_review,
+                )
+                for index in range(2)
             )
-            for index in range(2)
+            with mock.patch.object(
+                controller,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ) as run:
+                self.assertEqual(
+                    controller.promote_reviewed_recipe_batch(
+                        promotions,
+                        scanner=Path("/tmp/jsspector"),
+                        evolution_gate=lambda _promotions: "promote",
+                    ),
+                    "promote",
+                )
+
+            commands = [call.args[0] for call in run.call_args_list]
+            self.assertEqual(len(commands), 3)
+            self.assertEqual(sum("--publish" in command for command in commands), 1)
+            self.assertNotIn("--publish", commands[0])
+            self.assertNotIn("--publish", commands[1])
+            self.assertIn("--publish", commands[2])
+            self.assertEqual(
+                commands[2][commands[2].index("--stage") + 1],
+                str(promotions[-1].stage),
+            )
+
+    def test_recipe_release_is_held_closed_without_the_ab_gate(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            governance_review = Path(temporary) / "governance.json"
+            governance_review.write_text("{}\n", encoding="utf-8")
+            promotion = controller.RecipePromotion(
+                fingerprint="verified",
+                stage=Path("/tmp/fix.stage.json"),
+                attestation=Path("/tmp/verdict.json"),
+                governance_review=governance_review,
+            )
+            with mock.patch.object(
+                controller,
+                "run",
+                return_value=subprocess.CompletedProcess([], 0, "", ""),
+            ) as run:
+                self.assertEqual(
+                    controller.promote_reviewed_recipe_batch(
+                        (promotion,), scanner=Path("/tmp/jsspector")
+                    ),
+                    "held",
+                )
+            self.assertEqual(len(run.call_args_list), 1)
+            self.assertNotIn("--publish", run.call_args.args[0])
+
+    def test_recipe_release_without_governance_review_never_mutates_corpus(self) -> None:
+        promotion = controller.RecipePromotion(
+            fingerprint="legacy",
+            stage=Path("/tmp/legacy.stage.json"),
+            attestation=Path("/tmp/legacy-verdict.json"),
         )
-        with mock.patch.object(
-            controller,
-            "run",
-            return_value=subprocess.CompletedProcess([], 0, "", ""),
-        ) as run:
+        with mock.patch.object(controller, "run") as run:
             self.assertEqual(
                 controller.promote_reviewed_recipe_batch(
-                    promotions,
+                    (promotion,),
                     scanner=Path("/tmp/jsspector"),
                     evolution_gate=lambda _promotions: "promote",
                 ),
-                "promote",
-            )
-
-        commands = [call.args[0] for call in run.call_args_list]
-        self.assertEqual(len(commands), 3)
-        self.assertEqual(sum("--publish" in command for command in commands), 1)
-        self.assertNotIn("--publish", commands[0])
-        self.assertNotIn("--publish", commands[1])
-        self.assertIn("--publish", commands[2])
-        self.assertEqual(
-            commands[2][commands[2].index("--stage") + 1],
-            str(promotions[-1].stage),
-        )
-
-    def test_recipe_release_is_held_closed_without_the_ab_gate(self) -> None:
-        promotion = controller.RecipePromotion(
-            fingerprint="verified",
-            stage=Path("/tmp/fix.stage.json"),
-            attestation=Path("/tmp/verdict.json"),
-        )
-        with mock.patch.object(
-            controller,
-            "run",
-            return_value=subprocess.CompletedProcess([], 0, "", ""),
-        ) as run:
-            self.assertEqual(
-                controller.promote_reviewed_recipe_batch(
-                    (promotion,), scanner=Path("/tmp/jsspector")
-                ),
                 "held",
             )
-        self.assertEqual(len(run.call_args_list), 1)
-        self.assertNotIn("--publish", run.call_args.args[0])
+        run.assert_not_called()
 
     def test_reviewed_false_positives_become_private_negative_cases(self) -> None:
         state = {
@@ -1012,13 +1206,60 @@ class ControllerTests(unittest.TestCase):
             )
             self.assertEqual(controller.pending_recipe_promotions(state), ())
 
-    def test_recipe_promotion_waits_for_durable_satori_confirmation(self) -> None:
+    def test_legacy_promotion_without_governance_receipt_is_preserved_as_held(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             stage = root / "fix.stage.json"
             attestation = root / "verdict.json"
             stage.write_text("{}\n", encoding="utf-8")
             attestation.write_text("{}\n", encoding="utf-8")
+            state = {
+                "recipe_promotions": {
+                    "legacy": {
+                        "fingerprint": "verified",
+                        "stage": str(stage),
+                        "attestation": str(attestation),
+                        "publish": True,
+                        "status": "pending",
+                    }
+                }
+            }
+
+            held = controller.hold_unrecoverable_recipe_promotions(
+                state, held_at="2026-12-07T20:00:00+00:00"
+            )
+
+        self.assertEqual(held, (("legacy", "missing-governance-review"),))
+        entry = state["recipe_promotions"]["legacy"]
+        self.assertEqual(entry["status"], "held")
+        self.assertEqual(entry["hold_reason"], "missing-governance-review")
+        self.assertEqual(entry["held_at"], "2026-12-07T20:00:00+00:00")
+        self.assertEqual(controller.pending_recipe_promotions(state), ())
+
+    def test_published_promotion_cannot_queue_without_governance_receipt(self) -> None:
+        promotion = controller.RecipePromotion(
+            fingerprint="verified",
+            stage=Path("/tmp/fix.stage.json"),
+            attestation=Path("/tmp/verdict.json"),
+        )
+        with self.assertRaisesRegex(ValueError, "require a governance review"):
+            controller.queue_recipe_promotions(
+                (promotion,),
+                state={},
+                state_path=Path("/tmp/state.json"),
+                state_lock=threading.Lock(),
+                publish=True,
+            )
+
+    def test_recipe_promotion_waits_for_durable_satori_confirmation(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            stage = root / "fix.stage.json"
+            attestation = root / "verdict.json"
+            governance_review = root / "governance.json"
+            stage.write_text("{}\n", encoding="utf-8")
+            attestation.write_text("{}\n", encoding="utf-8")
+            governance_review.write_text("{}\n", encoding="utf-8")
             state: dict[str, object] = {
                 "synced": {},
                 "recipe_promotions": {},
@@ -1031,6 +1272,7 @@ class ControllerTests(unittest.TestCase):
                         fingerprint="verified",
                         stage=stage,
                         attestation=attestation,
+                        governance_review=governance_review,
                     ),
                 ),
                 state=state,
@@ -1127,14 +1369,17 @@ class ControllerTests(unittest.TestCase):
             root = Path(temporary)
             stage = root / "exploit-stages" / "verified.stage.json"
             attestation = root / "verdict.json"
+            governance_review = root / "governance.json"
             stage.parent.mkdir()
             stage.write_text("{}\n", encoding="utf-8")
             attestation.write_text("{}\n", encoding="utf-8")
+            governance_review.write_text("{}\n", encoding="utf-8")
             promotion = controller.RecipePromotion(
                 fingerprint="verified",
                 stage=stage,
                 attestation=attestation,
                 kind="exploit",
+                governance_review=governance_review,
             )
             state = {
                 "processed": {},
@@ -1158,6 +1403,9 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(len(promotion_keys), 1)
             entry = state["recipe_promotions"][promotion_keys[0]]
             self.assertEqual(entry["kind"], "exploit")
+            self.assertEqual(
+                entry["governance_review"], str(governance_review.resolve())
+            )
             self.assertEqual(controller.pending_recipe_promotions(state), ())
 
             state["synced"][sync_key] = {"confirmed_status": "TP"}

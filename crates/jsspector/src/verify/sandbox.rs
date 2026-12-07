@@ -2806,6 +2806,56 @@ impl Session {
         ))
     }
 
+    /// Exercise the legitimate HTML contract of an SSRF route whose direct fallback is being
+    /// rebound to a checkout-local HTTPS content gateway. The ordinary SSRF benign control points
+    /// at an isolated Docker marker, which an external gateway intentionally cannot reach. This
+    /// separate control therefore drives a standards-reserved public HTML document and requires
+    /// both the planned fallback sink and recognizable document content to survive the change.
+    ///
+    /// This is deliberately a route-level control rather than a direct request to a particular
+    /// gateway: the gateway authority remains captured from the checkout, while the same input,
+    /// route, authentication and response-processing code are compared before and after the fix.
+    pub fn gateway_html_benign_status_and_value(
+        &mut self,
+        probe: &Probe,
+        gateway_prefix: &str,
+    ) -> Option<(u16, bool)> {
+        if probe.class != jss_core::VulnClass::Ssrf {
+            return None;
+        }
+        let marker = format!("JSSPECTOR_GATEWAY_HTML_{}", self.nonce);
+        let fixture_url = format!("https://jsspector.invalid/{marker}");
+        let credential = self.credential_for(probe).ok()?;
+        let benign = self
+            .last_verified_attempt
+            .borrow()
+            .as_ref()
+            .and_then(|attempt| payload::benign_from_verified_ssrf(attempt, &fixture_url))
+            .unwrap_or_else(|| payload::benign_with_value(probe, &fixture_url));
+        let mut benign = self.with_credential(&benign, credential.as_ref());
+        benign.headers.push((
+            "X-JSSpector-Gateway-Fixture".to_owned(),
+            format!("{gateway_prefix}|{fixture_url}|{marker}"),
+        ));
+        let marker_before = self.begin_sink_observation();
+        let (body, status, _) = self.fetch_meta(&benign)?;
+        self.finish_sink_observation(marker_before);
+        let status = status?;
+        let preserves_html = self.last_sink_hit.get() && body.contains(&marker);
+        if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
+            eprintln!(
+                "[verify] benign-gateway-html target={} status={} sink-hit={} content={} body[{}] app-logs[{}]",
+                benign.target,
+                status,
+                self.last_sink_hit.get(),
+                body.contains(&marker),
+                response_excerpt(&body),
+                self.tail_logs(&self.app),
+            );
+        }
+        Some((status, preserves_html))
+    }
+
     /// Drive a concrete existing in-root path and require the exact planned sink to run. This is
     /// the functional control for a deterministic path-read fix; a generic missing placeholder
     /// returning HTTP 500 is deliberately insufficient.

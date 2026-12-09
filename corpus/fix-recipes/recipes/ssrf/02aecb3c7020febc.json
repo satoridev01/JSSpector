@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "02aecb3c7020febc",
+  "class": "ssrf",
+  "sink": "",
+  "introduces": [],
+  "note": "For an attacker-controlled URL passed to Node core HTTP get or request, validate the URL and attach a public-address DNS lookup directly to the request socket while preserving the existing callback and literal options. Application-managed redirects are checked again when they re-enter the same guarded call.",
+  "operator": "pin-node-request-socket-lookup",
+  "maturity": "candidate",
+  "gates": {"peer_reviewed": true, "positive_fixtures": 2, "negative_fixtures": 2, "holdout_passed": false},
+  "stats": {"matched": 2, "attempted": 2, "materialized": 2, "fix_proven": 2, "independent_shapes": 2},
+  "applicability": {"class": "ssrf", "sink_family": "any", "source_shape": "direct-url-input", "flow_shape": "node-core-public-url-request"},
+  "preconditions": ["node-http-get-or-request-sink", "literal-options-object-or-callback", "socket-bound-lookup"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 0,
+  "first_try": 0
+}

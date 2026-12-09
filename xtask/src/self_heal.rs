@@ -633,6 +633,9 @@ enum PublicFixOperator {
     ReplaceShellTemplateWithExecFile,
     EscapeHtmlTextExpression,
     PinSsrfSocketLookup,
+    PinNodeRequestSocketLookup,
+    PinAxiosSocketLookup,
+    AnchorSsrfToTrustedUrlBase,
     BindSsrfToExistingHttpsGateway,
     EnforceExactHostAllowlist,
     EnableCloudflareStrictPublicFetch,
@@ -1085,6 +1088,9 @@ fn valid_public_fix_v2(recipe: &PublicFixRecipeV2, class: &str, file_id: &str) -
         PublicFixOperator::ReplaceShellTemplateWithExecFile => "command-injection",
         PublicFixOperator::EscapeHtmlTextExpression => "xss",
         PublicFixOperator::PinSsrfSocketLookup
+        | PublicFixOperator::PinNodeRequestSocketLookup
+        | PublicFixOperator::PinAxiosSocketLookup
+        | PublicFixOperator::AnchorSsrfToTrustedUrlBase
         | PublicFixOperator::BindSsrfToExistingHttpsGateway
         | PublicFixOperator::EnforceExactHostAllowlist
         | PublicFixOperator::EnableCloudflareStrictPublicFetch => "ssrf",

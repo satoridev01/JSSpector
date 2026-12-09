@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "83bba1b81e6fae71",
+  "class": "ssrf",
+  "sink": "",
+  "introduces": [],
+  "note": "When request data is resolved with JavaScript's two-argument URL constructor against a literal HTTP(S) base or a base selected exclusively from a closed literal upstream set, convert the request value to origin form before resolution. This prevents absolute, protocol-relative, and backslash authority overrides while preserving the intended path and query on the trusted upstream.",
+  "operator": "anchor-ssrf-to-trusted-url-base",
+  "maturity": "candidate",
+  "gates": {"peer_reviewed": true, "positive_fixtures": 3, "negative_fixtures": 4, "holdout_passed": false},
+  "stats": {"matched": 3, "attempted": 3, "materialized": 3, "fix_proven": 3, "independent_shapes": 3},
+  "applicability": {"class": "ssrf", "sink_family": "any", "source_shape": "request-target-input", "flow_shape": "trusted-base-url-construction"},
+  "preconditions": ["two-argument-url-construction", "literal-trusted-base-set", "origin-form-path"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 0,
+  "first_try": 0
+}

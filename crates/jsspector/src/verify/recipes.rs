@@ -191,6 +191,9 @@ pub enum FixOperator {
     ReplaceShellTemplateWithExecFile,
     EscapeHtmlTextExpression,
     PinSsrfSocketLookup,
+    PinNodeRequestSocketLookup,
+    PinAxiosSocketLookup,
+    AnchorSsrfToTrustedUrlBase,
     BindSsrfToExistingHttpsGateway,
     EnforceExactHostAllowlist,
     EnableCloudflareStrictPublicFetch,
@@ -1037,6 +1040,9 @@ fn valid_recipe(recipe: &Recipe, class: &str) -> bool {
             FixOperator::ReplaceShellTemplateWithExecFile => recipe.class == "command-injection",
             FixOperator::EscapeHtmlTextExpression => recipe.class == "xss",
             FixOperator::PinSsrfSocketLookup
+            | FixOperator::PinNodeRequestSocketLookup
+            | FixOperator::PinAxiosSocketLookup
+            | FixOperator::AnchorSsrfToTrustedUrlBase
             | FixOperator::BindSsrfToExistingHttpsGateway
             | FixOperator::EnforceExactHostAllowlist
             | FixOperator::EnableCloudflareStrictPublicFetch => recipe.class == "ssrf",
@@ -1104,6 +1110,9 @@ fn operator_name(operator: FixOperator) -> &'static str {
         FixOperator::ReplaceShellTemplateWithExecFile => "replace-shell-template-with-exec-file",
         FixOperator::EscapeHtmlTextExpression => "escape-html-text-expression",
         FixOperator::PinSsrfSocketLookup => "pin-ssrf-socket-lookup",
+        FixOperator::PinNodeRequestSocketLookup => "pin-node-request-socket-lookup",
+        FixOperator::PinAxiosSocketLookup => "pin-axios-socket-lookup",
+        FixOperator::AnchorSsrfToTrustedUrlBase => "anchor-ssrf-to-trusted-url-base",
         FixOperator::BindSsrfToExistingHttpsGateway => "bind-ssrf-to-existing-https-gateway",
         FixOperator::EnforceExactHostAllowlist => "enforce-exact-host-allowlist",
         FixOperator::EnableCloudflareStrictPublicFetch => "enable-cloudflare-strict-public-fetch",
@@ -1189,6 +1198,15 @@ fn rate(recipe: &Recipe) -> f64 {
 /// from anonymous recipe content rather than repository identities, so learned recipes participate
 /// without growing a second hand-maintained taxonomy.
 fn ssrf_family(recipe: &Recipe) -> &'static str {
+    if recipe.executable_operator() == Some(FixOperator::PinAxiosSocketLookup) {
+        return "axios-pinning";
+    }
+    if recipe.executable_operator() == Some(FixOperator::PinNodeRequestSocketLookup) {
+        return "node-request-pinning";
+    }
+    if recipe.executable_operator() == Some(FixOperator::AnchorSsrfToTrustedUrlBase) {
+        return "trusted-url-base";
+    }
     if recipe.executable_operator() == Some(FixOperator::BindSsrfToExistingHttpsGateway) {
         return "existing-https-gateway";
     }
@@ -1243,6 +1261,14 @@ fn contextual_score(recipe: &Recipe, context: &str) -> i32 {
         || context.contains("new set(")
         || context.contains("upstream");
     let mut score = match (family, cloudflare, s3, known_upstream) {
+        ("trusted-url-base", _, _, true) if context.contains("new url(") => 140,
+        ("trusted-url-base", _, _, _) if context.contains("new url(") => 100,
+        ("axios-pinning", false, _, _) if context.contains("axios.") => 135,
+        ("node-request-pinning", false, _, _)
+            if context.contains(".get(") || context.contains(".request(") =>
+        {
+            130
+        }
         ("platform", true, _, _) => 120,
         ("s3", _, true, _) => 110,
         ("allowlist", false, false, true) => 90,
@@ -1569,6 +1595,34 @@ fn operator_schema(
             "generic-public-url-proxy",
             &["global-fetch-sink", "http-or-https", "socket-bound-lookup"],
         ),
+        FixOperator::PinNodeRequestSocketLookup => (
+            "direct-url-input",
+            "node-core-public-url-request",
+            &[
+                "node-http-get-or-request-sink",
+                "literal-options-object-or-callback",
+                "socket-bound-lookup",
+            ],
+        ),
+        FixOperator::PinAxiosSocketLookup => (
+            "direct-url-input",
+            "axios-public-url-request",
+            &[
+                "axios-get-head-or-request-sink",
+                "literal-options-object",
+                "socket-bound-http-and-https-agents",
+                "ambient-proxy-disabled",
+            ],
+        ),
+        FixOperator::AnchorSsrfToTrustedUrlBase => (
+            "request-target-input",
+            "trusted-base-url-construction",
+            &[
+                "two-argument-url-construction",
+                "literal-trusted-base-set",
+                "origin-form-path",
+            ],
+        ),
         FixOperator::BindSsrfToExistingHttpsGateway => (
             "direct-url-input",
             "existing-fixed-https-html-gateway",
@@ -1630,6 +1684,9 @@ fn operator_note(operator: FixOperator) -> String {
         FixOperator::ReplaceShellTemplateWithExecFile => "When a shell template consists only of fixed tokens plus one request member, pass the fixed executable and arguments separately through execFile with the shell disabled. Capture every token from the current checkout.".to_owned(),
         FixOperator::EscapeHtmlTextExpression => "When one tainted expression is inserted into an HTML text position, encode ampersand, angle brackets and both quote characters at that exact occurrence. A unique assignment and template-interpolation trace may identify a complete fallback expression without changing its evaluation. Decline attribute, script, style, comment, ambiguous and already-encoded contexts, then require the browser exploit sandwich to prove closure and preserved visible text.".to_owned(),
         FixOperator::PinSsrfSocketLookup => "For a generic URL proxy, bind public-address validation to the socket lookup used by the HTTP request and repeat validation across redirects. The compiled operator supplies the guard; the public recipe contains no host, route, or payload.".to_owned(),
+        FixOperator::PinNodeRequestSocketLookup => "For Node core http(s).get/request calls whose URL is attacker-controlled, validate the URL and attach the public-address lookup directly to the request socket while preserving the existing callback and literal options object. Redirects implemented by the application are checked again when they re-enter the same call.".to_owned(),
+        FixOperator::PinAxiosSocketLookup => "For Axios get/head/request calls whose URL is attacker-controlled, validate the URL, attach public-address lookups to both Node HTTP agents, and disable ambient proxy routing so every direct and redirected connection stays on the checked transport.".to_owned(),
+        FixOperator::AnchorSsrfToTrustedUrlBase => "When request data is resolved through JavaScript's two-argument URL constructor against a base selected exclusively from literal HTTP(S) upstreams, convert the request value to origin form before resolution so absolute, protocol-relative and backslash authority overrides cannot replace that trusted base.".to_owned(),
         FixOperator::BindSsrfToExistingHttpsGateway => "When the same Edge route already sends a requested URL through a fixed HTTPS content gateway in Markdown mode and later consumes a direct fallback as raw HTML, route that fallback through the checkout-local gateway in explicit HTML-response mode. Capture the authority from source, require interpolation after it, preserve the HTML response contract, and prove direct and DNS-rebinding exploits are blocked while the route remains available.".to_owned(),
         FixOperator::EnforceExactHostAllowlist => "When the current checkout contains a finite set of literal HTTPS upstreams, derive an exact hostname allowlist locally, reject credentials and non-default ports, and validate every redirect.".to_owned(),
         FixOperator::EnableCloudflareStrictPublicFetch => "For a Cloudflare Worker accepting arbitrary public URLs, enable the platform strict-public-fetch guarantee in the nearest Wrangler configuration and validate that configuration with Wrangler.".to_owned(),
@@ -2708,12 +2765,12 @@ router.post('/login', async (req, res) => {\n\
         );
         assert!(generic.len() <= OFFERED);
         assert_eq!(
-            generic
-                .iter()
-                .map(ssrf_family)
+            generic.iter().map(ssrf_family).collect::<BTreeSet<_>>(),
+            seeds()
+                .into_iter()
+                .filter(|recipe| recipe.class == "ssrf")
+                .map(|recipe| ssrf_family(&recipe))
                 .collect::<BTreeSet<_>>()
-                .len(),
-            5
         );
         assert!(generic.iter().any(|recipe| {
             recipe.executable_operator() == Some(FixOperator::BindSsrfToExistingHttpsGateway)

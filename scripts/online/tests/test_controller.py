@@ -2282,6 +2282,7 @@ class ControllerTests(unittest.TestCase):
             "https://linkedin.com:444/in/owner",
             "https://linkedin.com/feed",
             "https://linkedin.com/in/%2e%2e/feed",
+            "https://linkedin.com/in/%20owner",
         ):
             self.assertIsNone(github.public_linkedin_url(value), value)
 

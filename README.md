@@ -194,7 +194,8 @@ The same proof and review gates replay existing Satori findings, backfill missin
 reject releases whose detection, exploitation or fixing coverage regresses.
 
 Maintainers can compare no recipes, exploit-only, fix-only, exploit+fix and the complete corpus on
-the same pinned benchmark (the runner is resumable and disables model fixing):
+the same pinned benchmark (the runner is resumable and disables model fixing). The pinned targets
+name third-party findings, so `corpus/regressions/` is private and git-ignored, never published:
 
 ```sh
 python3 scripts/evolution/run-recipe-backtest.py \

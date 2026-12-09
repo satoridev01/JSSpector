@@ -1,6 +1,6 @@
 settings:
   name: "JSSpector: test/s"
-  description: "Builds jsspector and creates one online Satori report per repository in CORPUS; use class:<finding-class> to replay one vulnerability class"
+  description: "Builds jsspector and creates one online Satori report per repository in CORPUS; use class:<finding-class> to replay one vulnerability class. corpus/regressions/ is private and git-ignored: copy it into the uploaded directory first"
   image: node:24-bookworm
   cpu: 8192
   memory: 16384

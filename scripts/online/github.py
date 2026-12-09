@@ -70,7 +70,16 @@ def public_linkedin_url(value):
         len(segments) < 2
         or segments[0].casefold() not in {"in", "company", "school", "showcase"}
         or any(
-            not segment or segment in {".", ".."} or "/" in segment or "\\" in segment
+            not segment
+            or segment in {".", ".."}
+            or "/" in segment
+            or "\\" in segment
+            or any(
+                character.isspace()
+                or ord(character) < 32
+                or ord(character) == 127
+                for character in segment
+            )
             for segment in decoded_segments
         )
     ):

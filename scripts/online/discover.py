@@ -114,6 +114,7 @@ class Candidate:
     security_advisories: str = "unknown"
     security_policy_url: str | None = None
     contact_emails: tuple[tuple[str, str, str], ...] = ()
+    contact_socials: tuple[tuple[str, str, str], ...] = ()
     # Present only for a replay manifest. Live discovery resolves the immutable revision after
     # cloning; paired experiments feed that exact revision back through this field.
     revision: str | None = None

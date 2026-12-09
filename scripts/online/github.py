@@ -47,6 +47,38 @@ def _public_email(value):
     return email
 
 
+def public_linkedin_url(value):
+    """Canonicalize one explicitly published LinkedIn profile URL."""
+    if not isinstance(value, str) or not value or len(value) > 2048:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(value.strip())
+        port = parsed.port
+    except (TypeError, ValueError):
+        return None
+    if (
+        parsed.scheme != "https"
+        or (parsed.hostname or "").casefold() not in {"linkedin.com", "www.linkedin.com"}
+        or parsed.username is not None
+        or parsed.password is not None
+        or port is not None
+    ):
+        return None
+    segments = [segment for segment in parsed.path.split("/") if segment]
+    decoded_segments = [urllib.parse.unquote(segment) for segment in segments]
+    if (
+        len(segments) < 2
+        or segments[0].casefold() not in {"in", "company", "school", "showcase"}
+        or any(
+            not segment or segment in {".", ".."} or "/" in segment or "\\" in segment
+            for segment in decoded_segments
+        )
+    ):
+        return None
+    path = "/" + "/".join(segments)
+    return urllib.parse.urlunsplit(("https", "www.linkedin.com", path, "", ""))
+
+
 class Budget:
     """Paces one GitHub rate-limit window for one token.
 
@@ -340,6 +372,39 @@ class TokenPool:
         if status == 200 and isinstance(payload, dict):
             return _public_email(payload.get("email")), True
         return (None, True) if status == 404 else (None, False)
+
+    def public_owner_social_accounts(self, repo):
+        """Return explicitly published, validated owner social accounts and lookup completeness.
+
+        GitHub classifies profile social links by provider. Only LinkedIn is currently a supported
+        disclosure channel; accepting neither names nor search results keeps the association tied
+        to what the repository owner chose to publish on GitHub.
+        """
+        owner = repo.split("/", 1)[0]
+        if not owner:
+            return (), False
+        quoted = urllib.parse.quote(owner, safe="")
+        session = self._next()
+        status, payload = session.call(
+            f"{API}/users/{quoted}/social_accounts?per_page=100", session.core
+        )
+        if status == 404:
+            return (), True
+        if status != 200 or not isinstance(payload, list):
+            return (), False
+        accounts = []
+        seen = set()
+        for item in payload:
+            if not isinstance(item, dict) or item.get("provider") != "linkedin":
+                continue
+            url = public_linkedin_url(item.get("url"))
+            if url is None or url.casefold() in seen:
+                continue
+            seen.add(url.casefold())
+            accounts.append(("linkedin", url))
+            if len(accounts) >= 4:
+                break
+        return tuple(accounts), True
 
     def owner_profile_readme(self, repo):
         """Return ``(html_url, content, lookup_complete)`` for ``owner/owner`` README."""

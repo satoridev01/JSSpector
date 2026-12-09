@@ -286,21 +286,6 @@ def merge_targets(paths: list[Path]) -> dict:
     }
 
 
-def push(root: Path) -> None:
-    environment = os.environ.copy()
-    first = subprocess.run(["git", "push"], cwd=root, env=environment)
-    if first.returncode == 0:
-        return
-    if "GITHUB_TOKEN" in environment:
-        print(
-            "self-heal: configured GITHUB_TOKEN could not push; retrying with Git credentials",
-            file=sys.stderr,
-            flush=True,
-        )
-    environment.pop("GITHUB_TOKEN", None)
-    run(["git", "push"], root, environment)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--repos", type=Path, required=True)
@@ -357,8 +342,10 @@ def main() -> None:
     finally:
         signal.signal(signal.SIGTERM, previous_term)
 
-    run(["git", "pull", "--ff-only"], root)
+    # The merged manifest names third-party repositories and findings: it stays in this local,
+    # git-ignored path and is never committed or pushed (see SECURITY.md).
     target_path = root / "corpus/regressions/exploitability-targets.json"
+    target_path.parent.mkdir(parents=True, exist_ok=True)
     merged = merge_targets([target_path, *(target for _, target in workers)])
     target_path.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n")
     pending_path = root / "target/self-heal/pending-repos.txt"
@@ -371,25 +358,6 @@ def main() -> None:
         ],
         root,
     )
-    run(["git", "add", "--", str(target_path), str(pending_path)], root)
-    staged = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=root)
-    if staged.returncode == 1:
-        run(
-            [
-                "git",
-                "-c",
-                "user.name=JSSpector self-heal",
-                "-c",
-                "user.email=self-heal@localhost.invalid",
-                "commit",
-                "-m",
-                "Record recovered exploitability identities",
-            ],
-            root,
-        )
-        push(root)
-    elif staged.returncode != 0:
-        raise SystemExit("could not inspect merged benchmark identities")
     run(["cargo", "build", "--release", "--locked", "-p", "jsspector"], root)
 
     failures = [repository for repository, status in all_results if status == "failed"]

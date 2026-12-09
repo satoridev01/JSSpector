@@ -21,6 +21,9 @@ __pycache__/
 # private companion repo, never here (see SECURITY.md)
 /corpus/findings/
 *.findings.json
+# The exploitability regression manifest names third-party repositories, revisions and findings:
+# private, local only (a copy lives in the private companion repository).
+/corpus/regressions/
 # Repository-neutral recipes under corpus/ are public evolution data and ship embedded in every
 # release. Exact learned examples live under the user's private data directory, never in this
 # public checkout. Private replay manifests and audit artifacts stay under ignored target/ paths.

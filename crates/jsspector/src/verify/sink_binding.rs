@@ -94,6 +94,7 @@ impl Binding {
 
     fn locate(&self, source: &str) -> Result<(usize, usize), String> {
         if let Some(exact) = line_col_offset(source, self.line, self.col)
+            && is_code_offset(source, exact)
             && let Some(range) = expression_range(source, exact, &self.api)
         {
             return Ok(range);
@@ -274,15 +275,230 @@ fn expression_candidates(
             break;
         };
         let leaf_at = cursor + found;
-        let at = member_expression_start(source, leaf_at);
-        if let Some(range) = expression_range(source, at, api)
-            && !candidates.contains(&range)
-        {
-            candidates.push(range);
+        if is_code_offset(source, leaf_at) {
+            let at = member_expression_start(source, leaf_at);
+            if let Some(range) = expression_range(source, at, api)
+                && !candidates.contains(&range)
+            {
+                candidates.push(range);
+            }
         }
         cursor = leaf_at.saturating_add(leaf.len().max(1));
     }
     candidates
+}
+
+/// Whether `offset` is JavaScript/TypeScript code rather than text inside a string, template body
+/// or comment. Candidate relocation runs after a fix has inserted helpers and shifted every line;
+/// a textual API name in an error message must never become the new runtime binding. Template
+/// interpolations are code, including nested templates, so a small context stack is used instead
+/// of treating the whole backtick literal as opaque.
+pub(super) fn is_code_offset(source: &str, offset: usize) -> bool {
+    #[derive(Clone, Copy)]
+    enum Context {
+        Code {
+            template_expression: bool,
+            braces: usize,
+        },
+        SingleQuoted,
+        DoubleQuoted,
+        TemplateText,
+        RegexLiteral {
+            character_class: bool,
+        },
+        LineComment,
+        BlockComment,
+    }
+
+    if offset > source.len() || !source.is_char_boundary(offset) {
+        return false;
+    }
+    let bytes = source.as_bytes();
+    let mut contexts = vec![Context::Code {
+        template_expression: false,
+        braces: 0,
+    }];
+    let mut index = 0usize;
+    while index < offset {
+        let Some(context) = contexts.last().copied() else {
+            return false;
+        };
+        let Some(&byte) = bytes.get(index) else {
+            return false;
+        };
+        match context {
+            Context::Code {
+                template_expression,
+                braces,
+            } => match byte {
+                b'\'' => {
+                    contexts.push(Context::SingleQuoted);
+                    index += 1;
+                }
+                b'"' => {
+                    contexts.push(Context::DoubleQuoted);
+                    index += 1;
+                }
+                b'`' => {
+                    contexts.push(Context::TemplateText);
+                    index += 1;
+                }
+                b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                    contexts.push(Context::LineComment);
+                    index += 2;
+                }
+                b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                    contexts.push(Context::BlockComment);
+                    index += 2;
+                }
+                b'/' if starts_regex_literal(source, index) => {
+                    contexts.push(Context::RegexLiteral {
+                        character_class: false,
+                    });
+                    index += 1;
+                }
+                b'{' if template_expression => {
+                    if let Some(Context::Code { braces, .. }) = contexts.last_mut() {
+                        *braces += 1;
+                    }
+                    index += 1;
+                }
+                b'}' if template_expression && braces == 0 => {
+                    contexts.pop();
+                    index += 1;
+                }
+                b'}' if template_expression => {
+                    if let Some(Context::Code { braces, .. }) = contexts.last_mut() {
+                        *braces = braces.saturating_sub(1);
+                    }
+                    index += 1;
+                }
+                _ => index += 1,
+            },
+            Context::SingleQuoted | Context::DoubleQuoted => {
+                let quote = if matches!(context, Context::SingleQuoted) {
+                    b'\''
+                } else {
+                    b'"'
+                };
+                match byte {
+                    b'\\' => index = index.saturating_add(2),
+                    value if value == quote => {
+                        contexts.pop();
+                        index += 1;
+                    }
+                    _ => index += 1,
+                }
+            }
+            Context::TemplateText => match byte {
+                b'\\' => index = index.saturating_add(2),
+                b'`' => {
+                    contexts.pop();
+                    index += 1;
+                }
+                b'$' if bytes.get(index + 1) == Some(&b'{') => {
+                    contexts.push(Context::Code {
+                        template_expression: true,
+                        braces: 0,
+                    });
+                    index += 2;
+                }
+                _ => index += 1,
+            },
+            Context::RegexLiteral {
+                mut character_class,
+            } => match byte {
+                b'\\' => index = index.saturating_add(2),
+                b'[' if !character_class => {
+                    character_class = true;
+                    contexts.pop();
+                    contexts.push(Context::RegexLiteral { character_class });
+                    index += 1;
+                }
+                b']' if character_class => {
+                    character_class = false;
+                    contexts.pop();
+                    contexts.push(Context::RegexLiteral { character_class });
+                    index += 1;
+                }
+                b'/' if !character_class => {
+                    contexts.pop();
+                    index += 1;
+                }
+                b'\n' | b'\r' => {
+                    contexts.pop();
+                    index += 1;
+                }
+                _ => index += 1,
+            },
+            Context::LineComment => {
+                index += 1;
+                if byte == b'\n' {
+                    contexts.pop();
+                }
+            }
+            Context::BlockComment => {
+                if byte == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                    contexts.pop();
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+    matches!(contexts.last(), Some(Context::Code { .. }))
+}
+
+fn starts_regex_literal(source: &str, slash: usize) -> bool {
+    let prefix = source.get(..slash).unwrap_or_default().trim_end();
+    let Some(previous) = prefix.chars().next_back() else {
+        return true;
+    };
+    if matches!(
+        previous,
+        '(' | '['
+            | '{'
+            | '='
+            | ':'
+            | ','
+            | ';'
+            | '!'
+            | '?'
+            | '&'
+            | '|'
+            | '+'
+            | '-'
+            | '*'
+            | '%'
+            | '^'
+            | '~'
+            | '<'
+            | '>'
+    ) {
+        return true;
+    }
+    let word = prefix
+        .rsplit(|character: char| {
+            !(character.is_ascii_alphanumeric() || matches!(character, '_' | '$'))
+        })
+        .next()
+        .unwrap_or_default();
+    matches!(
+        word,
+        "return"
+            | "case"
+            | "throw"
+            | "else"
+            | "do"
+            | "typeof"
+            | "void"
+            | "delete"
+            | "in"
+            | "of"
+            | "yield"
+            | "await"
+    )
 }
 
 fn member_expression_start(source: &str, leaf_at: usize) -> usize {
@@ -679,5 +895,24 @@ mod tests {
             "{out}"
         );
         assert!(!out.starts_with("const ((function()"), "{out}");
+    }
+
+    #[test]
+    fn relocation_ignores_api_words_inside_strings_and_comments() {
+        let source = "const errors = ['fetch failed', \"fetch(timeout)\", /fetch\\(regex\\)/]; // fetch(fake)\n/* fetch(other) */\nconst response = await fetch(safeTarget);\n";
+        let mut binding = binding("fetch", 1, 18);
+        binding.arg = "oldTarget".to_owned();
+        let out = binding.instrument(source).unwrap();
+        assert!(out.contains("await ((function()"), "{out}");
+        assert!(out.contains(",fetch(safeTarget))"), "{out}");
+        assert_eq!(out.matches("__jsspectorRecordSink").count(), 1);
+    }
+
+    #[test]
+    fn relocation_can_bind_code_inside_a_template_interpolation() {
+        let source = "const message = `result: ${fetch(safeTarget)}`;\n";
+        let out = binding("fetch", 1, 27).instrument(source).unwrap();
+        assert!(out.contains("${((function()"), "{out}");
+        assert!(out.contains(",fetch(safeTarget))}"), "{out}");
     }
 }

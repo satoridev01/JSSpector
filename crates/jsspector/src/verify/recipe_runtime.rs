@@ -161,6 +161,13 @@ fn materialize_operator(
         }
         FixOperator::EscapeHtmlTextExpression => escape_html_text_expression(finding, original),
         FixOperator::PinSsrfSocketLookup => pin_ssrf_socket_lookup(finding, original),
+        FixOperator::PinNodeRequestSocketLookup => {
+            pin_node_request_socket_lookup(finding, original)
+        }
+        FixOperator::PinAxiosSocketLookup => pin_axios_socket_lookup(finding, original),
+        FixOperator::AnchorSsrfToTrustedUrlBase => {
+            anchor_ssrf_to_trusted_url_base(finding, original)
+        }
         FixOperator::BindSsrfToExistingHttpsGateway => {
             bind_ssrf_to_existing_https_gateway(finding, original)
         }
@@ -192,6 +199,9 @@ pub(super) fn recognize_fix_operator(
         FixOperator::ReplaceShellTemplateWithExecFile,
         FixOperator::EscapeHtmlTextExpression,
         FixOperator::PinSsrfSocketLookup,
+        FixOperator::PinNodeRequestSocketLookup,
+        FixOperator::PinAxiosSocketLookup,
+        FixOperator::AnchorSsrfToTrustedUrlBase,
         FixOperator::BindSsrfToExistingHttpsGateway,
         FixOperator::EnforceExactHostAllowlist,
     ]
@@ -1318,6 +1328,474 @@ fn raw_text_closing_tag(bytes: &[u8], index: usize, name: &[u8]) -> bool {
             .is_some_and(|byte| byte.is_ascii_whitespace() || matches!(*byte, b'>' | b'/'))
 }
 
+/// Keep a two-argument `new URL(requestValue, trustedBase)` construction on its trusted base. In
+/// JavaScript, an absolute, protocol-relative, or backslash-prefixed first argument silently
+/// replaces the base authority. This operator is deliberately limited to a base that is a literal
+/// HTTP(S) URL or is selected from an array/object whose values are all literal HTTP(S) URLs.
+fn anchor_ssrf_to_trusted_url_base(finding: &Finding, source: &str) -> Option<String> {
+    if finding.class != VulnClass::Ssrf || source.contains("__jssOriginPath") {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(found) = source.get(cursor..)?.find("new URL") {
+        let call = cursor + found;
+        cursor = call + "new URL".len();
+        if !super::sink_binding::is_code_offset(source, call) {
+            continue;
+        }
+        let before = source[..call].chars().next_back();
+        let after = source[cursor..].chars().next();
+        let identifier =
+            |character: char| character.is_ascii_alphanumeric() || matches!(character, '_' | '$');
+        if before.is_some_and(identifier) || after.is_some_and(identifier) {
+            continue;
+        }
+        let whitespace = source.get(cursor..)?.len() - source.get(cursor..)?.trim_start().len();
+        let open = cursor + whitespace;
+        if source.as_bytes().get(open) != Some(&b'(') {
+            continue;
+        }
+        let close = matching_paren(source, open)?;
+        let arguments = split_top_level_ranges(source.get(open + 1..close)?, ',')?;
+        if arguments.len() != 2 {
+            continue;
+        }
+        let first = trimmed_range(source, open + 1, arguments.first()?)?;
+        let second = trimmed_range(source, open + 1, arguments.get(1)?)?;
+        if !trusted_http_base(source.get(second.clone())?, source, 0) {
+            continue;
+        }
+        candidates.push((first, assigned_identifier_before(source, call)));
+    }
+    let selected = if candidates.len() == 1 {
+        candidates.pop()?.0
+    } else {
+        let sink_argument = finding.sink.arg.trim();
+        let matching = candidates
+            .into_iter()
+            .filter(|(_, name)| {
+                name.as_deref()
+                    .is_some_and(|name| contains_identifier_token(sink_argument, name))
+            })
+            .collect::<Vec<_>>();
+        let [(range, _)] = matching.as_slice() else {
+            return None;
+        };
+        range.clone()
+    };
+    let original = source.get(selected.clone())?;
+    let mut changed = source.to_owned();
+    changed.replace_range(selected, &format!("__jssOriginPath({original})"));
+    Some(insert_after_shebang(
+        &changed,
+        "function __jssOriginPath(value) { const parsed = new URL(String(value), 'http://jsspector.invalid'); return parsed.pathname + parsed.search; }\n",
+    ))
+}
+
+fn trimmed_range(source: &str, base: usize, relative: &Range<usize>) -> Option<Range<usize>> {
+    let value = source.get(base + relative.start..base + relative.end)?;
+    let leading = value.len() - value.trim_start().len();
+    let trailing = value.len() - value.trim_end().len();
+    Some(base + relative.start + leading..base + relative.end - trailing)
+}
+
+fn assigned_identifier_before(source: &str, expression: usize) -> Option<String> {
+    let line_start = source.get(..expression)?.rfind('\n').map_or(0, |at| at + 1);
+    let prefix = source.get(line_start..expression)?;
+    let (left, right) = prefix.rsplit_once('=')?;
+    if !right.trim().is_empty() {
+        return None;
+    }
+    let name = left.split_ascii_whitespace().last()?.trim();
+    simple_identifier(name).then(|| name.to_owned())
+}
+
+fn contains_identifier_token(source: &str, needle: &str) -> bool {
+    source.match_indices(needle).any(|(at, _)| {
+        let identifier =
+            |character: char| character.is_ascii_alphanumeric() || matches!(character, '_' | '$');
+        source[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|character| !identifier(character))
+            && source[at + needle.len()..]
+                .chars()
+                .next()
+                .is_none_or(|character| !identifier(character))
+    })
+}
+
+fn trusted_http_base(expression: &str, source: &str, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let expression = expression.trim();
+    if literal_http_base(expression) {
+        return true;
+    }
+    let root_end = expression.find(['[', '.']).unwrap_or(expression.len());
+    let root = expression[..root_end].trim();
+    if !simple_identifier(root) {
+        return false;
+    }
+    let Some(initializer) = named_initializer(source, root) else {
+        return false;
+    };
+    if expression.len() == root_end {
+        return trusted_http_base(initializer, source, depth + 1);
+    }
+    let initializer = initializer.trim();
+    if initializer.starts_with('[') && initializer.ends_with(']') {
+        let Some(values) = split_top_level(
+            initializer
+                .get(1..initializer.len() - 1)
+                .unwrap_or_default(),
+            ',',
+        ) else {
+            return false;
+        };
+        let values = values
+            .iter()
+            .filter(|value| !value.trim().is_empty())
+            .collect::<Vec<_>>();
+        return !values.is_empty() && values.iter().all(|value| literal_http_base(value.trim()));
+    }
+    if initializer.starts_with('{') && initializer.ends_with('}') {
+        let Some(entries) = split_top_level(
+            initializer
+                .get(1..initializer.len() - 1)
+                .unwrap_or_default(),
+            ',',
+        ) else {
+            return false;
+        };
+        let entries = entries
+            .iter()
+            .filter(|entry| !entry.trim().is_empty())
+            .collect::<Vec<_>>();
+        return !entries.is_empty()
+            && entries.iter().all(|entry| {
+                let Some(parts) = split_top_level(entry, ':') else {
+                    return false;
+                };
+                parts.len() == 2
+                    && parts
+                        .get(1)
+                        .is_some_and(|value| literal_http_base(value.trim()))
+            });
+    }
+    false
+}
+
+fn literal_http_base(expression: &str) -> bool {
+    let expression = expression.trim();
+    let Some(quote) = expression.chars().next() else {
+        return false;
+    };
+    if !matches!(quote, '\'' | '"') || !expression.ends_with(quote) || expression.len() < 3 {
+        return false;
+    }
+    let value = &expression[1..expression.len() - 1];
+    let Some(rest) = value
+        .strip_prefix("https://")
+        .or_else(|| value.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty()
+        && !authority.contains(['@', '\\', '[', ']'])
+        && authority.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '.' | '-' | ':')
+        })
+}
+
+fn named_initializer<'a>(source: &'a str, name: &str) -> Option<&'a str> {
+    let mut initializers = Vec::new();
+    for keyword in ["const", "let"] {
+        let declaration = format!("{keyword} {name}");
+        for (at, _) in source.match_indices(&declaration) {
+            if !super::sink_binding::is_code_offset(source, at) {
+                continue;
+            }
+            let before = source[..at].chars().next_back();
+            if before.is_some_and(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '_' | '$')
+            }) {
+                continue;
+            }
+            let mut start = at + declaration.len();
+            let after_name = source.get(start..)?.chars().next();
+            if after_name.is_some_and(|character| {
+                character.is_ascii_alphanumeric() || matches!(character, '_' | '$')
+            }) {
+                continue;
+            }
+            start += source.get(start..)?.len() - source.get(start..)?.trim_start().len();
+            if source.as_bytes().get(start) != Some(&b'=') {
+                continue;
+            }
+            start += 1;
+            start += source.get(start..)?.len() - source.get(start..)?.trim_start().len();
+            let end = match source.as_bytes().get(start) {
+                Some(b'{') => matching_brace(source, start)?.saturating_add(1),
+                Some(b'[') => matching_square(source, start)?.saturating_add(1),
+                _ => source
+                    .get(start..)?
+                    .find([';', '\n'])
+                    .map_or(source.len(), |length| start + length),
+            };
+            initializers.push(source.get(start..end)?.trim());
+        }
+    }
+    let [initializer] = initializers.as_slice() else {
+        return None;
+    };
+    Some(initializer)
+}
+
+fn matching_square(source: &str, open: usize) -> Option<usize> {
+    if source.as_bytes().get(open) != Some(&b'[') {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut index = open;
+    while let Some(&byte) = bytes.get(index) {
+        if let Some(active) = quote {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(byte, b'\'' | b'"') {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Attach a guarded DNS lookup to an existing Node core `http(s).get/request` call. The operator
+/// preserves the URL, callback and literal request options, and declines the overloaded
+/// options-only form or dynamically assembled option objects rather than guessing their shape.
+fn pin_node_request_socket_lookup(finding: &Finding, source: &str) -> Option<String> {
+    if finding.class != VulnClass::Ssrf || source.contains("__jssPublicUrl") {
+        return None;
+    }
+    let callee = sink_callee(finding);
+    if !matches!(callee.as_str(), "get" | "request") {
+        return None;
+    }
+    let line_range = line_range(source, finding.sink.line as usize)?;
+    let line = source.get(line_range.clone())?;
+    let call = find_word(line, &callee)?;
+    let open = call + callee.len() + line.get(call + callee.len()..)?.find('(')?;
+    if !line.get(call + callee.len()..open)?.trim().is_empty() {
+        return None;
+    }
+    let global_open = line_range.start + open;
+    if !super::sink_binding::is_code_offset(source, line_range.start + call) {
+        return None;
+    }
+    let close = matching_paren(source, global_open)?;
+    let arguments = split_top_level_ranges(source.get(global_open + 1..close)?, ',')?;
+    if arguments.is_empty() || arguments.len() > 3 {
+        return None;
+    }
+    let first = trimmed_range(source, global_open + 1, arguments.first()?)?;
+    let raw = source.get(first.clone())?;
+    if raw.starts_with('{') || raw.is_empty() {
+        return None;
+    }
+
+    let mut edits = vec![(first, format!("__jssPublicUrl({raw})"))];
+    match arguments.as_slice() {
+        [_] => edits.push((close..close, ", { lookup: __jssLookup }".to_owned())),
+        [_, second] => {
+            let second = trimmed_range(source, global_open + 1, second)?;
+            let value = source.get(second.clone())?;
+            if value.starts_with('{') {
+                if contains_identifier_token(value, "lookup") {
+                    return None;
+                }
+                edits.push(object_tail_insertion(
+                    source,
+                    &second,
+                    "lookup: __jssLookup",
+                )?);
+            } else if callback_expression(value) {
+                edits.push((
+                    second.start..second.start,
+                    "{ lookup: __jssLookup }, ".to_owned(),
+                ));
+            } else {
+                return None;
+            }
+        }
+        [_, second, _] => {
+            let second = trimmed_range(source, global_open + 1, second)?;
+            let value = source.get(second.clone())?;
+            if !value.starts_with('{') || contains_identifier_token(value, "lookup") {
+                return None;
+            }
+            edits.push(object_tail_insertion(
+                source,
+                &second,
+                "lookup: __jssLookup",
+            )?);
+        }
+        _ => return None,
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut changed = source.to_owned();
+    for (range, replacement) in edits {
+        changed.replace_range(range, &replacement);
+    }
+    let imports = if source
+        .lines()
+        .any(|line| line.trim_start().starts_with("import "))
+    {
+        "import * as __jssDns from 'node:dns';\nimport * as __jssNet from 'node:net';\n"
+    } else {
+        "const __jssDns = require('node:dns');\nconst __jssNet = require('node:net');\n"
+    };
+    Some(insert_after_shebang(
+        &changed,
+        &format!("{imports}{SSRF_NODE_LOOKUP_HELPER}\n"),
+    ))
+}
+
+/// Pin Axios to guarded Node HTTP(S) agents. `proxy: false` is part of the security boundary: an
+/// ambient proxy would otherwise resolve and connect outside these agents. Axios' redirect layer
+/// carries the selected agent into each redirected request, so the lookup is repeated per hop.
+fn pin_axios_socket_lookup(finding: &Finding, source: &str) -> Option<String> {
+    if finding.class != VulnClass::Ssrf || source.contains("__jssHttpAgent") {
+        return None;
+    }
+    let callee = sink_callee(finding);
+    if !matches!(callee.as_str(), "get" | "head" | "request") {
+        return None;
+    }
+    let line_range = line_range(source, finding.sink.line as usize)?;
+    let line = source.get(line_range.clone())?;
+    let call = find_word(line, &callee)?;
+    if !line.get(..call)?.trim_end().ends_with("axios.") {
+        return None;
+    }
+    let open = call + callee.len() + line.get(call + callee.len()..)?.find('(')?;
+    if !line.get(call + callee.len()..open)?.trim().is_empty() {
+        return None;
+    }
+    let global_open = line_range.start + open;
+    if !super::sink_binding::is_code_offset(source, line_range.start + call) {
+        return None;
+    }
+    let close = matching_paren(source, global_open)?;
+    let arguments = split_top_level_ranges(source.get(global_open + 1..close)?, ',')?;
+    if arguments.is_empty() || arguments.len() > 2 {
+        return None;
+    }
+    let first = trimmed_range(source, global_open + 1, arguments.first()?)?;
+    let raw = source.get(first.clone())?;
+    if raw.starts_with('{') || raw.is_empty() {
+        return None;
+    }
+    let agents = "httpAgent: __jssHttpAgent, httpsAgent: __jssHttpsAgent, proxy: false";
+    let mut edits = vec![(first, format!("__jssPublicUrl({raw})"))];
+    match arguments.as_slice() {
+        [_] => edits.push((close..close, format!(", {{ {agents} }}"))),
+        [_, second] => {
+            let second = trimmed_range(source, global_open + 1, second)?;
+            let value = source.get(second.clone())?;
+            if !value.starts_with('{')
+                || ["httpAgent", "httpsAgent", "proxy", "lookup"]
+                    .iter()
+                    .any(|name| contains_identifier_token(value, name))
+            {
+                return None;
+            }
+            edits.push(object_tail_insertion(source, &second, agents)?);
+        }
+        _ => return None,
+    }
+    edits.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    let mut changed = source.to_owned();
+    for (range, replacement) in edits {
+        changed.replace_range(range, &replacement);
+    }
+    let imports = if source
+        .lines()
+        .any(|line| line.trim_start().starts_with("import "))
+    {
+        "import * as __jssHttp from 'node:http';\nimport * as __jssHttps from 'node:https';\nimport * as __jssDns from 'node:dns';\nimport * as __jssNet from 'node:net';\n"
+    } else {
+        "const __jssHttp = require('node:http');\nconst __jssHttps = require('node:https');\nconst __jssDns = require('node:dns');\nconst __jssNet = require('node:net');\n"
+    };
+    let helper = format!(
+        "{imports}{SSRF_NODE_LOOKUP_HELPER}\nconst __jssHttpAgent = new __jssHttp.Agent({{ lookup: __jssLookup }});\nconst __jssHttpsAgent = new __jssHttps.Agent({{ lookup: __jssLookup }});\n"
+    );
+    Some(insert_after_shebang(&changed, &helper))
+}
+
+fn object_tail_insertion(
+    source: &str,
+    object: &Range<usize>,
+    fields: &str,
+) -> Option<(Range<usize>, String)> {
+    let value = source.get(object.clone())?;
+    if !value.starts_with('{') || !value.ends_with('}') {
+        return None;
+    }
+    let body = value.get(1..value.len() - 1)?;
+    let trimmed = body.trim_end();
+    let insertion = if trimmed.trim_start().is_empty() {
+        format!(" {fields} ")
+    } else if trimmed.ends_with(',') {
+        format!(" {fields}")
+    } else {
+        format!(", {fields}")
+    };
+    let at = object.start.checked_add(1 + trimmed.len())?;
+    Some((at..at, insertion))
+}
+
+fn callback_expression(value: &str) -> bool {
+    let value = value.trim_start();
+    value.starts_with("function")
+        || value.starts_with("async ")
+        || value.starts_with('(')
+        || simple_identifier(value)
+        || value.contains("=>")
+}
+
+const SSRF_NODE_LOOKUP_HELPER: &str = r#"const __jssBlocked = new __jssNet.BlockList();
+for (const [address, prefix] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['169.254.0.0',16],['172.16.0.0',12],['192.0.0.0',24],['192.0.2.0',24],['192.88.99.0',24],['192.168.0.0',16],['198.18.0.0',15],['198.51.100.0',24],['203.0.113.0',24],['224.0.0.0',4],['240.0.0.0',4]]) __jssBlocked.addSubnet(address, prefix, 'ipv4');
+for (const [address, prefix] of [['::',128],['::1',128],['64:ff9b::',96],['100::',64],['2001::',32],['2001:db8::',32],['2002::',16],['fc00::',7],['fe80::',10],['ff00::',8]]) __jssBlocked.addSubnet(address, prefix, 'ipv6');
+function __jssAddress(address) { const dotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address); if (dotted) return [dotted[1], 'ipv4']; const hexadecimal = /^(?:::ffff:|(?:0*:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(address); if (hexadecimal) { const high = parseInt(hexadecimal[1], 16); const low = parseInt(hexadecimal[2], 16); return [[high >> 8, high & 255, low >> 8, low & 255].join('.'), 'ipv4']; } return [address, __jssNet.isIP(address) === 6 ? 'ipv6' : 'ipv4']; }
+function __jssIsPublic(address) { const [normalized, family] = __jssAddress(address); return __jssNet.isIP(normalized) !== 0 && !__jssBlocked.check(normalized, family); }
+function __jssLookup(hostname, options, callback) { const lookupOptions = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? options : {}); __jssDns.lookup(hostname, { ...lookupOptions, all: true, verbatim: true }, (error, addresses) => { if (error) return callback(error); if (!addresses.length || addresses.some(({ address }) => !__jssIsPublic(address))) return callback(new Error('blocked address')); if (lookupOptions.all) return callback(null, addresses); const selected = addresses.find(({ family }) => family === 4) || addresses[0]; callback(null, selected.address, selected.family); }); }
+function __jssPublicUrl(raw) { const target = new URL(String(raw)); if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw new TypeError('blocked URL'); const literal = target.hostname.replace(/^\[|\]$/g, ''); if (__jssNet.isIP(literal) && !__jssIsPublic(literal)) throw new TypeError('blocked address'); return target; }"#;
+
 /// Replace a raw global fetch with a socket-pinned HTTP(S) implementation. The emitted helper is
 /// compiled code owned by JSSpector, not recipe text. It validates literal and DNS addresses,
 /// normalizes IPv4-mapped IPv6, reuses the checked lookup for the actual socket, and revalidates
@@ -1640,11 +2118,17 @@ fn enforce_exact_host_allowlist(finding: &Finding, source: &str) -> Option<Strin
 
 const SSRF_SOCKET_HELPER: &str = r#"const __jssBlocked = new __jssNet.BlockList();
 for (const [address, prefix] of [['0.0.0.0',8],['10.0.0.0',8],['100.64.0.0',10],['127.0.0.0',8],['169.254.0.0',16],['172.16.0.0',12],['192.0.0.0',24],['192.0.2.0',24],['192.88.99.0',24],['192.168.0.0',16],['198.18.0.0',15],['198.51.100.0',24],['203.0.113.0',24],['224.0.0.0',4],['240.0.0.0',4]]) __jssBlocked.addSubnet(address, prefix, 'ipv4');
-for (const [address, prefix] of [['::',128],['::1',128],['64:ff9b::',96],['100::',64],['2001:db8::',32],['fc00::',7],['fe80::',10],['ff00::',8]]) __jssBlocked.addSubnet(address, prefix, 'ipv6');
-function __jssAddress(address) { const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address); return mapped ? [mapped[1], 'ipv4'] : [address, __jssNet.isIP(address) === 6 ? 'ipv6' : 'ipv4']; }
+for (const [address, prefix] of [['::',128],['::1',128],['64:ff9b::',96],['100::',64],['2001::',32],['2001:db8::',32],['2002::',16],['fc00::',7],['fe80::',10],['ff00::',8]]) __jssBlocked.addSubnet(address, prefix, 'ipv6');
+function __jssAddress(address) {
+  const dotted = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(address);
+  if (dotted) return [dotted[1], 'ipv4'];
+  const hexadecimal = /^(?:::ffff:|(?:0*:){5}ffff:)([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(address);
+  if (hexadecimal) { const high = parseInt(hexadecimal[1], 16); const low = parseInt(hexadecimal[2], 16); return [[high >> 8, high & 255, low >> 8, low & 255].join('.'), 'ipv4']; }
+  return [address, __jssNet.isIP(address) === 6 ? 'ipv6' : 'ipv4'];
+}
 function __jssIsPublic(address) { const [normalized, family] = __jssAddress(address); return __jssNet.isIP(normalized) !== 0 && !__jssBlocked.check(normalized, family); }
 function __jssLookup(hostname, options, callback) {
-  const lookupOptions = typeof options === 'object' ? options : {};
+  const lookupOptions = typeof options === 'number' ? { family: options } : (options && typeof options === 'object' ? options : {});
   __jssDns.lookup(hostname, { ...lookupOptions, all: true, verbatim: true }, (error, addresses) => {
     if (error) return callback(error);
     if (!addresses.length || addresses.some(({ address }) => !__jssIsPublic(address))) return callback(new Error('blocked address'));
@@ -1653,23 +2137,71 @@ function __jssLookup(hostname, options, callback) {
     callback(null, selected.address, selected.family);
   });
 }
-async function __jssSafeFetch(raw, init = {}, redirects = 0) {
-  if (redirects > 5) throw new Error('too many redirects');
-  const target = new URL(String(raw));
-  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw new Error('blocked URL');
+function __jssResponseHeaders(rawHeaders) {
+  const headers = new Headers();
+  for (let index = 0; index < rawHeaders.length; index += 2) headers.append(rawHeaders[index], rawHeaders[index + 1]);
+  return headers;
+}
+function __jssAbortReason(signal) { return signal && signal.reason ? signal.reason : new DOMException('This operation was aborted', 'AbortError'); }
+async function __jssSafeFetch(raw, init = {}, redirects = 0, prepared) {
+  if (redirects > 20) throw new TypeError('redirect count exceeded');
+  const input = prepared || new Request(raw, init);
+  const target = new URL(input.url);
+  if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) throw new TypeError('blocked URL');
   const literal = target.hostname.replace(/^\[|\]$/g, '');
-  if (__jssNet.isIP(literal) && !__jssIsPublic(literal)) throw new Error('blocked address');
+  if (__jssNet.isIP(literal) && !__jssIsPublic(literal)) throw new TypeError('blocked address');
+  if (input.signal.aborted) throw __jssAbortReason(input.signal);
+  const method = input.method.toUpperCase();
+  const body = input.body && !['GET', 'HEAD'].includes(method) ? Buffer.from(await input.arrayBuffer()) : null;
+  const headers = Object.fromEntries(input.headers.entries());
+  delete headers.host;
   const transport = target.protocol === 'https:' ? __jssHttps : __jssHttp;
   return new Promise((resolve, reject) => {
-    const request = transport.request(target, { method: init.method || 'GET', headers: init.headers, lookup: __jssLookup }, (upstream) => {
-      if (upstream.statusCode >= 300 && upstream.statusCode < 400 && upstream.headers.location) { upstream.resume(); __jssSafeFetch(new URL(upstream.headers.location, target), init, redirects + 1).then(resolve, reject); return; }
+    let settled = false;
+    const cleanup = () => input.signal.removeEventListener('abort', abort);
+    const fail = (error) => { if (!settled) { settled = true; cleanup(); reject(error); } };
+    const outbound = transport.request(target, { method, headers, lookup: __jssLookup }, (upstream) => {
+      const status = upstream.statusCode || 0;
+      const location = upstream.headers.location;
+      if (status >= 300 && status < 400 && location) {
+        if (input.redirect === 'error') { upstream.resume(); fail(new TypeError('redirect mode is set to error')); return; }
+        if (input.redirect === 'follow') {
+          upstream.resume();
+          let nextMethod = method;
+          let nextBody = body;
+          const nextHeaders = new Headers(input.headers);
+          if (status === 303 && method !== 'HEAD' || (status === 301 || status === 302) && method === 'POST') {
+            nextMethod = 'GET';
+            nextBody = null;
+            for (const name of ['content-encoding', 'content-language', 'content-length', 'content-location', 'content-type']) nextHeaders.delete(name);
+          }
+          const nextTarget = new URL(location, target);
+          if (nextTarget.origin !== target.origin) for (const name of ['authorization', 'cookie', 'proxy-authorization']) nextHeaders.delete(name);
+          const next = new Request(nextTarget, { method: nextMethod, headers: nextHeaders, body: nextBody, redirect: input.redirect, signal: input.signal });
+          settled = true;
+          cleanup();
+          __jssSafeFetch(nextTarget, {}, redirects + 1, next).then(resolve, reject);
+          return;
+        }
+      }
       const chunks = [];
       upstream.on('data', (chunk) => chunks.push(chunk));
-      upstream.on('end', () => resolve(new Response(Buffer.concat(chunks), { status: upstream.statusCode, headers: upstream.headers })));
+      upstream.on('error', fail);
+      upstream.on('end', () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        const nullBody = method === 'HEAD' || [101, 204, 205, 304].includes(status);
+        const response = new Response(nullBody ? null : Buffer.concat(chunks), { status, statusText: upstream.statusMessage || '', headers: __jssResponseHeaders(upstream.rawHeaders) });
+        Object.defineProperties(response, { url: { value: target.href }, redirected: { value: redirects > 0 } });
+        resolve(response);
+      });
     });
-    request.on('error', reject);
-    if (init.body != null) request.write(init.body);
-    request.end();
+    const abort = () => outbound.destroy(__jssAbortReason(input.signal));
+    input.signal.addEventListener('abort', abort, { once: true });
+    outbound.on('error', fail);
+    if (body) outbound.write(body);
+    outbound.end();
   });
 }"#;
 
@@ -2131,6 +2663,49 @@ fn split_top_level(source: &str, separator: char) -> Option<Vec<String>> {
         return None;
     }
     parts.push(source.get(start..)?.to_owned());
+    Some(parts)
+}
+
+fn split_top_level_ranges(source: &str, separator: char) -> Option<Vec<Range<usize>>> {
+    let bytes = source.as_bytes();
+    let separator = separator as u8;
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut quote = None;
+    let mut index = 0usize;
+    while let Some(&byte) = bytes.get(index) {
+        if let Some(active) = quote {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == active {
+                quote = None;
+            }
+            index += 1;
+            continue;
+        }
+        if matches!(byte, b'\'' | b'"' | b'`') {
+            quote = Some(byte);
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.checked_sub(1)?,
+            _ if byte == separator && depth == 0 => {
+                parts.push(start..index);
+                start = index + 1;
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    if quote.is_some() || depth != 0 {
+        return None;
+    }
+    parts.push(start..source.len());
     Some(parts)
 }
 
@@ -3421,7 +3996,10 @@ try {\n\
         .unwrap();
         assert!(changed.contains("return __jssSafeFetch(req.query.url)"));
         assert!(changed.contains("lookup: __jssLookup"));
-        assert!(changed.contains("new Response(Buffer.concat(chunks)"));
+        assert!(changed.contains("statusText: upstream.statusMessage"));
+        assert!(changed.contains("url: { value: target.href }"));
+        assert!(changed.contains("input.signal.addEventListener('abort'"));
+        assert!(changed.contains("[101, 204, 205, 304].includes(status)"));
         assert!(!changed.contains("['::ffff:0:0',"));
     }
 
@@ -3437,6 +4015,191 @@ try {\n\
             "export const runtime = \"edge\"\nasync function handler(req) {\n  return fetch(req.query.url)\n}\n",
             "Deno.serve((req) => fetch(req.query.url))\n\n\n\nfetch(req.query.url)\n",
             "export default { async fetch(req) { return fetch(req.query.url) } }\n\n\n\nfetch(req.query.url)\n",
+        ] {
+            assert!(materialize_fix(&finding, source, &recipe).is_none());
+        }
+    }
+
+    #[test]
+    fn ssrf_socket_helper_preserves_response_metadata_redirects_and_null_bodies() {
+        if std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let script = format!(
+            r#"const assert = require('node:assert/strict');
+const EventEmitter = require('node:events');
+const __jssNet = require('node:net');
+const __jssDns = require('node:dns');
+let mode = 'null';
+let requests = 0;
+const transport = {{
+  request(target, options, callback) {{
+    const outbound = new EventEmitter();
+    outbound.write = () => {{}};
+    outbound.destroy = (error) => outbound.emit('error', error);
+    outbound.end = () => queueMicrotask(() => {{
+      const upstream = new EventEmitter();
+      upstream.resume = () => {{}};
+      upstream.headers = {{}};
+      upstream.rawHeaders = [];
+      if (mode === 'null') {{ upstream.statusCode = 204; upstream.statusMessage = 'No Content'; }}
+      else if (requests++ === 0) {{ upstream.statusCode = 302; upstream.statusMessage = 'Found'; upstream.headers.location = '/final'; upstream.rawHeaders = ['location', '/final']; }}
+      else {{ upstream.statusCode = 200; upstream.statusMessage = 'OK'; upstream.rawHeaders = ['content-type', 'text/plain']; }}
+      callback(upstream);
+      queueMicrotask(() => {{ if (upstream.statusCode === 200) upstream.emit('data', Buffer.from('ok')); upstream.emit('end'); }});
+    }});
+    return outbound;
+  }}
+}};
+const __jssHttp = transport;
+const __jssHttps = transport;
+{SSRF_SOCKET_HELPER}
+(async () => {{
+  const empty = await __jssSafeFetch('https://example.com/empty');
+  assert.equal(empty.status, 204);
+  assert.equal(empty.statusText, 'No Content');
+  assert.equal(empty.url, 'https://example.com/empty');
+  assert.equal(await empty.text(), '');
+  mode = 'redirect';
+  requests = 0;
+  const redirected = await __jssSafeFetch('https://example.com/start');
+  assert.equal(redirected.status, 200);
+  assert.equal(redirected.statusText, 'OK');
+  assert.equal(redirected.url, 'https://example.com/final');
+  assert.equal(redirected.redirected, true);
+  assert.equal(await redirected.text(), 'ok');
+}})().catch((error) => {{ console.error(error); process.exitCode = 1; }});
+"#
+        );
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn trusted_base_operator_anchors_literal_and_closed_upstream_sets() {
+        let recipe = typed_recipe("ssrf", "", FixOperator::AnchorSsrfToTrustedUrlBase);
+
+        let worker = "const UPSTREAMS = {\n  gemini: 'https://generativelanguage.googleapis.com',\n  aicode: 'https://aicode.googleapis.com',\n};\nexport default { async fetch(request) {\n  const url = new URL(request.url);\n  let alias = 'gemini';\n  let rest = url.pathname;\n  const upstream = new URL(rest + url.search, UPSTREAMS[alias]);\n  return fetch(upstream.toString());\n} };\n";
+        let mut finding = finding(9);
+        finding.class = VulnClass::Ssrf;
+        finding.sink.api = "fetch".to_owned();
+        finding.sink.arg = "upstream.toString()".to_owned();
+        let changed = materialize_fix(&finding, worker, &recipe).unwrap();
+        assert!(changed.contains("new URL(__jssOriginPath(rest + url.search), UPSTREAMS[alias])"));
+
+        let fixed = "export default { async fetch(request) {\n  const incoming = new URL(request.url);\n  const upstream = new URL(incoming.pathname + incoming.search, \"https://bytebury.com\");\n  return fetch(upstream.toString());\n} };\n";
+        finding.sink.line = 4;
+        let changed = materialize_fix(&finding, fixed, &recipe).unwrap();
+        assert!(changed.contains("new URL(__jssOriginPath(incoming.pathname + incoming.search), \"https://bytebury.com\")"));
+
+        let load_balancer = "const http = require('http');\nconst targets = ['http://localhost:4000', 'http://localhost:4001'];\nlet i = 0;\nhttp.createServer((req) => {\n  const target = targets[i++ % targets.length];\n  const url = new URL(req.url, target);\n  return http.request(url);\n});\n";
+        finding.sink.api = "http.request".to_owned();
+        finding.sink.arg = "url".to_owned();
+        finding.sink.line = 7;
+        let changed = materialize_fix(&finding, load_balancer, &recipe).unwrap();
+        assert!(changed.contains("new URL(__jssOriginPath(req.url), target)"));
+    }
+
+    #[test]
+    fn trusted_base_operator_declines_dynamic_or_mixed_bases() {
+        let recipe = typed_recipe("ssrf", "", FixOperator::AnchorSsrfToTrustedUrlBase);
+        let mut finding = finding(2);
+        finding.class = VulnClass::Ssrf;
+        finding.sink.api = "fetch".to_owned();
+        finding.sink.arg = "target".to_owned();
+        for source in [
+            "const target = new URL(req.url, req.query.base);\nfetch(target);\n",
+            "const bases = { safe: 'https://example.com', other: process.env.UPSTREAM };\nconst target = new URL(req.url, bases[req.query.key]);\nfetch(target);\n",
+            "const target = new URL(req.url);\nfetch(target);\n",
+            "// example: new URL(req.url, 'https://safe.example')\nconst target = new URL(req.url);\nfetch(target);\n",
+        ] {
+            assert!(materialize_fix(&finding, source, &recipe).is_none());
+        }
+    }
+
+    #[test]
+    fn node_request_operator_pins_literal_options_to_the_socket() {
+        let recipe = typed_recipe("ssrf", "", FixOperator::PinNodeRequestSocketLookup);
+        let source = "const http = require('http');\nconst https = require('https');\nfunction follow(targetUrl) {\n  const target = new URL(targetUrl);\n  const client = target.protocol === 'https:' ? https : http;\n  return client.get(targetUrl, {\n    headers: { Accept: '*/*' }\n  }, (response) => response.resume());\n}\n";
+        let mut finding = finding(6);
+        finding.class = VulnClass::Ssrf;
+        finding.sink.api = "http.get".to_owned();
+        finding.sink.arg = "targetUrl".to_owned();
+        let changed = materialize_fix(&finding, source, &recipe).unwrap();
+        assert!(changed.contains("client.get(__jssPublicUrl(targetUrl), {"));
+        assert!(changed.contains("}, lookup: __jssLookup"));
+        assert!(changed.contains("all: true, verbatim: true"));
+        assert!(changed.contains("::ffff:"));
+    }
+
+    #[test]
+    fn node_request_operator_adds_options_before_a_callback_and_declines_dynamic_options() {
+        let recipe = typed_recipe("ssrf", "", FixOperator::PinNodeRequestSocketLookup);
+        let mut finding = finding(2);
+        finding.class = VulnClass::Ssrf;
+        finding.sink.api = "http.get".to_owned();
+        finding.sink.arg = "targetUrl".to_owned();
+        let callback =
+            "const http = require('http');\nhttp.get(targetUrl, response => response.resume());\n";
+        let changed = materialize_fix(&finding, callback, &recipe).unwrap();
+        assert!(
+            changed.contains(
+                "http.get(__jssPublicUrl(targetUrl), { lookup: __jssLookup }, response =>"
+            )
+        );
+
+        let dynamic =
+            "const http = require('http');\nhttp.get(targetUrl, requestOptions, callback);\n";
+        assert!(materialize_fix(&finding, dynamic, &recipe).is_none());
+        let options_only =
+            "const http = require('http');\nhttp.get({ hostname: req.query.host }, callback);\n";
+        assert!(materialize_fix(&finding, options_only, &recipe).is_none());
+    }
+
+    #[test]
+    fn axios_operator_pins_both_agents_and_preserves_request_options() {
+        let recipe = typed_recipe("ssrf", "", FixOperator::PinAxiosSocketLookup);
+        let source = "const axios = require('axios');\nasync function stream(videoURL, range) {\n  return axios.get(videoURL, {\n    headers: { Range: range },\n    responseType: 'stream',\n    timeout: 10000,\n    maxRedirects: 5\n  });\n}\n";
+        let mut finding = finding(3);
+        finding.class = VulnClass::Ssrf;
+        finding.sink.api = "http-client.get".to_owned();
+        finding.sink.arg = "videoURL".to_owned();
+        let changed = materialize_fix(&finding, source, &recipe).unwrap();
+        assert!(changed.contains("axios.get(__jssPublicUrl(videoURL), {"));
+        assert!(
+            changed
+                .contains("httpAgent: __jssHttpAgent, httpsAgent: __jssHttpsAgent, proxy: false")
+        );
+        assert!(changed.contains("responseType: 'stream'"));
+        assert!(changed.contains("timeout: 10000"));
+        assert!(changed.contains("maxRedirects: 5"));
+        assert!(changed.contains("new __jssHttp.Agent({ lookup: __jssLookup })"));
+        assert!(changed.contains("new __jssHttps.Agent({ lookup: __jssLookup })"));
+    }
+
+    #[test]
+    fn axios_operator_declines_dynamic_or_preconfigured_transport_options() {
+        let recipe = typed_recipe("ssrf", "", FixOperator::PinAxiosSocketLookup);
+        let mut finding = finding(2);
+        finding.class = VulnClass::Ssrf;
+        finding.sink.api = "http-client.get".to_owned();
+        finding.sink.arg = "url".to_owned();
+        for source in [
+            "const axios = require('axios');\naxios.get(url, options);\n",
+            "const axios = require('axios');\naxios.get(url, { proxy: proxyConfig });\n",
+            "const client = require('axios').create();\nclient.get(url, {});\n",
         ] {
             assert!(materialize_fix(&finding, source, &recipe).is_none());
         }

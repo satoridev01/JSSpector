@@ -1095,11 +1095,12 @@ fn cloudflare_public_fetch_candidate(root: &Path, finding: &Finding) -> Option<C
         return None;
     }
     let file = nearest_wrangler_config(root, fix_file(finding))?;
-    if file.extension().and_then(|extension| extension.to_str()) != Some("toml") {
-        return None;
-    }
     let original = std::fs::read_to_string(root.join(&file)).ok()?;
-    let content = add_cloudflare_strict_public_flag(&original)?;
+    let content = match file.extension().and_then(|extension| extension.to_str()) {
+        Some("toml") => add_cloudflare_strict_public_flag(&original)?,
+        Some("json" | "jsonc") => add_cloudflare_strict_public_flag_json(&original)?,
+        _ => return None,
+    };
     Some(Candidate {
         strategy: "platform-config-validated".to_owned(),
         file: file.to_string_lossy().replace('\\', "/"),
@@ -1185,6 +1186,247 @@ fn add_cloudflare_strict_public_flag(original: &str) -> Option<String> {
     })
 }
 
+/// Minimal JSON/JSONC equivalent of the TOML edit. Wrangler accepts both config forms; finding
+/// them but declining them made the platform recipe silently inapplicable. Only a literal top-level
+/// flags array (or its absence) is edited, and Wrangler remains the authority that accepts or
+/// rejects the resulting configuration.
+fn add_cloudflare_strict_public_flag_json(original: &str) -> Option<String> {
+    if let Some(value) = jsonc_top_level_property_value(original, "compatibility_flags") {
+        if original.as_bytes().get(value) != Some(&b'[') {
+            return None;
+        }
+        let open = value;
+        let close = matching_json_array(original, open)?;
+        let body = original.get(open + 1..close)?;
+        if body.contains("global_fetch_strictly_public") {
+            return None;
+        }
+        let mut flags = body
+            .split(',')
+            .map(str::trim)
+            .filter(|flag| !flag.is_empty())
+            .filter(|flag| !flag.contains("global_fetch_private_origin"))
+            .map(ToOwned::to_owned)
+            .collect::<Vec<_>>();
+        flags.push("\"global_fetch_strictly_public\"".to_owned());
+        let replacement = if body.contains('\n') {
+            let indent = body
+                .lines()
+                .find(|line| !line.trim().is_empty())
+                .map(|line| &line[..line.len() - line.trim_start().len()])
+                .unwrap_or("    ");
+            format!("\n{}{}\n  ", indent, flags.join(&format!(",\n{indent}")))
+        } else {
+            format!(
+                "{}{}{}",
+                if body.trim().is_empty() { "" } else { " " },
+                flags.join(", "),
+                if body.trim().is_empty() { "" } else { " " }
+            )
+        };
+        return Some(format!(
+            "{}{}{}",
+            &original[..open + 1],
+            replacement,
+            &original[close..]
+        ));
+    }
+
+    let open = jsonc_root_object_open(original)?;
+    let tail = original.get(open + 1..)?;
+    let empty = tail.trim_start().starts_with('}');
+    let property = if empty {
+        "\n  \"compatibility_flags\": [\"global_fetch_strictly_public\"]\n"
+    } else {
+        "\n  \"compatibility_flags\": [\"global_fetch_strictly_public\"],"
+    };
+    Some(format!(
+        "{}{}{}",
+        &original[..open + 1],
+        property,
+        &original[open + 1..]
+    ))
+}
+
+fn jsonc_root_object_open(source: &str) -> Option<usize> {
+    let mut cursor = 0usize;
+    skip_jsonc_trivia(source, &mut cursor)?;
+    (source.as_bytes().get(cursor) == Some(&b'{')).then_some(cursor)
+}
+
+fn jsonc_top_level_property_value(source: &str, key: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let root = jsonc_root_object_open(source)?;
+    let mut cursor = root + 1;
+    loop {
+        skip_jsonc_trivia(source, &mut cursor)?;
+        match bytes.get(cursor) {
+            Some(b'}') | None => return None,
+            Some(b'"') => {}
+            _ => return None,
+        }
+        let key_end = json_string_end(source, cursor)?;
+        let property = source.get(cursor + 1..key_end - 1)?;
+        cursor = key_end;
+        skip_jsonc_trivia(source, &mut cursor)?;
+        if bytes.get(cursor) != Some(&b':') {
+            return None;
+        }
+        cursor += 1;
+        skip_jsonc_trivia(source, &mut cursor)?;
+        if property == key {
+            return Some(cursor);
+        }
+        cursor = jsonc_value_end(source, cursor)?;
+        skip_jsonc_trivia(source, &mut cursor)?;
+        match bytes.get(cursor) {
+            Some(b',') => cursor += 1,
+            Some(b'}') => return None,
+            _ => return None,
+        }
+    }
+}
+
+fn skip_jsonc_trivia(source: &str, cursor: &mut usize) -> Option<()> {
+    let bytes = source.as_bytes();
+    loop {
+        while bytes.get(*cursor).is_some_and(u8::is_ascii_whitespace) {
+            *cursor += 1;
+        }
+        if bytes.get(*cursor..(*cursor).saturating_add(2)) == Some(b"//") {
+            *cursor = source
+                .get(*cursor..)?
+                .find('\n')
+                .map_or(bytes.len(), |offset| *cursor + offset + 1);
+        } else if bytes.get(*cursor..(*cursor).saturating_add(2)) == Some(b"/*") {
+            *cursor += source.get((*cursor).saturating_add(2)..)?.find("*/")? + 4;
+        } else {
+            return Some(());
+        }
+    }
+}
+
+fn json_string_end(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut cursor = start + 1;
+    while let Some(&byte) = bytes.get(cursor) {
+        match byte {
+            b'\\' => cursor = cursor.saturating_add(2),
+            b'"' => return Some(cursor + 1),
+            _ => cursor += 1,
+        }
+    }
+    None
+}
+
+fn jsonc_value_end(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    match bytes.get(start) {
+        Some(b'"') => return json_string_end(source, start),
+        Some(b'{' | b'[') => {}
+        Some(_) => {
+            let mut cursor = start;
+            loop {
+                if bytes.get(cursor..cursor.saturating_add(2)) == Some(b"//")
+                    || bytes.get(cursor..cursor.saturating_add(2)) == Some(b"/*")
+                {
+                    skip_jsonc_trivia(source, &mut cursor)?;
+                    continue;
+                }
+                match bytes.get(cursor) {
+                    Some(b',' | b'}') => return Some(cursor),
+                    Some(_) => cursor += 1,
+                    None => return None,
+                }
+            }
+        }
+        None => return None,
+    }
+    let (left, right) = if bytes.get(start) == Some(&b'{') {
+        (b'{', b'}')
+    } else {
+        (b'[', b']')
+    };
+    let mut depth = 0usize;
+    let mut cursor = start;
+    while let Some(&byte) = bytes.get(cursor) {
+        if byte == b'"' {
+            cursor = json_string_end(source, cursor)?;
+            continue;
+        }
+        if bytes.get(cursor..cursor.saturating_add(2)) == Some(b"//")
+            || bytes.get(cursor..cursor.saturating_add(2)) == Some(b"/*")
+        {
+            skip_jsonc_trivia(source, &mut cursor)?;
+            continue;
+        }
+        if byte == left {
+            depth += 1;
+        } else if byte == right {
+            depth = depth.checked_sub(1)?;
+            if depth == 0 {
+                return Some(cursor + 1);
+            }
+        }
+        cursor += 1;
+    }
+    None
+}
+
+fn matching_json_array(source: &str, open: usize) -> Option<usize> {
+    if source.as_bytes().get(open) != Some(&b'[') {
+        return None;
+    }
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut string = false;
+    let mut index = open;
+    while let Some(&byte) = bytes.get(index) {
+        if string {
+            if byte == b'\\' {
+                index += 2;
+                continue;
+            }
+            if byte == b'"' {
+                string = false;
+            }
+            index += 1;
+            continue;
+        }
+        if byte == b'"' {
+            string = true;
+            index += 1;
+            continue;
+        }
+        if bytes.get(index..index + 2) == Some(b"//") {
+            index = source
+                .get(index..)?
+                .find('\n')
+                .map_or(bytes.len(), |offset| index + offset + 1);
+            continue;
+        }
+        if bytes.get(index..index + 2) == Some(b"/*") {
+            index += source.get(index + 2..)?.find("*/")? + 4;
+            continue;
+        }
+        match byte {
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
 fn toml_array_bounds(source: &str, key: &str) -> Option<(usize, usize)> {
     let mut offset = 0;
     for line in source.split_inclusive('\n') {
@@ -1217,14 +1459,7 @@ fn validate_cloudflare_public_fetch(
     std::fs::write(&path, &candidate.content)
         .map_err(|error| format!("writing {} for validation: {error}", candidate.file))?;
     let directory = path.parent().unwrap_or(root);
-    let local = directory.join("node_modules/.bin/wrangler");
-    let mut command = if local.is_file() {
-        Command::new(local)
-    } else {
-        let mut command = Command::new("npx");
-        command.args(["--no-install", "wrangler"]);
-        command
-    };
+    let mut command = wrangler_command(root, directory);
     command
         .args(["deploy", "--dry-run", "--config"])
         .arg(path.file_name().unwrap_or_default())
@@ -1240,6 +1475,49 @@ fn validate_cloudflare_public_fetch(
         (Err(error), Ok(())) => Err(error),
         (Ok(()), Ok(())) => Ok(()),
     }
+}
+
+/// Prefer a verifier-provisioned or checkout-local Wrangler, including a monorepo ancestor. When
+/// the target has no Wrangler dependency, use one pinned compiler with an explicit noninteractive
+/// install instead of `npx --no-install`, which merely failed (or prompted) on the Worker projects
+/// that most need this platform repair. npm's cache makes subsequent validations offline-fast.
+fn wrangler_command(root: &Path, directory: &Path) -> Command {
+    if let Some(configured) = std::env::var_os("JSSPECTOR_WRANGLER") {
+        let configured = PathBuf::from(configured);
+        if configured.is_file() {
+            return Command::new(configured);
+        }
+    }
+    let mut ancestor = Some(directory);
+    while let Some(at) = ancestor {
+        let local = at.join("node_modules/.bin/wrangler");
+        if local.is_file() {
+            return Command::new(local);
+        }
+        if at == root {
+            break;
+        }
+        ancestor = at.parent().filter(|parent| parent.starts_with(root));
+    }
+    for directory in std::env::var_os("PATH")
+        .as_deref()
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+    {
+        let binary = directory.join("wrangler");
+        if binary.is_file() {
+            return Command::new(binary);
+        }
+    }
+    let mut command = Command::new("npx");
+    command.args([
+        "--yes",
+        "--prefer-offline",
+        "--package=wrangler@4.56.0",
+        "wrangler",
+    ]);
+    command
 }
 
 fn run_platform_command(mut command: Command, timeout: Duration) -> Result<(), String> {
@@ -1488,10 +1766,10 @@ pub(crate) fn check(
                 match target.reproduce() {
                     Outcome::NotReproduced { .. } => {
                         if let Some(gateway_prefix) = fixed_https_gateway.as_deref() {
-                            target.keeps_gateway_html(
-                                gateway_benign.as_ref().expect("set above"),
-                                gateway_prefix,
-                            )
+                            let gateway_control = gateway_benign.as_ref().ok_or_else(|| {
+                                "the gateway benign control is unavailable".to_owned()
+                            })?;
+                            target.keeps_gateway_html(gateway_control, gateway_prefix)
                         } else {
                             target.keeps(benign)
                         }?;
@@ -1547,7 +1825,10 @@ pub(crate) fn check(
         }
     }
     if let Some(gateway_prefix) = fixed_https_gateway.as_deref() {
-        target.keeps_gateway_html(gateway_benign.as_ref().expect("set above"), gateway_prefix)
+        let gateway_control = gateway_benign
+            .as_ref()
+            .ok_or_else(|| "the gateway benign control is unavailable".to_owned())?;
+        target.keeps_gateway_html(gateway_control, gateway_prefix)
     } else {
         target.keeps(benign)
     }?;
@@ -1559,14 +1840,24 @@ fn sink_file(finding: &Finding) -> &str {
     finding.sink.file.as_deref().unwrap_or(&finding.file)
 }
 
-/// Repair where request data enters the flow. For a cross-file finding this avoids weakening or
-/// rewriting a shared low-level sink when the route can constrain the input instead.
+/// Repair where request data enters the flow, except for SSRF. A DNS-rebinding-safe SSRF repair
+/// must control the socket lookup used by the outbound client, so a cross-file SSRF is repaired at
+/// its transport sink. Other classes keep the request-facing boundary to avoid unnecessarily
+/// rewriting a shared low-level helper.
 fn fix_file(finding: &Finding) -> &str {
-    &finding.file
+    if finding.class == VulnClass::Ssrf {
+        sink_file(finding)
+    } else {
+        &finding.file
+    }
 }
 
 fn fix_line(finding: &Finding) -> usize {
-    finding.source.line as usize
+    if finding.class == VulnClass::Ssrf && finding.sink.file.is_some() {
+        finding.sink.line as usize
+    } else {
+        finding.source.line as usize
+    }
 }
 
 /// Whether the change still makes the sink's call: a "fix" that deletes the vulnerable call (or the
@@ -2652,6 +2943,21 @@ mod tests {
     }
 
     #[test]
+    fn a_cross_file_ssrf_is_fixed_at_the_transport_sink() {
+        let mut f = finding(
+            VulnClass::Ssrf,
+            "routes/proxy.js",
+            ("fetch", "url", 40, 22),
+            ("req.query.url", 6, 15),
+            &[],
+        );
+        f.sink.file = Some("lib/public-fetch.js".to_owned());
+        assert_eq!(sink_file(&f), "lib/public-fetch.js");
+        assert_eq!(fix_file(&f), "lib/public-fetch.js");
+        assert_eq!(fix_line(&f), 40);
+    }
+
+    #[test]
     fn an_ssrf_dns_preflight_without_connection_pinning_is_not_a_fix() {
         let f = finding(
             VulnClass::Ssrf,
@@ -2798,6 +3104,38 @@ const response = await safeGet(req.body.url);\n";
             .unwrap()
             .contains("compatibility_flags = [\"global_fetch_strictly_public\"]")
         );
+        assert_eq!(
+            add_cloudflare_strict_public_flag_json(
+                "{\n  \"name\": \"worker\",\n  \"compatibility_flags\": [\"nodejs_compat\", \"global_fetch_private_origin\"]\n}\n"
+            )
+            .as_deref(),
+            Some(
+                "{\n  \"name\": \"worker\",\n  \"compatibility_flags\": [ \"nodejs_compat\", \"global_fetch_strictly_public\" ]\n}\n"
+            )
+        );
+        assert_eq!(
+            add_cloudflare_strict_public_flag_json("{}\n").as_deref(),
+            Some("{\n  \"compatibility_flags\": [\"global_fetch_strictly_public\"]\n}\n")
+        );
+        let commented = add_cloudflare_strict_public_flag_json(
+            "{\n  // \"compatibility_flags\": [\"nodejs_compat\"],\n  \"name\": \"worker\"\n}\n",
+        )
+        .unwrap();
+        let active = jsonc_top_level_property_value(&commented, "compatibility_flags").unwrap();
+        assert!(commented[active..].starts_with("[\"global_fetch_strictly_public\"]"));
+
+        let nested = add_cloudflare_strict_public_flag_json(
+            "{\n  \"env\": { \"production\": { \"compatibility_flags\": [\"nodejs_compat\"] } }\n}\n",
+        )
+        .unwrap();
+        let active = jsonc_top_level_property_value(&nested, "compatibility_flags").unwrap();
+        assert!(nested[active..].starts_with("[\"global_fetch_strictly_public\"]"));
+        assert!(
+            add_cloudflare_strict_public_flag_json(
+                "{ \"compatibility_flags\": \"nodejs_compat\" }"
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -2826,6 +3164,40 @@ const response = await safeGet(req.body.url);\n";
         assert_eq!(candidate.file, "apps/a/wrangler.toml");
         assert!(candidate.content.contains("global_fetch_strictly_public"));
         assert!(!candidate.content.contains("name = \"b\""));
+    }
+
+    #[test]
+    fn cloudflare_candidate_supports_wrangler_jsonc() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("worker/src")).unwrap();
+        std::fs::write(
+            root.path().join("worker/wrangler.jsonc"),
+            "{\n  // worker config\n  \"name\": \"worker\",\n  \"compatibility_date\": \"2026-09-21\"\n}\n",
+        )
+        .unwrap();
+        let ssrf = finding(
+            VulnClass::Ssrf,
+            "worker/src/index.js",
+            ("fetch", "url", 2, 1),
+            ("req.url", 1, 1),
+            &[],
+        );
+        let candidate = cloudflare_public_fetch_candidate(root.path(), &ssrf).unwrap();
+        assert_eq!(candidate.file, "worker/wrangler.jsonc");
+        assert!(candidate.content.contains("global_fetch_strictly_public"));
+        assert!(candidate.content.contains("// worker config"));
+    }
+
+    #[test]
+    fn wrangler_validation_finds_a_monorepo_ancestor_install() {
+        let root = tempfile::tempdir().unwrap();
+        let project = root.path().join("apps/worker");
+        std::fs::create_dir_all(root.path().join("node_modules/.bin")).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        let wrangler = root.path().join("node_modules/.bin/wrangler");
+        std::fs::write(&wrangler, "stub").unwrap();
+        let command = wrangler_command(root.path(), &project);
+        assert_eq!(command.get_program(), wrangler.as_os_str());
     }
 
     #[cfg(unix)]

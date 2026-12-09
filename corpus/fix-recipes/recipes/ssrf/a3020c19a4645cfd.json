@@ -1,0 +1,21 @@
+{
+  "schema_version": 2,
+  "kind": "fix",
+  "id": "a3020c19a4645cfd",
+  "class": "ssrf",
+  "sink": "",
+  "introduces": [],
+  "note": "For an attacker-controlled URL passed to Axios get, head, or request, validate the URL, attach public-address lookups to both Node HTTP agents, and disable ambient proxy routing. Axios carries the selected agent across redirects, so every connection remains on the checked transport while timeouts, streaming, headers, and redirect limits are preserved.",
+  "operator": "pin-axios-socket-lookup",
+  "maturity": "candidate",
+  "gates": {"peer_reviewed": true, "positive_fixtures": 1, "negative_fixtures": 3, "holdout_passed": false},
+  "stats": {"matched": 1, "attempted": 1, "materialized": 1, "fix_proven": 1, "independent_shapes": 1},
+  "applicability": {"class": "ssrf", "sink_family": "any", "source_shape": "direct-url-input", "flow_shape": "axios-public-url-request"},
+  "preconditions": ["axios-get-head-or-request-sink", "literal-options-object", "socket-bound-http-and-https-agents", "ambient-proxy-disabled"],
+  "proof": ["source-parses", "original-exploit-reproduces", "exact-exploit-blocked", "benign-control-preserved", "vulnerable-control-restored"],
+  "before": "",
+  "after": "",
+  "proven": 0,
+  "offered": 0,
+  "first_try": 0
+}

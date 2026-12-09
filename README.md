@@ -128,8 +128,9 @@ repositories with GitHub private vulnerability reporting disabled; use `--pvr an
 
 Only peer-approved, dynamically verified exploits are synchronized to private Satori reports.
 JSSpector never opens a public GitHub issue. Contact metadata is collected only from repository-owned
-security policy and package metadata or the public GitHub owner profile; dependency, vendored and
-generated trees are excluded.
+security policy and package metadata or the public GitHub owner profile, including an explicitly
+published LinkedIn social account. It never infers a profile from a name or email; dependency,
+vendored and generated trees are excluded.
 
 Check the host and accounts before a production pass:
 

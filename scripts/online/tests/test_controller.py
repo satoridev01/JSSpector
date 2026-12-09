@@ -270,6 +270,13 @@ class ControllerTests(unittest.TestCase):
                 ("security@owner.dev", "SECURITY.md", "security"),
                 ("owner@owner.dev", "GitHub owner public email", "general"),
             ),
+            contact_socials=(
+                (
+                    "linkedin",
+                    "https://www.linkedin.com/in/owner",
+                    "GitHub owner social account",
+                ),
+            ),
             repository_forks=42,
             repository_stars=99,
             report={"findings": [verified, unverified]},
@@ -351,6 +358,16 @@ class ControllerTests(unittest.TestCase):
                         },
                     ],
                 )
+                self.assertEqual(
+                    report["repository_contact_socials"],
+                    [
+                        {
+                            "provider": "linkedin",
+                            "url": "https://www.linkedin.com/in/owner",
+                            "source": "GitHub owner social account",
+                        }
+                    ],
+                )
                 self.assertEqual(command[command.index("--repo") + 1], "owner/repo")
                 self.assertEqual(command[command.index("--visibility") + 1], "private")
                 tag_values = {
@@ -367,6 +384,10 @@ class ControllerTests(unittest.TestCase):
                 self.assertEqual(
                     json.loads(tag_values["repository_contact_emails"]),
                     report["repository_contact_emails"],
+                )
+                self.assertEqual(
+                    json.loads(tag_values["repository_contact_socials"]),
+                    report["repository_contact_socials"],
                 )
                 self.assertIn("--sync", command)
                 return mock.Mock(returncode=0)
@@ -1313,6 +1334,13 @@ class ControllerTests(unittest.TestCase):
             repository="owner/repo",
             revision="a" * 40,
             security_advisories="disabled",
+            contact_socials=(
+                (
+                    "linkedin",
+                    "https://www.linkedin.com/in/owner",
+                    "GitHub owner social account",
+                ),
+            ),
             report={"findings": [finding]},
             findings=(finding,),
         )
@@ -1339,6 +1367,7 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(len(recovered), 1)
             self.assertEqual(recovered[0][0], key)
             self.assertEqual(recovered[0][1].repository, "owner/repo")
+            self.assertEqual(recovered[0][1].contact_socials, result.contact_socials)
 
             state["synced"][key] = {"confirmed_status": "TP"}
             controller.finish_pending_synchronization(
@@ -2202,6 +2231,60 @@ class ControllerTests(unittest.TestCase):
             ("security@organization.dev", True),
         )
 
+    def test_public_owner_social_accounts_accepts_only_explicit_linkedin_profiles(self) -> None:
+        pool = github.TokenPool(["token"])
+        pool.sessions[0].call = mock.Mock(
+            return_value=(
+                200,
+                [
+                    {
+                        "provider": "linkedin",
+                        "url": "https://linkedin.com/in/owner/?trk=github#profile",
+                    },
+                    {
+                        "provider": "generic",
+                        "url": "https://www.linkedin.com/in/not-explicit",
+                    },
+                    {
+                        "provider": "LinkedIn",
+                        "url": "https://www.linkedin.com/in/wrong-provider-case",
+                    },
+                    {
+                        "provider": "linkedin",
+                        "url": "https://linkedin.com.attacker.invalid/in/owner",
+                    },
+                    {
+                        "provider": "linkedin",
+                        "url": "https://www.linkedin.com/in/owner",
+                    },
+                ],
+            )
+        )
+
+        self.assertEqual(
+            pool.public_owner_social_accounts("owner/repo"),
+            ((("linkedin", "https://www.linkedin.com/in/owner"),), True),
+        )
+        pool.sessions[0].call.assert_called_once_with(
+            "https://api.github.com/users/owner/social_accounts?per_page=100",
+            pool.sessions[0].core,
+        )
+
+    def test_public_linkedin_url_rejects_non_profiles_and_unsafe_authorities(self) -> None:
+        self.assertEqual(
+            github.public_linkedin_url("https://linkedin.com/company/example/?trk=github"),
+            "https://www.linkedin.com/company/example",
+        )
+        for value in (
+            "http://linkedin.com/in/owner",
+            "https://linkedin.com.attacker.invalid/in/owner",
+            "https://owner@linkedin.com/in/owner",
+            "https://linkedin.com:444/in/owner",
+            "https://linkedin.com/feed",
+            "https://linkedin.com/in/%2e%2e/feed",
+        ):
+            self.assertIsNone(github.public_linkedin_url(value), value)
+
     def test_owner_profile_readme_decodes_the_standard_owner_repository(self) -> None:
         pool = github.TokenPool(["token"])
         pool.sessions[0].call = mock.Mock(
@@ -2354,6 +2437,7 @@ class ControllerTests(unittest.TestCase):
         contact_pool = mock.Mock()
         contact_pool.security_policy.return_value = (None, None, True)
         contact_pool.public_owner_email.return_value = (None, True)
+        contact_pool.public_owner_social_accounts.return_value = ((), True)
         contact_pool.has_pvr.return_value = False
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -2396,24 +2480,39 @@ class ControllerTests(unittest.TestCase):
 
     def test_contact_gate_separates_absence_from_operational_uncertainty(self) -> None:
         self.assertEqual(
-            controller.contact_skip_reason("disabled", (), metadata_complete=True),
+            controller.contact_skip_reason("disabled", (), (), metadata_complete=True),
             "no-contact-channel",
         )
         self.assertEqual(
-            controller.contact_skip_reason("disabled", (), metadata_complete=False),
+            controller.contact_skip_reason("disabled", (), (), metadata_complete=False),
             "contactability-unknown",
         )
         self.assertEqual(
-            controller.contact_skip_reason("unknown", (), metadata_complete=True),
+            controller.contact_skip_reason("unknown", (), (), metadata_complete=True),
             "contactability-unknown",
         )
         self.assertIsNone(
-            controller.contact_skip_reason("enabled", (), metadata_complete=False)
+            controller.contact_skip_reason("enabled", (), (), metadata_complete=False)
         )
         self.assertIsNone(
             controller.contact_skip_reason(
                 "disabled",
                 (("owner@project.dev", "GitHub owner", "general"),),
+                (),
+                metadata_complete=False,
+            )
+        )
+        self.assertIsNone(
+            controller.contact_skip_reason(
+                "disabled",
+                (),
+                (
+                    (
+                        "linkedin",
+                        "https://www.linkedin.com/in/owner",
+                        "GitHub owner social account",
+                    ),
+                ),
                 metadata_complete=False,
             )
         )

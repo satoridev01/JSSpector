@@ -100,6 +100,7 @@ class ResearchResult:
     security_advisories: str = "unknown"
     security_policy_url: str | None = None
     contact_emails: tuple[tuple[str, str, str], ...] = ()
+    contact_socials: tuple[tuple[str, str, str], ...] = ()
     repository_forks: int = 0
     repository_stars: int = 0
     report: dict[str, Any] | None = None
@@ -160,6 +161,7 @@ class StaticResult:
     security_advisories: str = "unknown"
     security_policy_url: str | None = None
     contact_emails: tuple[tuple[str, str, str], ...] = ()
+    contact_socials: tuple[tuple[str, str, str], ...] = ()
     repository_forks: int = 0
     repository_stars: int = 0
     report: dict[str, Any] | None = None
@@ -1507,13 +1509,44 @@ def _stored_contact_emails(value: Any) -> tuple[tuple[str, str, str], ...]:
     return _merge_contact_emails(contacts)
 
 
+def _merge_contact_socials(
+    contacts: list[tuple[str, str, str]],
+) -> tuple[tuple[str, str, str], ...]:
+    """Keep explicit, canonical social contacts with bounded provenance."""
+    merged: dict[tuple[str, str], tuple[str, str, str]] = {}
+    for provider, url, source in contacts:
+        provider = provider.casefold().strip()
+        normalized = github.public_linkedin_url(url) if provider == "linkedin" else None
+        if normalized is None or not isinstance(source, str) or not source:
+            continue
+        key = (provider, normalized.casefold())
+        merged.setdefault(key, (provider, normalized, source[:80]))
+    return tuple(merged[key] for key in sorted(merged)[:4])
+
+
+def _stored_contact_socials(value: Any) -> tuple[tuple[str, str, str], ...]:
+    if not isinstance(value, list):
+        return ()
+    contacts: list[tuple[str, str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        provider = item.get("provider")
+        url = item.get("url")
+        source = item.get("source")
+        if isinstance(provider, str) and isinstance(url, str) and isinstance(source, str):
+            contacts.append((provider, url, source))
+    return _merge_contact_socials(contacts)
+
+
 def contact_skip_reason(
     security_advisories: str,
     contact_emails: tuple[tuple[str, str, str], ...],
+    contact_socials: tuple[tuple[str, str, str], ...] = (),
     *,
     metadata_complete: bool,
 ) -> str | None:
-    if security_advisories == "enabled" or contact_emails:
+    if security_advisories == "enabled" or contact_emails or contact_socials:
         return None
     if security_advisories == "unknown" or not metadata_complete:
         return "contactability-unknown"
@@ -1795,6 +1828,7 @@ def static_repository(
     contact_emails = _merge_contact_emails(
         [*candidate.contact_emails, *contact_emails_from_checkout(checkout, repository)]
     )
+    contact_socials = _merge_contact_socials(list(candidate.contact_socials))
     if contact_pool is not None:
         policy_url, policy_content, policy_complete = contact_pool.security_policy(repository)
         if policy_url is not None:
@@ -1808,12 +1842,23 @@ def static_repository(
         public_email, owner_complete = contact_pool.public_owner_email(repository)
         if public_email:
             remote_contacts.append((public_email, "GitHub owner/org public email", "general"))
+        owner_socials, socials_complete = contact_pool.public_owner_social_accounts(repository)
+        contact_socials = _merge_contact_socials(
+            [
+                *contact_socials,
+                *(
+                    (provider, url, "GitHub owner social account")
+                    for provider, url in owner_socials
+                ),
+            ]
+        )
         profile_lookup = contact_pool.owner_profile_readme(repository)
         if isinstance(profile_lookup, tuple) and len(profile_lookup) == 3:
             _profile_url, profile_content, profile_complete = profile_lookup
             if isinstance(profile_content, str):
                 remote_contacts.extend(contact_emails_from_owner_profile(profile_content))
             owner_complete = owner_complete and bool(profile_complete)
+        owner_complete = owner_complete and bool(socials_complete)
         contact_emails = _merge_contact_emails(remote_contacts)
         if security_advisories == "unknown":
             pvr = contact_pool.has_pvr(repository)
@@ -1823,6 +1868,7 @@ def static_repository(
         reason = contact_skip_reason(
             security_advisories,
             contact_emails,
+            contact_socials,
             metadata_complete=policy_complete and owner_complete,
         )
         if reason is not None:
@@ -1834,6 +1880,7 @@ def static_repository(
                 security_advisories=security_advisories,
                 security_policy_url=security_policy_url,
                 contact_emails=contact_emails,
+                contact_socials=contact_socials,
                 repository_forks=repository_forks,
                 repository_stars=repository_stars,
                 skip_reason=reason,
@@ -1881,6 +1928,7 @@ def static_repository(
             security_advisories=security_advisories,
             security_policy_url=security_policy_url,
             contact_emails=contact_emails,
+            contact_socials=contact_socials,
             repository_forks=repository_forks,
             repository_stars=repository_stars,
             failed=True,
@@ -1969,6 +2017,7 @@ def static_repository(
         security_advisories=security_advisories,
         security_policy_url=security_policy_url,
         contact_emails=contact_emails,
+        contact_socials=contact_socials,
         repository_forks=repository_forks,
         repository_stars=repository_stars,
         report=static,
@@ -2748,6 +2797,7 @@ def verify_repository(
         security_advisories=static.security_advisories,
         security_policy_url=static.security_policy_url,
         contact_emails=static.contact_emails,
+        contact_socials=static.contact_socials,
         repository_forks=static.repository_forks,
         repository_stars=static.repository_stars,
         report=report,
@@ -3653,6 +3703,10 @@ def queue_pending_synchronization(
                 {"email": email, "source": source, "confidence": confidence}
                 for email, source, confidence in result.contact_emails
             ],
+            "contact_socials": [
+                {"provider": provider, "url": url, "source": source}
+                for provider, url, source in result.contact_socials
+            ],
             "repository_forks": result.repository_forks,
             "repository_stars": result.repository_stars,
             "report": str(path.resolve()),
@@ -3728,6 +3782,7 @@ def pending_synchronizations(
                         else None
                     ),
                     contact_emails=_stored_contact_emails(entry.get("contact_emails")),
+                    contact_socials=_stored_contact_socials(entry.get("contact_socials")),
                     repository_forks=int(entry.get("repository_forks", 0)),
                     repository_stars=int(entry.get("repository_stars", 0)),
                     report=report,
@@ -3806,7 +3861,12 @@ def synchronize(
         {"email": email, "source": source, "confidence": confidence}
         for email, source, confidence in result.contact_emails
     ]
+    contact_socials = [
+        {"provider": provider, "url": url, "source": source}
+        for provider, url, source in result.contact_socials
+    ]
     report["repository_contact_emails"] = contact_emails
+    report["repository_contact_socials"] = contact_socials
     if not report["findings"]:
         raise RuntimeError(
             "verified-only synchronization received no verified findings"
@@ -3891,6 +3951,12 @@ def synchronize(
                     "--tag",
                     "repository_contact_emails",
                     json.dumps(contact_emails, separators=(",", ":")),
+                ]
+            if contact_socials:
+                command[-1:-1] = [
+                    "--tag",
+                    "repository_contact_socials",
+                    json.dumps(contact_socials, separators=(",", ":")),
                 ]
             synced = run(command, capture=True)
         if synced.returncode:
@@ -4564,6 +4630,7 @@ def candidates_from_file(
                     else None
                 ),
                 contact_emails=_stored_contact_emails(item.get("contact_emails")),
+                contact_socials=_stored_contact_socials(item.get("contact_socials")),
                 revision=revision,
             )
             wanted.append(candidate)
@@ -6002,6 +6069,10 @@ def main(argv: list[str] | None = None) -> int:
                     "contact_emails": [
                         {"email": email, "source": source, "confidence": confidence}
                         for email, source, confidence in static.contact_emails
+                    ],
+                    "contact_socials": [
+                        {"provider": provider, "url": url, "source": source}
+                        for provider, url, source in static.contact_socials
                     ],
                 }
 

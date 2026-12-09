@@ -353,11 +353,20 @@ class ControllerPreflightTests(unittest.TestCase):
             findings=(verified,),
         )
         refused = completed('{"status_code": 403, "detail": "PRO plan or better is required"}', 1)
+
+        def refuse_after_inspecting_playbook(command, **_kwargs):
+            stage = Path(command[command.index("local") + 1])
+            self.assertIn(
+                "video: https://youtu.be/FOX1lDDR_ro",
+                (stage / ".satori.yml").read_text(),
+            )
+            return refused
+
         with tempfile.TemporaryDirectory() as temporary:
             with (
                 mock.patch.object(controller, "request_shutdown") as stop,
                 mock.patch.object(controller, "satori_reports_for_key", return_value=[]),
-                mock.patch.object(controller, "run", return_value=refused),
+                mock.patch.object(controller, "run", side_effect=refuse_after_inspecting_playbook),
             ):
                 synchronized = controller.synchronize(
                     result,

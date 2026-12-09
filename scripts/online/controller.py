@@ -3896,6 +3896,7 @@ def synchronize(
             (stage / ".satori.yml").write_text(
                 "settings:\n"
                 "  name: JSSpector verified exploit\n"
+                "  video: https://youtu.be/FOX1lDDR_ro\n"
                 "test:\n"
                 "  run:\n"
                 f"    - {json.dumps(replay_command)}\n",

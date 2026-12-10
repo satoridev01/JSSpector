@@ -277,8 +277,6 @@ class ControllerTests(unittest.TestCase):
                     "GitHub owner social account",
                 ),
             ),
-            repository_forks=42,
-            repository_stars=99,
             report={"findings": [verified, unverified]},
             findings=(verified,),
         )
@@ -375,8 +373,9 @@ class ControllerTests(unittest.TestCase):
                     for index, value in enumerate(command)
                     if value == "--tag"
                 }
-                self.assertEqual(tag_values["repository_forks"], "42")
-                self.assertEqual(tag_values["repository_stars"], "99")
+                # Satori owns repository metrics (it resolves a fork to its upstream).
+                self.assertNotIn("repository_forks", tag_values)
+                self.assertNotIn("repository_stars", tag_values)
                 self.assertEqual(
                     tag_values["security_policy_url"],
                     "https://github.com/owner/repo/security/policy",
@@ -1490,8 +1489,6 @@ class ControllerTests(unittest.TestCase):
                 repository="owner/repo",
                 revision="abc123",
                 security_advisories="disabled",
-                repository_forks=42,
-                repository_stars=99,
                 candidates=({"fingerprint": "verified"},),
                 checkout=checkout,
             )
@@ -1598,8 +1595,6 @@ class ControllerTests(unittest.TestCase):
         self.assertLessEqual(len(cleanup_label), 64)
         self.assertNotEqual(cleanup_label, "online_test")
         self.assertEqual(result.findings, (finding,))
-        self.assertEqual(result.repository_forks, 42)
-        self.assertEqual(result.repository_stars, 99)
         self.assertTrue(result.fix_attempted)
         self.assertTrue(result.fix_proven)
         self.assertEqual(len(result.fix_stages), 1)

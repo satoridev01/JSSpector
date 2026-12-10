@@ -101,8 +101,6 @@ class ResearchResult:
     security_policy_url: str | None = None
     contact_emails: tuple[tuple[str, str, str], ...] = ()
     contact_socials: tuple[tuple[str, str, str], ...] = ()
-    repository_forks: int = 0
-    repository_stars: int = 0
     report: dict[str, Any] | None = None
     findings: tuple[dict[str, Any], ...] = ()
     failed: bool = False
@@ -162,8 +160,6 @@ class StaticResult:
     security_policy_url: str | None = None
     contact_emails: tuple[tuple[str, str, str], ...] = ()
     contact_socials: tuple[tuple[str, str, str], ...] = ()
-    repository_forks: int = 0
-    repository_stars: int = 0
     report: dict[str, Any] | None = None
     candidates: tuple[dict[str, Any], ...] = ()
     checkout: Path | None = None
@@ -1768,8 +1764,6 @@ def static_repository(
     repository = candidate.repo
     security_advisories = candidate.security_advisories
     security_policy_url = candidate.security_policy_url
-    repository_forks = candidate.forks
-    repository_stars = candidate.stars
     slug = repository.replace("/", "__")
     static_path = run_dir / "reports" / f"{slug}.static.json"
     static_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1786,8 +1780,6 @@ def static_repository(
                 repository=repository,
                 security_advisories=security_advisories,
                 security_policy_url=security_policy_url,
-                repository_forks=repository_forks,
-                repository_stars=repository_stars,
                 cancelled=True,
                 elapsed_s=round(time.monotonic() - started, 1),
             )
@@ -1796,8 +1788,6 @@ def static_repository(
             repository=repository,
             security_advisories=security_advisories,
             security_policy_url=security_policy_url,
-            repository_forks=repository_forks,
-            repository_stars=repository_stars,
             failed=True,
             failure_reason=clone_failure,
             elapsed_s=round(time.monotonic() - started, 1),
@@ -1818,8 +1808,6 @@ def static_repository(
             repository=repository,
             security_advisories=security_advisories,
             security_policy_url=security_policy_url,
-            repository_forks=repository_forks,
-            repository_stars=repository_stars,
             failed=True,
             failure_reason="missing-revision",
             elapsed_s=round(time.monotonic() - started, 1),
@@ -1881,8 +1869,6 @@ def static_repository(
                 security_policy_url=security_policy_url,
                 contact_emails=contact_emails,
                 contact_socials=contact_socials,
-                repository_forks=repository_forks,
-                repository_stars=repository_stars,
                 skip_reason=reason,
                 elapsed_s=round(time.monotonic() - started, 1),
             )
@@ -1915,8 +1901,6 @@ def static_repository(
                 repository=repository,
                 security_advisories=security_advisories,
                 security_policy_url=security_policy_url,
-                repository_forks=repository_forks,
-                repository_stars=repository_stars,
                 cancelled=True,
                 elapsed_s=round(time.monotonic() - started, 1),
             )
@@ -1929,8 +1913,6 @@ def static_repository(
             security_policy_url=security_policy_url,
             contact_emails=contact_emails,
             contact_socials=contact_socials,
-            repository_forks=repository_forks,
-            repository_stars=repository_stars,
             failed=True,
             failure_reason=reason,
             elapsed_s=round(time.monotonic() - started, 1),
@@ -1948,8 +1930,6 @@ def static_repository(
             revision=checkout_revision,
             security_advisories=security_advisories,
             security_policy_url=security_policy_url,
-            repository_forks=repository_forks,
-            repository_stars=repository_stars,
             failed=True,
             failure_reason="revision-mismatch",
             elapsed_s=round(time.monotonic() - started, 1),
@@ -1963,8 +1943,6 @@ def static_repository(
             repository=repository,
             security_advisories=security_advisories,
             security_policy_url=security_policy_url,
-            repository_forks=repository_forks,
-            repository_stars=repository_stars,
             failed=True,
             failure_reason="revision-mismatch",
             elapsed_s=round(time.monotonic() - started, 1),
@@ -1991,8 +1969,6 @@ def static_repository(
             revision=revision,
             security_advisories=security_advisories,
             security_policy_url=security_policy_url,
-            repository_forks=repository_forks,
-            repository_stars=repository_stars,
             report=static,
             elapsed_s=round(time.monotonic() - started, 1),
         )
@@ -2003,8 +1979,6 @@ def static_repository(
             repository=repository,
             security_advisories=security_advisories,
             security_policy_url=security_policy_url,
-            repository_forks=repository_forks,
-            repository_stars=repository_stars,
             failed=True,
             failure_reason="missing-revision",
             elapsed_s=round(time.monotonic() - started, 1),
@@ -2018,8 +1992,6 @@ def static_repository(
         security_policy_url=security_policy_url,
         contact_emails=contact_emails,
         contact_socials=contact_socials,
-        repository_forks=repository_forks,
-        repository_stars=repository_stars,
         report=static,
         candidates=tuple(candidates),
         checkout=checkout,
@@ -2568,8 +2540,6 @@ def verify_repository(
             revision=revision,
             security_advisories=static.security_advisories,
             security_policy_url=static.security_policy_url,
-            repository_forks=static.repository_forks,
-            repository_stars=static.repository_stars,
             elapsed_s=round(time.monotonic() - started, 1),
         )
     if static.checkout is None or not static.checkout.is_dir():
@@ -2578,8 +2548,6 @@ def verify_repository(
             revision=revision,
             security_advisories=static.security_advisories,
             security_policy_url=static.security_policy_url,
-            repository_forks=static.repository_forks,
-            repository_stars=static.repository_stars,
             failed=True,
             failure_reason="checkout-missing",
             elapsed_s=round(time.monotonic() - started, 1),
@@ -2706,8 +2674,6 @@ def verify_repository(
                 revision=revision,
                 security_advisories=static.security_advisories,
                 security_policy_url=static.security_policy_url,
-                repository_forks=static.repository_forks,
-                repository_stars=static.repository_stars,
                 docker_cleanup_failures=docker_cleanup_failures,
                 cancelled=True,
                 elapsed_s=round(time.monotonic() - started, 1),
@@ -2725,8 +2691,6 @@ def verify_repository(
             revision=revision,
             security_advisories=static.security_advisories,
             security_policy_url=static.security_policy_url,
-            repository_forks=static.repository_forks,
-            repository_stars=static.repository_stars,
             failed=True,
             failure_reason=reason,
             docker_cleanup_failures=docker_cleanup_failures,
@@ -2747,8 +2711,6 @@ def verify_repository(
             revision=revision,
             security_advisories=static.security_advisories,
             security_policy_url=static.security_policy_url,
-            repository_forks=static.repository_forks,
-            repository_stars=static.repository_stars,
             docker_cleanup_failures=docker_cleanup_failures,
             elapsed_s=round(time.monotonic() - started, 1),
             slot_s=slot_s,
@@ -2798,8 +2760,6 @@ def verify_repository(
         security_policy_url=static.security_policy_url,
         contact_emails=static.contact_emails,
         contact_socials=static.contact_socials,
-        repository_forks=static.repository_forks,
-        repository_stars=static.repository_stars,
         report=report,
         findings=tuple(verified),
         fix_attempted=fix_attempted,
@@ -3707,8 +3667,6 @@ def queue_pending_synchronization(
                 {"provider": provider, "url": url, "source": source}
                 for provider, url, source in result.contact_socials
             ],
-            "repository_forks": result.repository_forks,
-            "repository_stars": result.repository_stars,
             "report": str(path.resolve()),
             "fix_attempted": result.fix_attempted,
             "fix_proven": result.fix_proven,
@@ -3783,8 +3741,6 @@ def pending_synchronizations(
                     ),
                     contact_emails=_stored_contact_emails(entry.get("contact_emails")),
                     contact_socials=_stored_contact_socials(entry.get("contact_socials")),
-                    repository_forks=int(entry.get("repository_forks", 0)),
-                    repository_stars=int(entry.get("repository_stars", 0)),
                     report=report,
                     findings=findings,
                     fix_attempted=bool(entry.get("fix_attempted", False)),
@@ -3927,12 +3883,6 @@ def synchronize(
                 "--tag",
                 "security_advisories",
                 result.security_advisories,
-                "--tag",
-                "repository_forks",
-                str(result.repository_forks),
-                "--tag",
-                "repository_stars",
-                str(result.repository_stars),
                 "--tag",
                 "sync_key",
                 key,
@@ -6062,8 +6012,8 @@ def main(argv: list[str] | None = None) -> int:
                 pinned_inventory[static.repository] = {
                     "repository": static.repository,
                     "revision": static.revision,
-                    "stars": static.repository_stars,
-                    "forks": static.repository_forks,
+                    "stars": candidate.stars if candidate is not None else 0,
+                    "forks": candidate.forks if candidate is not None else 0,
                     "size_kb": candidate.size_kb if candidate is not None else 0,
                     "security_advisories": static.security_advisories,
                     "security_policy_url": static.security_policy_url,

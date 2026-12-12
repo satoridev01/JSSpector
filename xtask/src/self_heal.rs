@@ -3436,7 +3436,7 @@ fn import_fix_into_satori(
     attestation: &Path,
 ) -> Result<()> {
     let status = Command::new("satori-v2")
-        .args(["issue", &case.finding_id, "import-jsspector-fix"])
+        .args(["issue", &case.finding_id, "import-fix"])
         .arg(report)
         .args(["--fingerprint", fingerprint])
         .args(["--attestation"])

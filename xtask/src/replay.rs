@@ -5,6 +5,9 @@
 //! sparse: JavaScript/TypeScript files only; nothing in it is ever run), scanned, and scored:
 //! - detected: a finding of the advisory's class has its sink in the advisory's sink file;
 //! - cleared: no such finding at the fix commit.
+//!
+//! The seed names the repositories studied, so it is private and git-ignored: restore it from the
+//! private companion repository.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -74,7 +77,7 @@ struct Pair {
 pub fn run(options: &Options) -> Result<()> {
     let seed: Value = serde_json::from_str(
         &std::fs::read_to_string(options.root.join("corpus/research/cve-replay-seed.json"))
-            .context("corpus/research/cve-replay-seed.json")?,
+            .context("corpus/research/cve-replay-seed.json (private seed, git-ignored)")?,
     )?;
     let pairs = pairs(&seed, options);
     eprintln!("replay: {} pairs in covered classes", pairs.len());

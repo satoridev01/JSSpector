@@ -5690,9 +5690,8 @@ mod tests {
             "the source-derived query placement must lead the wildcard fallbacks"
         );
         assert!(
-            a.get(1).is_some_and(|attempt| attempt
-                .target
-                .starts_with("/wallpaper-proxy/second?base=")),
+            a.get(1)
+                .is_some_and(|attempt| attempt.target.starts_with("/wallpaper-proxy/second?base=")),
             "the likely parameter must cross every route before unrelated parameters: {:?}",
             a.iter().take(4).map(|x| &x.target).collect::<Vec<_>>()
         );

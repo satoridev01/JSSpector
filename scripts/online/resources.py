@@ -57,7 +57,24 @@ CPU_HIGH_MARGIN = 0.08
 CPU_LOW_MARGIN = 0.10
 MEMORY_HIGH_MARGIN = 0.07
 MEMORY_LOW_MARGIN = 0.10
-MEMORY_PRESSURE_STOP = 10.0  # PSI "full avg10" percent: tasks stalled on memory
+# PSI "full avg10" percent: tasks stalled on memory. It counts as memory pressure only once used
+# memory is within MEMORY_LOW_MARGIN of the target: on a host with most of its RAM free, the stalls
+# are page-cache reclaim behind saturated storage (the I/O set point governs that) or one container
+# reaching its own limit, and neither is relieved by running fewer verifications.
+MEMORY_PRESSURE_STOP = 10.0
+# PSI "full" percent, averaged over the CPU window: every non-idle task stalled on I/O. Image builds
+# and dependency installs write hundreds of thousands of small files; past this, each added build
+# only stretches every build past its startup budget while the CPUs sit idle. It is a set point:
+# no slot is added at or above it, and one is shed only while every slot is busy. Other work on the
+# host (another scanner's builds, clones) holds the pressure up on its own, and shedding a slot this
+# pass is not using frees no I/O.
+IO_PRESSURE_STOP = 25.0
+# I/O alone sheds no further than this share of the ceiling. Each verification adds a few points of
+# pressure (about 2.5 per slot up to five on a 20-CPU host) to what other work holds up on its own:
+# with another scanner's builds on the host, one or two verifications running saw 10-40% and the
+# governor shed to one slot with sixty repositories waiting, freeing none of the pressure. CPU and
+# memory may still cut to the floor.
+IO_MIN_CEILING_SHARE = 0.25
 CPU_WINDOW_S = 120.0
 INCREASE_COOLDOWN_S = 150.0  # a new verification needs this long to reach its build burst
 CPU_DECREASE_COOLDOWN_S = 60.0
@@ -787,6 +804,7 @@ class Sample:
     checkouts: int = 0
     checkout_capacity: int = 0
     net_rx_mbps: float | None = None
+    io_pressure: float | None = None
 
 
 class CountedSemaphore(threading.Semaphore):
@@ -931,6 +949,12 @@ class UsageReader:
             pressure(self.proc / "pressure/memory", "full"),
         )
 
+    def io_pressure(self) -> float | None:
+        """PSI `full` avg10 for I/O: the share of time every non-idle task waited on storage."""
+        if self.host.platform == "darwin":
+            return None
+        return pressure(self.proc / "pressure/io", "full")
+
     def _vm_memory_used(self) -> float:
         output = _run(
             ["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}"], timeout=15
@@ -956,10 +980,12 @@ def govern(
 ) -> tuple[int, str | None]:
     """Next Docker slot limit and why, from recent whole-host samples.
 
-    Memory is guarded first and cut by a quarter, because exhausting it kills containers; CPU above
-    the band sheds one slot; one slot is added only when CPU and memory have headroom, downloads are
-    below the link's calibrated ceiling, every slot is busy and work is waiting, and the previous
-    change has had time to show in the samples.
+    Memory is guarded first and cut by a quarter, because exhausting it kills containers (stalls
+    count only once used memory nears the target, since reclaim with RAM to spare is I/O); CPU above
+    the band, or storage so busy that every task stalls on I/O while every slot is in use (down to
+    IO_MIN_CEILING_SHARE of the ceiling), sheds one slot; one slot is added only when CPU and memory have headroom, I/O is under its set point,
+    downloads are below the link's calibrated ceiling, every slot is busy and work is waiting, and
+    the previous change has had time to show in the samples.
     """
     if not window:
         return state.limit, None
@@ -968,7 +994,9 @@ def govern(
     cpu = sum(sample.cpu_fraction for sample in recent) / len(recent)
     memory = latest.mem_fraction
     history = now - window[0].t
-    memory_stalled = (latest.mem_pressure or 0.0) >= MEMORY_PRESSURE_STOP
+    memory_stalled = (
+        latest.mem_pressure or 0.0
+    ) >= MEMORY_PRESSURE_STOP and memory >= target - MEMORY_LOW_MARGIN
     if (
         (memory >= target + MEMORY_HIGH_MARGIN or memory_stalled)
         and state.limit > state.floor
@@ -983,6 +1011,18 @@ def govern(
         and now - state.last_decrease >= CPU_DECREASE_COOLDOWN_S
     ):
         return state.limit - 1, f"cpu {cpu:.0%}"
+    io_samples = [sample.io_pressure for sample in recent if sample.io_pressure is not None]
+    io = sum(io_samples) / len(io_samples) if io_samples else None
+    io_floor = max(state.floor, math.ceil(state.ceiling * IO_MIN_CEILING_SHARE))
+    if (
+        io is not None
+        and io >= IO_PRESSURE_STOP
+        and latest.active >= state.limit
+        and state.limit > io_floor
+        and history >= CPU_DECREASE_COOLDOWN_S
+        and now - state.last_decrease >= CPU_DECREASE_COOLDOWN_S
+    ):
+        return state.limit - 1, f"io pressure {io:.0f}%"
     network = [sample.net_rx_mbps for sample in recent if sample.net_rx_mbps is not None]
     network_mean = sum(network) / len(network) if network else 0.0
     network_ok = not state.network_ceiling or network_mean < NETWORK_HEADROOM * state.network_ceiling
@@ -990,6 +1030,7 @@ def govern(
         cpu <= target - CPU_LOW_MARGIN
         and memory <= target - MEMORY_LOW_MARGIN
         and network_ok
+        and (io is None or io < IO_PRESSURE_STOP)
         and latest.saturated
         and state.limit < state.ceiling
         and history >= CPU_WINDOW_S
@@ -1813,6 +1854,7 @@ class Monitor(threading.Thread):
         saturated = queued > 0 and (gate_active >= gate_limit or active >= limit)
         checkouts, checkout_capacity = self.checkouts() if self.checkouts else (0, 0)
         network = self.reader.network() if hasattr(self.reader, "network") else None
+        io_pressure = self.reader.io_pressure() if hasattr(self.reader, "io_pressure") else None
         sample = Sample(
             t=round(self.now(), 1),
             cpu_busy=round(busy, 2),
@@ -1829,6 +1871,7 @@ class Monitor(threading.Thread):
             checkouts=checkouts,
             checkout_capacity=checkout_capacity,
             net_rx_mbps=round(network, 2) if isinstance(network, (int, float)) else None,
+            io_pressure=float(io_pressure) if isinstance(io_pressure, (int, float)) else None,
         )
         self.samples.append(sample)
         self._window.append(sample)
@@ -1906,6 +1949,11 @@ class Monitor(threading.Thread):
                 + (
                     f" mem_psi={sample.mem_pressure:g}"
                     if sample.mem_pressure is not None
+                    else ""
+                )
+                + (
+                    f" io_psi={sample.io_pressure:g}"
+                    if sample.io_pressure is not None
                     else ""
                 )
                 + (

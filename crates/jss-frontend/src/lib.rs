@@ -12,6 +12,7 @@
 //! keeps every offset (see the private `flow` module). `FileReport::flow_edits` says how much.
 
 mod flow;
+pub mod modules;
 mod parse;
 mod process;
 pub mod routes;

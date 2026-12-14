@@ -97,6 +97,91 @@ fn parse_js_string(value: &str) -> Option<String> {
     })
 }
 
+/// Request values that might name an existing file inside a path-read route's root, for when the
+/// root cannot be read statically (a computed constant, a framework option, a multi-segment join):
+/// the files directly inside every checkout directory the source names in a string literal, then
+/// inside the source file's own directory and the checkout root. Each is relative to the directory
+/// it was found in. The verifier tries them in order and keeps the first one that is served through
+/// the planned read sink, so a wrong guess costs one harmless request and proves nothing.
+pub(super) fn in_root_path_candidates(
+    finding: &Finding,
+    original: &str,
+    checkout: &Path,
+) -> Vec<String> {
+    const MAX_CANDIDATES: usize = 24;
+    if finding.class != VulnClass::PathTraversal {
+        return Vec::new();
+    }
+    let source_dir = Path::new(&finding.file)
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+    let mut roots: Vec<std::path::PathBuf> = Vec::new();
+    let mut push_root = |path: std::path::PathBuf| {
+        let inside = path
+            .canonicalize()
+            .ok()
+            .zip(checkout.canonicalize().ok())
+            .is_some_and(|(path, checkout)| path.starts_with(checkout));
+        if inside && path.is_dir() && !roots.contains(&path) {
+            roots.push(path);
+        }
+    };
+    for literal in path_like_literals(original) {
+        let relative = literal.trim_start_matches("./").trim_start_matches('/');
+        if relative.is_empty() || relative.split('/').any(|part| part == "..") {
+            continue;
+        }
+        push_root(checkout.join(&source_dir).join(relative));
+        push_root(checkout.join(relative));
+    }
+    push_root(checkout.join(&source_dir));
+    push_root(checkout.to_path_buf());
+    let mut candidates = Vec::new();
+    for root in &roots {
+        let Ok(entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut files: Vec<String> = entries
+            .flatten()
+            .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .filter(|name| !name.starts_with('.') && !name.starts_with("jsspector"))
+            .collect();
+        files.sort_by_key(|name| (name.len(), name.clone()));
+        for name in files.into_iter().take(6) {
+            if !candidates.contains(&name) {
+                candidates.push(name);
+            }
+        }
+        if candidates.len() >= MAX_CANDIDATES {
+            break;
+        }
+    }
+    candidates.truncate(MAX_CANDIDATES);
+    candidates
+}
+
+/// Quoted string literals in `source` that look like a relative directory path.
+fn path_like_literals(source: &str) -> Vec<String> {
+    let mut literals = Vec::new();
+    for quote in ['\'', '"', '`'] {
+        for (index, piece) in source.split(quote).enumerate() {
+            if index % 2 == 1
+                && (1..=80).contains(&piece.len())
+                && piece
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | '/'))
+                && piece.chars().any(|ch| ch.is_ascii_alphabetic())
+                && !literals.iter().any(|known: &String| known == piece)
+            {
+                literals.push(piece.to_owned());
+            }
+        }
+    }
+    literals
+}
+
 fn collect_regular_files(root: &Path, at: &Path, depth: usize, out: &mut Vec<String>) {
     if depth > 5 || out.len() >= 128 {
         return;
@@ -371,7 +456,7 @@ fn use_path_basename_for_leaf_contract(finding: &Finding, source: &str) -> Optio
         return None;
     }
     let target = occurrences.into_iter().next()?;
-    let (path_namespace, binding) = path_namespace_for_operator(source)?;
+    let (path_namespace, binding) = path_namespace_for_operator(&finding.file, source)?;
     let replacement =
         format!("{path_namespace}.basename(String({expression}).replace(/\\\\/g, '/'))");
     let mut changed_line = line.to_owned();
@@ -384,20 +469,49 @@ fn use_path_basename_for_leaf_contract(finding: &Finding, source: &str) -> Optio
     })
 }
 
+/// Whether code an operator inserts into `source` (the file `file`) must use ES module syntax.
+/// The extension decides first (`.mjs`/`.mts` are modules, `.cjs`/`.cts` CommonJS); otherwise
+/// the file is a module when it uses module syntax itself: an `import` or `export` statement, or
+/// `import.meta`. A handler module that only exports (`export default async function handler`,
+/// `export function helper`) is a module too, where `require` is not defined.
+fn es_module(file: &str, source: &str) -> bool {
+    match Path::new(file)
+        .extension()
+        .and_then(|extension| extension.to_str())
+    {
+        Some("mjs" | "mts") => return true,
+        Some("cjs" | "cts") => return false,
+        _ => {}
+    }
+    source.contains("import.meta")
+        || source.lines().any(|line| {
+            let line = line.trim_start();
+            let statement = |keyword: &str| {
+                line.strip_prefix(keyword).is_some_and(|rest| {
+                    let next = rest.trim_start();
+                    (rest.starts_with(char::is_whitespace) || rest.starts_with(['{', '*']))
+                        && !next.is_empty()
+                        && !next.starts_with(['(', '.', '='])
+                })
+            };
+            statement("import") || statement("export")
+        })
+}
+
 /// Reuse an existing `path` namespace or introduce an operator-owned one without colliding with
 /// application identifiers. The source syntax selects ESM versus CommonJS; the subsequent parse,
 /// build and dynamic proof reject a wrong inference before the candidate can be accepted.
-fn path_namespace_for_operator(source: &str) -> Option<(&'static str, Option<&'static str>)> {
+fn path_namespace_for_operator(
+    file: &str,
+    source: &str,
+) -> Option<(&'static str, Option<&'static str>)> {
     if has_path_namespace(source) {
         return Some(("path", None));
     }
     if find_word(source, "__jssPath").is_some() {
         return None;
     }
-    let esm = source.lines().any(|line| {
-        let line = line.trim_start();
-        line.starts_with("import ") || line.starts_with("export ")
-    });
+    let esm = es_module(file, source);
     Some((
         "__jssPath",
         Some(if esm {
@@ -408,17 +522,17 @@ fn path_namespace_for_operator(source: &str) -> Option<(&'static str, Option<&'s
     ))
 }
 
-fn fs_namespace_for_operator(source: &str) -> Option<(&'static str, Option<&'static str>)> {
+fn fs_namespace_for_operator(
+    file: &str,
+    source: &str,
+) -> Option<(&'static str, Option<&'static str>)> {
     if has_fs_namespace(source) {
         return Some(("fs", None));
     }
     if find_word(source, "__jssFs").is_some() {
         return None;
     }
-    let esm = source.lines().any(|line| {
-        let line = line.trim_start();
-        line.starts_with("import ") || line.starts_with("export ")
-    });
+    let esm = es_module(file, source);
     Some((
         "__jssFs",
         Some(if esm {
@@ -517,8 +631,8 @@ fn constrain_path_to_canonical_root(finding: &Finding, source: &str) -> Option<S
     let line = source.get(at.clone())?;
     let (call, root) = path_call_with_request(source, line, expression)
         .or_else(|| literal_path_template_with_request(line, expression))?;
-    let (path_namespace, path_binding) = path_namespace_for_operator(source)?;
-    let (fs_namespace, fs_binding) = fs_namespace_for_operator(source)?;
+    let (path_namespace, path_binding) = path_namespace_for_operator(&finding.file, source)?;
+    let (fs_namespace, fs_binding) = fs_namespace_for_operator(&finding.file, source)?;
     let replacement = format!(
         "(() => {{ const __jssRoot = {fs_namespace}.realpathSync({path_namespace}.resolve({root})); const __jssDenied = {path_namespace}.join(__jssRoot, '.__jsspector_denied_path__'); const __jssCandidate = {path_namespace}.resolve(__jssRoot, String({expression}).replace(/^[\\\\/]+/, '')); const __jssCandidateRelative = {path_namespace}.relative(__jssRoot, __jssCandidate); if (__jssCandidateRelative === '..' || __jssCandidateRelative.startsWith('..' + {path_namespace}.sep) || {path_namespace}.isAbsolute(__jssCandidateRelative)) return __jssDenied; let __jssTarget; try {{ __jssTarget = {fs_namespace}.realpathSync(__jssCandidate); }} catch (__jssError) {{ return __jssCandidate; }} const __jssRelative = {path_namespace}.relative(__jssRoot, __jssTarget); if (__jssRelative === '..' || __jssRelative.startsWith('..' + {path_namespace}.sep) || {path_namespace}.isAbsolute(__jssRelative)) return __jssDenied; return __jssTarget; }})()"
     );
@@ -1671,10 +1785,9 @@ fn pin_node_request_socket_lookup(finding: &Finding, source: &str) -> Option<Str
     for (range, replacement) in edits {
         changed.replace_range(range, &replacement);
     }
-    let imports = if source
-        .lines()
-        .any(|line| line.trim_start().starts_with("import "))
-    {
+    // An SSRF repair edits the file the request is made in.
+    let file = finding.sink.file.as_deref().unwrap_or(&finding.file);
+    let imports = if es_module(file, source) {
         "import * as __jssDns from 'node:dns';\nimport * as __jssNet from 'node:net';\n"
     } else {
         "const __jssDns = require('node:dns');\nconst __jssNet = require('node:net');\n"
@@ -1743,10 +1856,9 @@ fn pin_axios_socket_lookup(finding: &Finding, source: &str) -> Option<String> {
     for (range, replacement) in edits {
         changed.replace_range(range, &replacement);
     }
-    let imports = if source
-        .lines()
-        .any(|line| line.trim_start().starts_with("import "))
-    {
+    // An SSRF repair edits the file the request is made in.
+    let file = finding.sink.file.as_deref().unwrap_or(&finding.file);
+    let imports = if es_module(file, source) {
         "import * as __jssHttp from 'node:http';\nimport * as __jssHttps from 'node:https';\nimport * as __jssDns from 'node:dns';\nimport * as __jssNet from 'node:net';\n"
     } else {
         "const __jssHttp = require('node:http');\nconst __jssHttps = require('node:https');\nconst __jssDns = require('node:dns');\nconst __jssNet = require('node:net');\n"
@@ -1799,7 +1911,8 @@ function __jssPublicUrl(raw) { const target = new URL(String(raw)); if (!['http:
 /// Replace a raw global fetch with a socket-pinned HTTP(S) implementation. The emitted helper is
 /// compiled code owned by JSSpector, not recipe text. It validates literal and DNS addresses,
 /// normalizes IPv4-mapped IPv6, reuses the checked lookup for the actual socket, and revalidates
-/// every redirect while returning a native Response-compatible value.
+/// every redirect while returning a native Response-compatible value, its body decoded from the
+/// response's `Content-Encoding` as fetch would.
 fn pin_ssrf_socket_lookup(finding: &Finding, source: &str) -> Option<String> {
     if finding.class != VulnClass::Ssrf
         || sink_callee(finding) != "fetch"
@@ -1814,13 +1927,12 @@ fn pin_ssrf_socket_lookup(finding: &Finding, source: &str) -> Option<String> {
     if !line.get(fetch_at + 5..)?.trim_start().starts_with('(') {
         return None;
     }
-    let imports = if source
-        .lines()
-        .any(|line| line.trim_start().starts_with("import "))
-    {
-        "import * as __jssHttp from 'node:http';\nimport * as __jssHttps from 'node:https';\nimport * as __jssDns from 'node:dns';\nimport * as __jssNet from 'node:net';\n"
+    // An SSRF repair edits the file the request is made in.
+    let file = finding.sink.file.as_deref().unwrap_or(&finding.file);
+    let imports = if es_module(file, source) {
+        "import * as __jssHttp from 'node:http';\nimport * as __jssHttps from 'node:https';\nimport * as __jssDns from 'node:dns';\nimport * as __jssNet from 'node:net';\nimport * as __jssZlib from 'node:zlib';\n"
     } else {
-        "const __jssHttp = require('node:http');\nconst __jssHttps = require('node:https');\nconst __jssDns = require('node:dns');\nconst __jssNet = require('node:net');\n"
+        "const __jssHttp = require('node:http');\nconst __jssHttps = require('node:https');\nconst __jssDns = require('node:dns');\nconst __jssNet = require('node:net');\nconst __jssZlib = require('node:zlib');\n"
     };
     let helper = format!("{imports}{SSRF_SOCKET_HELPER}\n");
     let mut changed_line = line.to_owned();
@@ -2142,6 +2254,19 @@ function __jssResponseHeaders(rawHeaders) {
   for (let index = 0; index < rawHeaders.length; index += 2) headers.append(rawHeaders[index], rawHeaders[index + 1]);
   return headers;
 }
+// Decode the body as fetch does: codings in reverse order, an unknown one leaves the body as sent.
+function __jssDecode(body, header) {
+  if (!body.length) return body;
+  let decoded = body;
+  for (const coding of String(header || '').toLowerCase().split(',').map((value) => value.trim()).filter(Boolean).reverse()) {
+    if (coding === 'gzip' || coding === 'x-gzip') decoded = __jssZlib.gunzipSync(decoded, { finishFlush: __jssZlib.constants.Z_SYNC_FLUSH });
+    else if (coding === 'deflate') decoded = ((decoded[0] & 0x0f) === 0x08 ? __jssZlib.inflateSync : __jssZlib.inflateRawSync)(decoded, { finishFlush: __jssZlib.constants.Z_SYNC_FLUSH });
+    else if (coding === 'br') decoded = __jssZlib.brotliDecompressSync(decoded, { finishFlush: __jssZlib.constants.BROTLI_OPERATION_FLUSH });
+    else if (coding === 'zstd' && typeof __jssZlib.zstdDecompressSync === 'function') decoded = __jssZlib.zstdDecompressSync(decoded);
+    else return body;
+  }
+  return decoded;
+}
 function __jssAbortReason(signal) { return signal && signal.reason ? signal.reason : new DOMException('This operation was aborted', 'AbortError'); }
 async function __jssSafeFetch(raw, init = {}, redirects = 0, prepared) {
   if (redirects > 20) throw new TypeError('redirect count exceeded');
@@ -2189,10 +2314,14 @@ async function __jssSafeFetch(raw, init = {}, redirects = 0, prepared) {
       upstream.on('error', fail);
       upstream.on('end', () => {
         if (settled) return;
+        const nullBody = method === 'HEAD' || [101, 204, 205, 304].includes(status);
+        let payload = null;
+        if (!nullBody) {
+          try { payload = __jssDecode(Buffer.concat(chunks), upstream.headers['content-encoding']); } catch (error) { fail(error); return; }
+        }
         settled = true;
         cleanup();
-        const nullBody = method === 'HEAD' || [101, 204, 205, 304].includes(status);
-        const response = new Response(nullBody ? null : Buffer.concat(chunks), { status, statusText: upstream.statusMessage || '', headers: __jssResponseHeaders(upstream.rawHeaders) });
+        const response = new Response(payload, { status, statusText: upstream.statusMessage || '', headers: __jssResponseHeaders(upstream.rawHeaders) });
         Object.defineProperties(response, { url: { value: target.href }, redirected: { value: redirects > 0 } });
         resolve(response);
       });
@@ -2888,6 +3017,37 @@ mod tests {
             key: "key".to_owned(),
             fingerprint: "0123456789abcdef".to_owned(),
         }
+    }
+
+    #[test]
+    fn path_read_controls_are_searched_among_files_the_source_names() {
+        let checkout = tempfile::tempdir().unwrap();
+        let root = checkout.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("public/css")).unwrap();
+        std::fs::write(root.join("public/notes.txt"), "notes").unwrap();
+        std::fs::write(root.join("public/.hidden"), "x").unwrap();
+        std::fs::write(root.join("public/css/site.css"), "a{}").unwrap();
+        std::fs::write(root.join("src/files.js"), "").unwrap();
+        std::fs::write(root.join("package.json"), "{}").unwrap();
+        let mut path = finding(3);
+        path.class = VulnClass::PathTraversal;
+        path.file = "src/files.js".to_owned();
+        let source = "const PUBLIC_DIR = path.resolve(__dirname, '..', 'public');\n\
+                      res.sendFile(path.join(PUBLIC_DIR, req.query.file));\n\
+                      const bad = '../../etc';\n";
+        let candidates = in_root_path_candidates(&path, source, root);
+        // The named directory's own files come first; hidden files and parent escapes never.
+        assert_eq!(candidates.first().map(String::as_str), Some("notes.txt"));
+        assert!(candidates.contains(&"files.js".to_owned()));
+        assert!(candidates.contains(&"package.json".to_owned()));
+        assert!(
+            !candidates
+                .iter()
+                .any(|value| value.contains(".hidden") || value.contains(".."))
+        );
+        path.class = VulnClass::Ssrf;
+        assert!(in_root_path_candidates(&path, source, root).is_empty());
     }
 
     fn recipe(maturity: RecipeMaturity) -> Recipe {
@@ -4000,7 +4160,57 @@ try {\n\
         assert!(changed.contains("url: { value: target.href }"));
         assert!(changed.contains("input.signal.addEventListener('abort'"));
         assert!(changed.contains("[101, 204, 205, 304].includes(status)"));
+        assert!(changed.contains("const __jssZlib = require('node:zlib');"));
+        assert!(
+            changed.contains(
+                "__jssDecode(Buffer.concat(chunks), upstream.headers['content-encoding'])"
+            )
+        );
         assert!(!changed.contains("['::ffff:0:0',"));
+    }
+
+    #[test]
+    fn operators_import_node_modules_in_the_file_s_own_module_system() {
+        // A handler module that only exports is an ES module, where `require` is undefined.
+        let source = "export function platformOf(url) { return url }\n\nasync function get(url) {\n  return fetch(url)\n}\n";
+        let mut finding = finding(4);
+        finding.file = "api/_vault.js".to_owned();
+        finding.class = VulnClass::Ssrf;
+        finding.source.expr = "url".to_owned();
+        finding.sink.api = "fetch".to_owned();
+        let recipe = typed_recipe("ssrf", "fetch", FixOperator::PinSsrfSocketLookup);
+        let changed = materialize_fix(&finding, source, &recipe).unwrap();
+        assert!(changed.contains("import * as __jssHttp from 'node:http';"));
+        assert!(!changed.contains("require("));
+        // CommonJS stays CommonJS, and the extension wins over the file's syntax.
+        let common = "const express = require('express')\n\nasync function get(url) {\n  return fetch(url)\n}\n";
+        let changed = materialize_fix(&finding, common, &recipe).unwrap();
+        assert!(changed.contains("const __jssHttp = require('node:http');"));
+        finding.file = "api/get.mjs".to_owned();
+        let changed = materialize_fix(&finding, common, &recipe).unwrap();
+        assert!(changed.contains("import * as __jssHttp from 'node:http';"));
+
+        assert!(es_module(
+            "a.js",
+            "export default async function handler(req, res) {}\n"
+        ));
+        assert!(es_module(
+            "a.js",
+            "  import { readFile } from 'node:fs/promises'\n"
+        ));
+        assert!(es_module("a.js", "export{ a }\n"));
+        assert!(es_module("a.js", "const here = import.meta.url\n"));
+        assert!(es_module("a.mts", "const a = 1\n"));
+        assert!(!es_module("a.cjs", "export default 1\n"));
+        assert!(!es_module(
+            "a.js",
+            "const m = await import('x')\nmodule.exports = m\n"
+        ));
+        assert!(!es_module("a.js", "exports.handler = async () => {}\n"));
+        assert!(!es_module(
+            "a.js",
+            "// import this later\nconst importer = 1\n"
+        ));
     }
 
     #[test]
@@ -4021,7 +4231,7 @@ try {\n\
     }
 
     #[test]
-    fn ssrf_socket_helper_preserves_response_metadata_redirects_and_null_bodies() {
+    fn ssrf_socket_helper_preserves_response_metadata_redirects_bodies_and_encodings() {
         if std::process::Command::new("node")
             .arg("--version")
             .output()
@@ -4034,8 +4244,10 @@ try {\n\
 const EventEmitter = require('node:events');
 const __jssNet = require('node:net');
 const __jssDns = require('node:dns');
+const __jssZlib = require('node:zlib');
 let mode = 'null';
 let requests = 0;
+let encoded = null;
 const transport = {{
   request(target, options, callback) {{
     const outbound = new EventEmitter();
@@ -4047,10 +4259,11 @@ const transport = {{
       upstream.headers = {{}};
       upstream.rawHeaders = [];
       if (mode === 'null') {{ upstream.statusCode = 204; upstream.statusMessage = 'No Content'; }}
+      else if (mode === 'encoded') {{ upstream.statusCode = 200; upstream.statusMessage = 'OK'; upstream.headers['content-encoding'] = encoded.coding; upstream.rawHeaders = ['content-encoding', encoded.coding]; }}
       else if (requests++ === 0) {{ upstream.statusCode = 302; upstream.statusMessage = 'Found'; upstream.headers.location = '/final'; upstream.rawHeaders = ['location', '/final']; }}
       else {{ upstream.statusCode = 200; upstream.statusMessage = 'OK'; upstream.rawHeaders = ['content-type', 'text/plain']; }}
       callback(upstream);
-      queueMicrotask(() => {{ if (upstream.statusCode === 200) upstream.emit('data', Buffer.from('ok')); upstream.emit('end'); }});
+      queueMicrotask(() => {{ if (upstream.statusCode === 200) upstream.emit('data', mode === 'encoded' ? encoded.body : Buffer.from('ok')); upstream.emit('end'); }});
     }});
     return outbound;
   }}
@@ -4072,6 +4285,23 @@ const __jssHttps = transport;
   assert.equal(redirected.url, 'https://example.com/final');
   assert.equal(redirected.redirected, true);
   assert.equal(await redirected.text(), 'ok');
+  // A compressed body reads as fetch would read it; a coding fetch does not know stays as sent.
+  mode = 'encoded';
+  const z = __jssZlib;
+  for (const [coding, body, text] of [
+    ['gzip', z.gzipSync('<html>gzip</html>'), '<html>gzip</html>'],
+    ['X-Gzip', z.gzipSync('x-gzip'), 'x-gzip'],
+    ['deflate', z.deflateSync('zlib deflate'), 'zlib deflate'],
+    ['deflate', z.deflateRawSync('raw deflate'), 'raw deflate'],
+    ['deflate, br', z.brotliCompressSync(z.deflateSync('chain')), 'chain'],
+    ['compress', Buffer.from('as sent'), 'as sent'],
+  ]) {{
+    encoded = {{ coding, body }};
+    const response = await __jssSafeFetch('https://example.com/encoded');
+    assert.equal(await response.text(), text);
+  }}
+  encoded = {{ coding: 'gzip', body: Buffer.from('not gzip') }};
+  await assert.rejects(__jssSafeFetch('https://example.com/encoded'));
 }})().catch((error) => {{ console.error(error); process.exitCode = 1; }});
 "#
         );

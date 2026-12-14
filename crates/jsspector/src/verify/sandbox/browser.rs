@@ -131,12 +131,20 @@ impl BrowserSession {
                     .map_err(|error| format!("could not read {rel}: {error}"))?;
                 self.overwritten.push((rel.clone(), original));
             }
+            let original = self
+                .overwritten
+                .iter()
+                .find(|(name, _)| name == rel)
+                .map(|(_, original)| original.clone())
+                .unwrap_or_default();
             let content = match &self.sink_binding {
-                Some(binding) if binding.file == *rel => match binding.instrument(content) {
-                    Ok(instrumented) => instrumented,
-                    Err(_) if allow_removed_sink => content.clone(),
-                    Err(error) => return Err(error),
-                },
+                Some(binding) if binding.file == *rel => {
+                    match binding.instrument_changed(&original, content) {
+                        Ok(instrumented) => instrumented,
+                        Err(_) if allow_removed_sink => content.clone(),
+                        Err(error) => return Err(error),
+                    }
+                }
                 _ => content.clone(),
             };
             self.serve_file(rel, &content)?;
@@ -303,12 +311,19 @@ impl BrowserSession {
     /// candidate that drops the value is rejected after one load, not after every page. `None` when
     /// no page could be loaded at all (no host page, a browser that failed every load) or for a
     /// module-import sink.
+    ///
+    /// With `written_ok`, a load whose final DOM no longer shows the value still counts when the
+    /// planned sink ran during it (the third value is then `true`): a page that writes the value
+    /// and later replaces it (a status line overwritten once a fetch settles) shows its legitimate
+    /// job only transiently. That weaker control is used only when no load shows the value at the
+    /// end, and a candidate is held to whichever control the unchanged page passed.
     pub fn benign_shows(
         &mut self,
         probe: &plan::BrowserProbe,
         value: &str,
         only: Option<usize>,
-    ) -> Option<(u16, Option<usize>)> {
+        written_ok: bool,
+    ) -> Option<(u16, Option<usize>, bool)> {
         if !self.can_relaunch() || probe.sink == plan::BrowserSink::Import {
             return None;
         }
@@ -341,19 +356,23 @@ impl BrowserSession {
                 }
                 let dummy = format!("{}-benign-no-effect-{}", self.canary.token, index);
                 match self.drive_with_message_origin(&page, &dummy, message, true) {
-                    Some(_) if self.last_sink_hit.get() => return Some((status, Some(index))),
+                    Some(_) if self.last_sink_hit.get() => {
+                        return Some((status, Some(index), false));
+                    }
                     Some(_) => loaded = true,
                     None => {}
                 }
             }
-            return loaded.then_some((status, None));
+            return loaded.then_some((status, None, false));
         }
         let loads = self.benign_loads(probe, &carried);
         let mut loaded = false;
+        let mut written = None;
         for (index, (url, hosted)) in loads.iter().enumerate() {
             if only.is_some_and(|only| only != index) {
                 continue;
             }
+            let writes_before = self.browser_binding_count();
             let shows = match &token {
                 Some(token) => self.drive(url, token, None, None),
                 None => self.capture(url).map(|dom| {
@@ -367,13 +386,33 @@ impl BrowserSession {
                     rendered.is_some_and(|rendered| rendered.contains(value))
                 }),
             };
+            // The marker request the instrumented sink sends is asynchronous: allow it a moment to
+            // reach the log after the page was dumped.
+            let wrote = written_ok
+                && token.is_none()
+                && self.sink_binding.is_some()
+                && shows == Some(false)
+                && (0..20).any(|attempt| {
+                    if attempt > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    self.browser_binding_count() > writes_before
+                });
             match shows {
-                Some(true) => return Some((status, Some(index))),
-                Some(false) => loaded = true,
+                Some(true) => return Some((status, Some(index), false)),
+                Some(false) => {
+                    loaded = true;
+                    if wrote && written.is_none() {
+                        written = Some(index);
+                    }
+                }
                 None => {}
             }
         }
-        loaded.then_some((status, None))
+        if let Some(index) = written {
+            return Some((status, Some(index), true));
+        }
+        loaded.then_some((status, None, false))
     }
 
     /// The HTTP status the static server answers `page` (a served path) with.
@@ -786,8 +825,13 @@ impl BrowserSession {
         message: Option<&str>,
         same_origin: bool,
     ) -> Option<bool> {
+        // A page load is seconds of browser time: a spent candidate stops loading pages too.
+        if super::super::probe_budget_refuses() {
+            return None;
+        }
         self.last_sink_hit.set(false);
-        let binding_before = self.browser_binding_count();
+        let logs_before = self.browser_marker_logs();
+        let binding_before = self.browser_binding_count_in(&logs_before);
         match &self.runtime {
             BrowserRuntime::Docker => {
                 let url = format!("http://jss-app:{}{}", self.port, attempt_url);
@@ -823,7 +867,7 @@ impl BrowserSession {
                 if self.last_sink_hit.get() {
                     super::super::emit_verify_progress("positive_evidence", None, Some("sink_hit"));
                 }
-                Some(marker_hit(&logs, hit).is_some())
+                Some(fresh_marker_hit(&logs_before, &logs, hit))
             }
             BrowserRuntime::Local {
                 executable,
@@ -851,7 +895,7 @@ impl BrowserSession {
                 if self.last_sink_hit.get() {
                     super::super::emit_verify_progress("positive_evidence", None, Some("sink_hit"));
                 }
-                let reached = marker_hit(&logs, hit).is_some();
+                let reached = fresh_marker_hit(&logs_before, &logs, hit);
                 if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
                     eprintln!(
                         "[verify] browser load {} -> result={:?} marker={} logs[{}]",
@@ -1720,6 +1764,14 @@ fn bookmarklet_verified(script: &str, attempt_url: &str, hit: &str) -> Outcome {
 /// The served URL that drives `attempt_url` through the harness, carrying the `localStorage` seeds.
 /// Both values are whole-component percent-encoded so the harness recovers them exactly (the inner
 /// payload keeps its own encoding, which the framed page decodes when it reads the parameter).
+/// Did this page load reach the marker with `hit`: more records carry it after the load than
+/// before? The attempts of one probe share a token, so a record already logged is another load's:
+/// on a page whose boot script wrote `?key=` into a second sink, the first load's callback stayed
+/// in the log, and a later load that ran the planned sink with fixed text was credited with it.
+pub(super) fn fresh_marker_hit(before: &str, after: &str, hit: &str) -> bool {
+    marker_hit_count(after, hit) > marker_hit_count(before, hit)
+}
+
 pub(super) fn harness_url(attempt_url: &str, seeds_json: &str) -> String {
     format!(
         "/__jss/harness?p={}&s={}",

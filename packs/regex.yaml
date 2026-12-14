@@ -1,0 +1,15 @@
+# Regular expressions built from request data (ReDoS). Escaped text matches only itself, so its
+# matching time grows with the subject alone.
+name: regex
+modules:
+  escape-string-regexp: escape-string-regexp
+  lodash.escaperegexp: lodash-escaperegexp
+sinks:
+  # `new RegExp(text)` and `RegExp(text)`.
+  - {global: [RegExp], class: redos, severity: high, args: ["any:0"],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+sanitizers:
+  escapers:
+    redos: [escapeRegExp, escapeRegex, escapeRegexp, escapeStringRegexp, escapeRegExpString,
+      regexEscape, regexpEscape, quotemeta, RegExp.escape, lodash.escapeRegExp, _.escapeRegExp,
+      escape-string-regexp, lodash-escaperegexp]

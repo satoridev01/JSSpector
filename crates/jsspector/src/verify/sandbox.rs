@@ -28,6 +28,33 @@ pub(super) use runtime::*;
 /// per-IP rate limiter never throttles the scanner's own probe volume (see [`request_spec`]).
 static REQUEST_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// A monotonic counter giving every exact exploit replay its own marker token
+/// (see [`Session::fresh_replay_token`]).
+static REPLAY_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Where a replayed request comes from. The verifier reaches the app from its own host over
+/// loopback; a repair that closes the app to other clients (binding it to loopback, refusing a
+/// foreign `Host`, not granting a foreign origin the response) still lets that request through,
+/// and can only be judged from the clients it shuts out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vantage {
+    /// The verifier on the app's host, over loopback.
+    #[default]
+    Local,
+    /// A client on another machine: the request arrives at one of this host's non-loopback
+    /// addresses, claiming a local `Host`, which a remote client is free to send.
+    Remote,
+    /// A web page whose own name was rebound to the app's address (DNS rebinding): the request
+    /// comes from a browser on this host over loopback, with the page's foreign `Host`.
+    Rebinding,
+    /// A cross-origin web page in a browser on this host: loopback, with a foreign `Origin`. The
+    /// page reads the response only when its CORS header grants that origin.
+    CrossOrigin,
+}
+
+/// The foreign name a [`Vantage::Rebinding`] or [`Vantage::CrossOrigin`] request carries.
+pub(super) const FOREIGN_HOST: &str = "jss-foreign.invalid";
+
 const BASE_IMAGE: &str = "node:22-slim";
 const DEFAULT_NODE_MAJOR: u32 = 22;
 /// The oldest Node a failed launch is retried on for a repository that pins an older runtime: the
@@ -209,7 +236,30 @@ fn local_listening_ports() -> Vec<u16> {
     else {
         return Vec::new();
     };
-    let mut ports = String::from_utf8_lossy(&output.stdout)
+    lsof_listening_ports(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The TCP ports the processes of `group` listen on, or `None` when `lsof` cannot tell.
+fn local_group_listening_ports(group: u32) -> Option<Vec<u16>> {
+    let output = Command::new("lsof")
+        .args([
+            "-nP",
+            "-a",
+            "-g",
+            &group.to_string(),
+            "-iTCP",
+            "-sTCP:LISTEN",
+        ])
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // `lsof` exits 1 both when nothing matches and on errors; only the former prints nothing
+    // and is still a known answer (the application does not listen yet).
+    (output.status.success() || stdout.trim().is_empty()).then(|| lsof_listening_ports(&stdout))
+}
+
+fn lsof_listening_ports(listing: &str) -> Vec<u16> {
+    let mut ports = listing
         .lines()
         .skip(1)
         .filter_map(|line| {
@@ -332,6 +382,9 @@ struct BenignNetwork {
 
 const BENIGN_SSRF_HOST: &str = "public.callback.satori.ci";
 const BENIGN_SSRF_URL: &str = "http://public.callback.satori.ci/";
+/// The ordinary path a fixed-upstream SSRF route is driven with (see
+/// [`payload::fixed_upstream_benign_from_verified_ssrf`]).
+const FIXED_UPSTREAM_BENIGN_PATH: &str = "jsspector-benign";
 const SSRF_REBIND_HOST: &str = "rebind.callback.satori.ci";
 const SSRF_REBIND_URL: &str = "http://rebind.callback.satori.ci/";
 
@@ -390,6 +443,11 @@ pub struct Session {
     /// Complex differential oracles that do not verify through [`Self::send`] leave this empty and
     /// use their corresponding exact replay state below.
     last_verified_attempt: RefCell<Option<Attempt>>,
+    /// The timings (attack, literal control, repeat) of the last slow-response proof, in
+    /// milliseconds.
+    slow_timings: std::cell::Cell<Option<(u64, u64, u64)>>,
+    /// What the last persisted-fields proof saw, for its evidence.
+    persisted_evidence: RefCell<Option<String>>,
     /// The exact three-leg path-read differential that verified. Fix trials replay this winner
     /// instead of regenerating every depth, extension and sibling combination.
     last_verified_read_oracle: RefCell<Option<payload::ReadOracle>>,
@@ -473,6 +531,12 @@ pub struct Session {
     /// retry that represents the request's true loopback origin, never to grant access the request did
     /// not already have — a real remote attacker still presents a non-loopback socket.
     omit_forwarding: std::cell::Cell<bool>,
+    /// Where driven requests come from (see [`Vantage`]); local except while a fix proof replays
+    /// the exploit as another client.
+    vantage: std::cell::Cell<Vantage>,
+    /// During a [`Vantage::CrossOrigin`] replay: whether every response granted the foreign origin,
+    /// so a page could read it.
+    foreign_readable: std::cell::Cell<bool>,
     /// Host repo root, used to map startup stack frames under `/app` back to app source.
     root: std::path::PathBuf,
     /// Bare package names the entry module `require`s inside a `try`/`catch` — modules it is written
@@ -955,6 +1019,8 @@ impl Session {
             electron_main: entry_file
                 .is_some_and(|entry| is_electron_main_process(&root.join(entry))),
             omit_forwarding: std::cell::Cell::new(false),
+            vantage: std::cell::Cell::new(Vantage::Local),
+            foreign_readable: std::cell::Cell::new(true),
             root: root.to_path_buf(),
             guarded_modules,
             start_command: start_command.clone(),
@@ -982,6 +1048,8 @@ impl Session {
             proof_sink_hit: std::cell::Cell::new(false),
             unbound_effect: std::cell::Cell::new(false),
             last_verified_attempt: RefCell::new(None),
+            slow_timings: std::cell::Cell::new(None),
+            persisted_evidence: RefCell::new(None),
             last_verified_read_oracle: RefCell::new(None),
             probe_setup: RefCell::new(Vec::new()),
             driver_errors: RefCell::new(Vec::new()),
@@ -1261,6 +1329,8 @@ impl Session {
             electron_main: entry_file
                 .is_some_and(|entry| is_electron_main_process(&root.join(entry))),
             omit_forwarding: std::cell::Cell::new(false),
+            vantage: std::cell::Cell::new(Vantage::Local),
+            foreign_readable: std::cell::Cell::new(true),
             root: root.to_path_buf(),
             guarded_modules,
             start_command: start_command.clone(),
@@ -1285,6 +1355,8 @@ impl Session {
             proof_sink_hit: std::cell::Cell::new(false),
             unbound_effect: std::cell::Cell::new(false),
             last_verified_attempt: RefCell::new(None),
+            slow_timings: std::cell::Cell::new(None),
+            persisted_evidence: RefCell::new(None),
             last_verified_read_oracle: RefCell::new(None),
             probe_setup: RefCell::new(Vec::new()),
             driver_errors: RefCell::new(Vec::new()),
@@ -1453,6 +1525,7 @@ impl Session {
             for wanted in required_env(&err)
                 .into_iter()
                 .chain(config_env(&err, &self.root))
+                .chain(helper_env(&err, &self.root))
             {
                 if env.iter().all(|have| have.name != wanted.name)
                     && missing
@@ -1938,6 +2011,7 @@ impl Session {
             for wanted in required_env(&err)
                 .into_iter()
                 .chain(config_env(&err, &self.root))
+                .chain(helper_env(&err, &self.root))
             {
                 if env.iter().all(|have| have.name != wanted.name)
                     && missing.iter().all(|have| have.name != wanted.name)
@@ -2656,6 +2730,36 @@ impl Session {
 
     /// Polls from inside the app's own container until the app answers on a port, or the
     /// deadline passes, and returns that port.
+    /// Ports a locally launched application may be listening on, and ports that certainly belong
+    /// to some other process on this host. Only the launched process group's own sockets count
+    /// when `lsof` can attribute them: on a shared host another service opening a port while the
+    /// application boots would otherwise be taken for the application, and every request of the
+    /// verification would go to that service instead. Without attribution, every port that
+    /// started listening since the session began is a candidate, as before.
+    fn local_port_candidates(&self) -> (Vec<u16>, Vec<u16>) {
+        let Runtime::Local { process, .. } = &self.runtime else {
+            return (Vec::new(), Vec::new());
+        };
+        let new_since_start = |ports: Vec<u16>| {
+            ports
+                .into_iter()
+                .filter(|port| !self.local_baseline_ports.contains(port))
+                .collect::<Vec<_>>()
+        };
+        let listening = new_since_start(local_listening_ports());
+        let group = process.borrow().as_ref().map(Child::id);
+        match group.and_then(local_group_listening_ports) {
+            Some(owned) => {
+                let foreign = listening
+                    .into_iter()
+                    .filter(|port| !owned.contains(port))
+                    .collect();
+                (new_since_start(owned), foreign)
+            }
+            None => (listening, Vec::new()),
+        }
+    }
+
     fn wait_until_listening(&self) -> Result<u16, String> {
         // Up to ~90s: `npm start` may build first. The probe is one Node connect attempt.
         // A local session shares its network namespace with its datastore sidecars. Their ports are
@@ -2671,14 +2775,9 @@ impl Session {
             Runtime::Docker => Vec::new(),
         };
         for _ in 0..90 {
-            let candidates = if matches!(&self.runtime, Runtime::Local { .. }) {
-                local_listening_ports()
-                    .into_iter()
-                    .filter(|port| !self.local_baseline_ports.contains(port))
-                    .collect::<Vec<_>>()
-            } else {
-                Vec::new()
-            };
+            let (candidates, foreign) = self.local_port_candidates();
+            let mut excluded = excluded.clone();
+            excluded.extend(foreign);
             let script = listening_probe_excluding_candidates(self.port, &excluded, &candidates);
             let probe = self.exec(&self.app, &["node", "-e", &script]);
             if let Some(port) = probe.ok().filter(|o| o.status.success()).and_then(|o| {
@@ -2749,19 +2848,58 @@ impl Session {
         let credential = self.credential_for(probe).ok()?;
         let marker_before =
             (probe.class == jss_core::VulnClass::Ssrf).then(|| self.begin_sink_observation());
+        // A proxy whose exploit put the attacker's host in the request path itself forwards to an
+        // upstream it hard-codes: no harmless URL replaces the attacker's, and that upstream is
+        // unreachable in the sandbox. Its legitimate behavior is that an ordinary path still
+        // reaches the planned outbound sink, observed by the exact-sink marker.
+        let fixed_upstream = (probe.class == jss_core::VulnClass::Ssrf)
+            .then(|| {
+                self.last_verified_attempt
+                    .borrow()
+                    .as_ref()
+                    .and_then(|attempt| {
+                        payload::fixed_upstream_benign_from_verified_ssrf(
+                            attempt,
+                            FIXED_UPSTREAM_BENIGN_PATH,
+                        )
+                    })
+            })
+            .flatten();
+        // A token never sent before, for the same reason every exploit replay gets one: an app
+        // that refuses a URL it has already stored would answer every benign control after the
+        // first one differently, and a correct candidate would look like it broke the route.
         let isolated_token = (probe.class == jss_core::VulnClass::Ssrf
-            && self.benign_network.is_some())
-        .then(|| self.canary.service_token(u32::MAX));
+            && self.benign_network.is_some()
+            && fixed_upstream.is_none())
+        .then(|| self.fresh_replay_token());
         let isolated_before = isolated_token
             .as_deref()
             .map(|token| marker_hit_count(&self.tail_logs(&self.marker), token));
-        let benign = if let Some(token) = &isolated_token {
+        let benign = if let Some(fixed) = fixed_upstream.clone() {
+            fixed
+        } else if let Some(token) = &isolated_token {
             let value = format!("{BENIGN_SSRF_URL}{token}");
             self.last_verified_attempt
                 .borrow()
                 .as_ref()
                 .and_then(|attempt| payload::benign_from_verified_ssrf(attempt, &value))
                 .unwrap_or_else(|| payload::benign_with_value(probe, &value))
+        } else if probe.class == jss_core::VulnClass::Xxe {
+            self.last_verified_attempt
+                .borrow()
+                .as_ref()
+                .and_then(payload::benign_from_verified_xxe)
+                .unwrap_or_else(|| payload::benign(probe))
+        } else if probe.class == jss_core::VulnClass::JwtForgery {
+            // The route with the token the app itself issues (its own login, minted for this app
+            // instance): a repair must keep accepting it.
+            Attempt {
+                verb: probe.method.verb(&probe.entry),
+                target: payload::fill_remaining(&probe.path, &probe.path_fillers),
+                body: None,
+                headers: Vec::new(),
+                signal: Signal::InResponse,
+            }
         } else {
             payload::benign(probe)
         };
@@ -2802,7 +2940,8 @@ impl Session {
             status,
             probe.class == jss_core::VulnClass::Ssrf
                 && (isolated_reached
-                    || (self.benign_network.is_none() && self.last_sink_hit.get())),
+                    || ((self.benign_network.is_none() || fixed_upstream.is_some())
+                        && self.last_sink_hit.get())),
         ))
     }
 
@@ -2953,6 +3092,17 @@ impl Session {
     /// exploit request.  A failure is a skipped verification rather than permission to accept an
     /// effect from some other compatible sink on the route.
     pub fn activate_sink(&mut self, finding: &jss_core::Finding) -> Result<(), String> {
+        // CORS middleware and an upload storage engine are configured once, when the app starts,
+        // never during the request: their proofs are the response granting a per-run origin with
+        // credentials, and the per-run upload served back as a page.
+        let configured_once = (finding.class == jss_core::VulnClass::CrossOriginAccess
+            && finding.sink.api.ends_with("()"))
+            || (finding.class == jss_core::VulnClass::UnrestrictedUpload
+                && finding.sink.api.ends_with("Storage"));
+        if configured_once {
+            self.sink_binding = None;
+            return Ok(());
+        }
         let token = format!("{}-sink-{}", self.canary.token, finding.fingerprint);
         let callback = self.canary.service_url_for_token(&token);
         let mut binding = super::sink_binding::Binding::for_finding(finding, token, callback);
@@ -3065,13 +3215,20 @@ impl Session {
             .iter()
             .map(|(file, content)| {
                 let content = match &self.sink_binding {
-                    Some(binding) if binding.file == *file => match binding.instrument(content) {
-                        Ok(instrumented) => instrumented,
-                        Err(_) if allow_removed_sink && !binding.is_present(content) => {
-                            content.clone()
+                    Some(binding) if binding.file == *file => {
+                        let original = self.original_file(file).ok();
+                        let original = original.as_deref().unwrap_or(content);
+                        match binding.instrument_changed(original, content) {
+                            Ok(instrumented) => instrumented,
+                            Err(_)
+                                if allow_removed_sink
+                                    && !binding.is_present_changed(original, content) =>
+                            {
+                                content.clone()
+                            }
+                            Err(error) => return Err(error),
                         }
-                        Err(error) => return Err(error),
-                    },
+                    }
                     _ => content.clone(),
                 };
                 Ok((file.clone(), content))
@@ -3315,6 +3472,13 @@ impl Session {
     /// both slower and semantically weaker than checking the exact exploit. If the original proof
     /// used a multi-request differential oracle, no single attempt is recorded and the caller falls
     /// back to the full probe.
+    /// A marker token unique to this replay. It extends the run's canary with `x<n>z`, so it never
+    /// contains a probe token (`<canary>-<nonce>`) or another replay's token as a substring.
+    fn fresh_replay_token(&self) -> String {
+        let sequence = REPLAY_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("{}x{sequence}z", self.canary.token)
+    }
+
     pub fn replay_verified_attempt(&mut self, probe: &Probe) -> Outcome {
         // A stored/second-order proof is not one request: it authenticates, writes the payload, may
         // receive a rotated session cookie, and only then reads the value through the sink. The
@@ -3344,6 +3508,12 @@ impl Session {
                     Ok(credential) => self.with_credential(&attempt, credential.as_ref()),
                     Err(outcome) => return *outcome,
                 };
+                // Each replay of a marker-proven exploit carries a token never sent before, so an
+                // application that refuses a request it has already seen cannot make an unfixed
+                // sink look blocked, or a restored vulnerable source look fixed.
+                let attempt =
+                    payload::with_fresh_service_token(&attempt, &self.fresh_replay_token())
+                        .unwrap_or(attempt);
                 match self.prepare_exact_replay_fixture(probe, &attempt, None) {
                     Ok(()) => match self.send(&attempt) {
                         Some(poc) => Outcome::Verified {
@@ -3382,6 +3552,134 @@ impl Session {
         self.qualify_sink_binding(outcome)
     }
 
+    /// Whether shutting other clients out can be judged as a repair of this finding: a path read
+    /// whose proof is the response itself (a file's bytes, a listing, a found/not-found
+    /// differential), so the attacker must read that response. A request whose effect lands on the
+    /// server (a write, an outbound request, code that runs) does its harm even when a browser
+    /// sends it for a page that cannot read the answer.
+    pub fn exposure_provable(&self, probe: &Probe) -> bool {
+        // A signed-in read needs a page's credentialed request, which CORS treats differently
+        // from the anonymous one this judges.
+        if probe.class != jss_core::VulnClass::PathTraversal
+            || probe.archive_upload
+            || probe.stored_write.is_some()
+            || probe.auth.is_some()
+        {
+            return false;
+        }
+        if self.last_verified_read_oracle.borrow().is_some() {
+            return true;
+        }
+        self.last_verified_attempt
+            .borrow()
+            .as_ref()
+            .is_some_and(|attempt| {
+                matches!(
+                    attempt.signal,
+                    Signal::InResponse | Signal::ResponseContains(_)
+                )
+            })
+    }
+
+    /// [`Self::replay_verified_attempt`] sent from `vantage`. From a cross-origin page the exploit
+    /// counts only when every response granted the page's origin, so the page could read it.
+    pub fn replay_verified_attempt_from(&mut self, probe: &Probe, vantage: Vantage) -> Outcome {
+        self.vantage.set(vantage);
+        self.foreign_readable.set(true);
+        let outcome = self.replay_verified_attempt(probe);
+        self.vantage.set(Vantage::Local);
+        match outcome {
+            Outcome::Verified { .. }
+                if vantage == Vantage::CrossOrigin && !self.foreign_readable.get() =>
+            {
+                Outcome::NotReproduced { tried: 1 }
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Replays a path-read winner that climbed out with `..` segments as the same path written
+    /// absolutely, with no `..` at all. A repair that only rejects `..` still opens the file when
+    /// the route accepts an absolute path. The verified oracle is restored afterwards, so later
+    /// sandwich controls keep replaying the reportable exploit. `None` when the winner did not
+    /// climb, or the route cannot carry the absolute form.
+    pub fn replay_absolute_read_variant(&mut self, probe: &Probe) -> Option<Outcome> {
+        if probe.class != jss_core::VulnClass::PathTraversal || probe.archive_upload {
+            return None;
+        }
+        let original = self.last_verified_read_oracle.borrow().clone()?;
+        let variant = payload::absolute_read_variant(probe, &original)?;
+        self.driver_errors.borrow_mut().clear();
+        self.driver_successes.set(0);
+        self.proof_sink_hit.set(false);
+        self.unbound_effect.set(false);
+        self.probe_setup.borrow_mut().clear();
+        self.prepare_probe_resources(probe);
+        let outcome =
+            match self.prepare_exact_replay_fixture(probe, &variant.present, Some(&variant)) {
+                Ok(()) => match self.credential_for(probe) {
+                    Ok(credential) => match self.try_read_oracle(&variant, credential.as_ref()) {
+                        Some(poc) => Outcome::Verified {
+                            how: format!("{} {}", poc.method, poc.target),
+                            poc,
+                        },
+                        None => Outcome::NotReproduced { tried: 3 },
+                    },
+                    Err(outcome) => *outcome,
+                },
+                Err(reason) => Outcome::Skipped { reason },
+            };
+        *self.last_verified_read_oracle.borrow_mut() = Some(original);
+        let outcome = qualify_driver_health(
+            outcome,
+            self.driver_errors.borrow().as_slice(),
+            self.driver_successes.get(),
+        );
+        Some(self.qualify_sink_binding(outcome))
+    }
+
+    /// Replays the verified exploit written each other way its class allows
+    /// ([`payload::sibling_attempts`]): a repair must stop them all, not the one spelling that
+    /// verified. The first sibling that reproduces is returned; None when the class has none. The
+    /// original exact winner is restored so later controls keep replaying the reportable exploit.
+    pub fn replay_sibling_attempts(&mut self, probe: &Probe) -> Option<Outcome> {
+        let original = self.last_verified_attempt.borrow().clone()?;
+        let siblings = payload::sibling_attempts(probe, &original, &self.canary);
+        if siblings.is_empty() {
+            return None;
+        }
+        let credential = match self.credential_for(probe) {
+            Ok(credential) => credential,
+            Err(outcome) => return Some(*outcome),
+        };
+        let tried = siblings.len();
+        let mut outcome = Outcome::NotReproduced { tried };
+        for sibling in siblings {
+            let attempt = self.with_credential(&sibling, credential.as_ref());
+            self.driver_errors.borrow_mut().clear();
+            self.driver_successes.set(0);
+            self.proof_sink_hit.set(false);
+            self.unbound_effect.set(false);
+            match self.prepare_exact_replay_fixture(probe, &attempt, None) {
+                Ok(()) => {
+                    if let Some(poc) = self.send(&attempt) {
+                        outcome = Outcome::Verified {
+                            how: format!("{} {}", poc.method, poc.target),
+                            poc,
+                        };
+                        break;
+                    }
+                }
+                Err(reason) => {
+                    outcome = Outcome::Skipped { reason };
+                    break;
+                }
+            }
+        }
+        *self.last_verified_attempt.borrow_mut() = Some(original);
+        Some(self.qualify_sink_binding(outcome))
+    }
+
     /// Replays an SSRF winner through a public-looking hostname that resolves to the private marker
     /// on the sandbox network. This catches fixes that reject only IP literals or local-looking host
     /// names while remaining vulnerable to DNS rebinding. The original exact winner is restored so
@@ -3396,6 +3694,52 @@ impl Session {
         };
         let attempt =
             payload::rebinding_from_verified_ssrf(&original, &format!("{SSRF_REBIND_URL}{token}"))?;
+        let attempt = match self.credential_for(probe) {
+            Ok(credential) => self.with_credential(&attempt, credential.as_ref()),
+            Err(outcome) => return Some(*outcome),
+        };
+        self.driver_errors.borrow_mut().clear();
+        self.driver_successes.set(0);
+        self.proof_sink_hit.set(false);
+        self.unbound_effect.set(false);
+        let outcome = match self.prepare_exact_replay_fixture(probe, &attempt, None) {
+            Ok(()) => match self.send(&attempt) {
+                Some(poc) => Outcome::Verified {
+                    how: format!("{} {}", poc.method, poc.target),
+                    poc,
+                },
+                None => Outcome::NotReproduced { tried: 1 },
+            },
+            Err(reason) => Outcome::Skipped { reason },
+        };
+        *self.last_verified_attempt.borrow_mut() = Some(original);
+        Some(self.qualify_sink_binding(outcome))
+    }
+
+    /// Replays the verified SSRF with its URL pointed at the marker's private address written as
+    /// an IP literal. This is the bypass control for a fetch-only runtime (a Worker or edge
+    /// function): it has no socket `lookup` hook to pin, and its egress cannot reach a private
+    /// network through a public name, but a repair that blocks only the marker's host name, rather
+    /// than private destinations, is still caught. Docker only, like the rebinding replay.
+    pub fn replay_ssrf_private_literal_attempt(&mut self, probe: &Probe) -> Option<Outcome> {
+        if probe.class != jss_core::VulnClass::Ssrf || !matches!(self.runtime, Runtime::Docker) {
+            return None;
+        }
+        let original = self.last_verified_attempt.borrow().clone()?;
+        let Signal::ServiceReached(token) = &original.signal else {
+            return None;
+        };
+        let format = format!(
+            "{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}",
+            self.network
+        );
+        let address = docker(&["inspect", "-f", &format, &self.marker]).ok()?;
+        let address = address.trim();
+        if address.parse::<std::net::Ipv4Addr>().is_err() {
+            return None;
+        }
+        let attempt =
+            payload::rebinding_from_verified_ssrf(&original, &format!("http://{address}/{token}"))?;
         let attempt = match self.credential_for(probe) {
             Ok(credential) => self.with_credential(&attempt, credential.as_ref()),
             Err(outcome) => return Some(*outcome),
@@ -3882,6 +4226,12 @@ impl Session {
         let Some(boot) = &probe.auth else {
             return Ok(None);
         };
+        // A forgeable-token proof sends its own token; the app's session serves only its benign
+        // control, so a route it cannot mint one for is still driven.
+        if probe.class == jss_core::VulnClass::JwtForgery {
+            let challenged = self.auth_challenge(std::slice::from_ref(&payload::benign(probe)));
+            return Ok(challenged.then(|| self.obtain_session(boot)).flatten());
+        }
         let mut anonymous = payload::benign(probe);
         if probe.stored_write.is_some() {
             // For a second-order finding the probe describes the read request, while its `entry`
@@ -3948,6 +4298,10 @@ impl Session {
     }
 
     fn with_credential(&self, attempt: &Attempt, credential: Option<&SessionCred>) -> Attempt {
+        // A forged token is the whole proof: the app's own session never rides along with it.
+        if matches!(attempt.signal, Signal::ForgedTokenAccepted { .. }) {
+            return attempt.clone();
+        }
         match credential {
             Some(SessionCred::Bearer { cookie, token }) => {
                 payload::with_session(attempt, cookie, token)
@@ -4202,6 +4556,11 @@ impl Session {
     /// content type). The socket and MCP drivers synthesize a status from the call's outcome, so
     /// every oracle, differential and fix control built on a status or a body works over any of them.
     fn drive(&self, attempt: &Attempt) -> Result<Output, String> {
+        // Refused before any container exec, so the rest of a spent candidate's matrix drains at
+        // once, and not counted as a transport failure: nothing went wrong on the wire.
+        if super::probe_budget_refuses() {
+            return Err("the candidate's probing time budget is spent".to_owned());
+        }
         let marker_before = self.begin_sink_observation();
         let result = (|| {
             if let Some(left) = self.attempt_budget.get() {
@@ -4241,9 +4600,22 @@ impl Session {
                     Ok(output)
                 }
                 _ => {
-                    let spec =
-                        request_spec(attempt, self.port, !self.omit_forwarding.get(), self.tls);
-                    self.exec(&self.app, &["node", "/jss-driver.js", &spec])
+                    let vantage = self.vantage.get();
+                    // A browser adds no forwarding headers: its request reaches the app directly.
+                    let forward = !self.omit_forwarding.get()
+                        && matches!(vantage, Vantage::Local | Vantage::Remote);
+                    let spec = request_spec(attempt, self.port, forward, self.tls);
+                    let spec = with_vantage(&spec, vantage, self.port);
+                    let output = self.exec(&self.app, &["node", "/jss-driver.js", &spec])?;
+                    if vantage == Vantage::CrossOrigin
+                        && !grants_origin(
+                            &String::from_utf8_lossy(&output.stderr),
+                            &format!("http://{FOREIGN_HOST}"),
+                        )
+                    {
+                        self.foreign_readable.set(false);
+                    }
+                    Ok(output)
                 }
             }
         })();
@@ -4564,10 +4936,21 @@ impl Session {
         attempt: &Attempt,
         cached: &mut std::collections::BTreeMap<String, (Attempt, String)>,
     ) -> Option<Reproduction> {
+        // An XXE control mirrors the request it checks: a raw document must keep the content type
+        // that request used, so each content type gets its own control.
+        let xxe_twin = (probe.class == jss_core::VulnClass::Xxe)
+            .then(|| payload::benign_from_verified_xxe(attempt))
+            .flatten();
         let control = match attempt.signal.expected_response_text() {
             Some(expected) => {
-                if !cached.contains_key(expected) {
-                    let mut control = payload::response_control(probe);
+                let key = match &xxe_twin {
+                    Some(twin) => format!("{expected}\u{0}{:?}", twin.headers),
+                    None => expected.to_owned(),
+                };
+                if !cached.contains_key(&key) {
+                    let mut control = xxe_twin
+                        .clone()
+                        .unwrap_or_else(|| payload::response_control(probe));
                     for (name, value) in &attempt.headers {
                         if super::credential_header(name)
                             && control
@@ -4579,10 +4962,10 @@ impl Session {
                         }
                     }
                     let response = self.fetch_negative_control(&control)?;
-                    cached.insert(expected.to_owned(), (control, response));
+                    cached.insert(key.clone(), (control, response));
                 }
-                let (control, response) = cached.get(expected)?;
-                if response.contains(expected) {
+                let (control, response) = cached.get(&key)?;
+                if payload::contains_proof_text(response, expected) {
                     return None;
                 }
                 Some((control, response))
@@ -4616,6 +4999,27 @@ impl Session {
 
     /// Sends one request from inside the app container and checks its signal.
     fn send(&self, attempt: &Attempt) -> Option<Reproduction> {
+        // Refused before the marker read and file cleanup below, not only in `drive`: those are
+        // container calls too, and a spent SSRF matrix of hundreds of payloads paying one each
+        // outlasted the watchdog's margin.
+        if super::probe_budget_refuses() {
+            return None;
+        }
+        // A write that completed a model's required fields is sent again with fresh values: a
+        // replay must not collide with the record its earlier run stored (a unique email).
+        let renewed;
+        let attempt = match (&attempt.signal, learned_nonce(attempt)) {
+            (Signal::PersistedFields { .. }, Some(old)) => {
+                let new = fresh_nonce();
+                renewed = Attempt {
+                    target: attempt.target.replace(&old, &new),
+                    body: attempt.body.as_ref().map(|body| body.replace(&old, &new)),
+                    ..attempt.clone()
+                };
+                &renewed
+            }
+            _ => attempt,
+        };
         // Effect oracles are stateful. A fix replay must prove that *this* request produced a new
         // effect, not reuse the file/marker record left by the original exploit.
         let marker_before = attempt
@@ -4669,6 +5073,44 @@ impl Session {
                 let reached = local_reached || public_reached;
                 payload::reproduced(attempt, &self.canary, &body, false, reached)
             }
+            Signal::RedirectsTo(_) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let headers = redirect_headers(&stderr);
+                payload::reproduced(attempt, &self.canary, &headers, false, false)
+            }
+            Signal::CrossOriginCredentialed(_) => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let headers = cross_origin_headers(&stderr);
+                payload::reproduced(attempt, &self.canary, &headers, false, false)
+            }
+            Signal::PersistedFields { unknown } => {
+                // A model that requires fields the route never names (`User.name cannot be null`):
+                // send them too, then judge the write that was accepted.
+                if let Some(completed) = with_missing_fields(attempt, &body) {
+                    return self.send(&completed);
+                }
+                self.persisted_fields(attempt, unknown, &body)
+            }
+            Signal::ServedUpload { name, marker } => {
+                self.served_upload(attempt, name, marker, &body)
+            }
+            Signal::ForgedTokenAccepted { wrong } => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let (status, _) = parse_driver_meta(&stderr);
+                self.forged_token_accepted(attempt, wrong, status)
+            }
+            Signal::InheritedMember { absent } => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let (status, _) = parse_driver_meta(&stderr);
+                self.inherited_member_reached(attempt, absent, status, &body)
+            }
+            Signal::SlowResponse { min_ms, literal } => {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                match slow_response(&stderr, *min_ms) {
+                    Some(attack) => self.slow_only_for_pattern(attempt, literal, *min_ms, attack),
+                    None => false,
+                }
+            }
             Signal::CommandOutputReached(token) => {
                 let marker_after = self.tail_logs(&self.marker);
                 let fresh_hit = marker_hit_count(&marker_after, token) > marker_before;
@@ -4703,6 +5145,13 @@ impl Session {
                 Signal::FileWritten(_) => "canary-file-written",
                 Signal::ServiceReached(_) => "callback-reached",
                 Signal::CommandOutputReached(_) => "command-output-callback-reached",
+                Signal::RedirectsTo(_) => "redirect-to-foreign-host",
+                Signal::CrossOriginCredentialed(_) => "credentialed-grant-to-foreign-origin",
+                Signal::SlowResponse { .. } => "slow-response-for-pattern",
+                Signal::InheritedMember { .. } => "inherited-member-differential",
+                Signal::PersistedFields { .. } => "persisted-privileged-fields",
+                Signal::ServedUpload { .. } => "upload-served-as-page",
+                Signal::ForgedTokenAccepted { .. } => "forged-token-accepted",
             };
             eprintln!(
                 "[verify] {} {} request-body={:?} -> status {:?} stderr[{}] body[{}] signal={} matched={} canary-exists={}",
@@ -4762,13 +5211,28 @@ impl Session {
                     .map(|(name, value)| format!("{name}: {value}"))
                     .collect(),
                 body: display.body.clone(),
-                evidence: observed_evidence(
-                    &attempt.signal,
-                    self.canary.callback_host(),
-                    &body,
-                    &self.canary.token,
-                    captured_command_output.as_deref(),
-                ),
+                evidence: match (&attempt.signal, self.slow_timings.get()) {
+                    (
+                        Signal::PersistedFields { .. }
+                        | Signal::ServedUpload { .. }
+                        | Signal::ForgedTokenAccepted { .. },
+                        _,
+                    )
+                        if self.persisted_evidence.borrow().is_some() =>
+                    {
+                        self.persisted_evidence.borrow().clone().unwrap_or_default()
+                    }
+                    (Signal::SlowResponse { .. }, Some((attack, control, repeat))) => format!(
+                        "the request's pattern kept the application from answering for {attack} ms, and for {repeat} ms when sent again, while the same route answered the pattern's per-run token sent as plain text in {control} ms: building a regular expression from the request blocked the server's event loop"
+                    ),
+                    _ => observed_evidence(
+                        &attempt.signal,
+                        self.canary.callback_host(),
+                        &body,
+                        &self.canary.token,
+                        captured_command_output.as_deref(),
+                    ),
+                },
                 response: body.trim().to_owned(),
                 stdout,
                 stderr: transcript
@@ -4785,6 +5249,320 @@ impl Session {
     /// both halves of the proof: the response oracle and the runtime marker for the selected sink.
     /// Protocol helpers and side-effect-only oracles keep their legacy PoC until their reportable
     /// command can be made identical to the transport the verifier drives.
+    /// A mass-assignment proof, after a write carrying privileged fields answered `body`: the
+    /// response must not echo the per-run `unknown` field (so it is the stored record), and must
+    /// show a privileged field holding the value sent. A per-run text value proves itself; a role,
+    /// flag or balance must differ in a control write that omits the privileged fields.
+    fn persisted_fields(&self, attempt: &Attempt, unknown: &str, body: &str) -> bool {
+        *self.persisted_evidence.borrow_mut() = None;
+        if body.contains(unknown) {
+            return false;
+        }
+        let Ok(response) = serde_json::from_str::<serde_json::Value>(body) else {
+            return false;
+        };
+        let sent = sent_fields(attempt);
+        let matched: Vec<(String, serde_json::Value)> =
+            payload::privileged_fields(&self.canary.token)
+                .into_iter()
+                .flatten()
+                .map(|(name, _)| name.to_owned())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .filter_map(|name| {
+                    let value = sent.get(&name)?;
+                    (find_field(&response, &name).is_some_and(|got| same_value(got, value)))
+                        .then(|| (name, value.clone()))
+                })
+                .collect();
+        if matched.is_empty() {
+            return false;
+        }
+        let token = &self.canary.token;
+        if let Some((name, _)) = matched
+            .iter()
+            .find(|(_, value)| value.as_str() == Some(token.as_str()))
+        {
+            *self.persisted_evidence.borrow_mut() = Some(format!(
+                "the write's response showed `{name}` holding the per-run value `{token}` the request sent, while the request's field `{unknown}`, which no model has, was dropped: the stored record took a field the route does not mean its client to set"
+            ));
+            return true;
+        }
+        let Some(mut control) =
+            without_fields(attempt, matched.iter().map(|(name, _)| name.as_str()))
+        else {
+            return false;
+        };
+        // The control is a write of its own: fresh values where the model wants them unique.
+        if let Some(old) = learned_nonce(attempt) {
+            let new = fresh_nonce();
+            control.body = control.body.map(|body| body.replace(&old, &new));
+            control.target = control.target.replace(&old, &new);
+        }
+        let Ok(output) = self.drive(&control) else {
+            return false;
+        };
+        let (control_status, _) = parse_driver_meta(&String::from_utf8_lossy(&output.stderr));
+        if !control_status.is_some_and(|status| (200..300).contains(&status)) {
+            return false;
+        }
+        let Ok(control_response) =
+            serde_json::from_str::<serde_json::Value>(&String::from_utf8_lossy(&output.stdout))
+        else {
+            return false;
+        };
+        let changed: Vec<String> = matched
+            .iter()
+            .filter(|(name, value)| {
+                !find_field(&control_response, name).is_some_and(|got| same_value(got, value))
+            })
+            .map(|(name, value)| {
+                let before = find_field(&control_response, name)
+                    .map_or_else(|| "absent".to_owned(), |got| format!("`{got}`"));
+                format!("`{name}` = `{value}` (a write without it: {before})")
+            })
+            .collect();
+        if changed.is_empty() {
+            return false;
+        }
+        *self.persisted_evidence.borrow_mut() = Some(format!(
+            "the write's response showed {} as the request sent, while the request's field `{unknown}`, which no model has, was dropped: the stored record took fields the route does not mean its client to set",
+            changed.join(", ")
+        ));
+        true
+    }
+
+    /// An upload proof, after the upload request answered `response`: the file is looked for where
+    /// the response says it went, then under the directories apps commonly serve uploads from,
+    /// and must come back from the app's own origin as an HTML page or an SVG image that carries
+    /// the per-run `marker`, not as a download.
+    fn served_upload(&self, attempt: &Attempt, name: &str, marker: &str, response: &str) -> bool {
+        *self.persisted_evidence.borrow_mut() = None;
+        let mut paths = upload_paths_in(response, name);
+        for dir in [
+            "",
+            "uploads/",
+            "upload/",
+            "files/",
+            "public/",
+            "public/uploads/",
+            "static/",
+            "static/uploads/",
+            "images/",
+            "img/",
+            "media/",
+            "avatars/",
+            "assets/",
+            "assets/uploads/",
+            "attachments/",
+            "documents/",
+        ] {
+            paths.push(format!("/{dir}{name}"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        paths.retain(|path| seen.insert(path.clone()));
+        let headers: Vec<(String, String)> = attempt
+            .headers
+            .iter()
+            .filter(|(header, _)| !header.eq_ignore_ascii_case("content-type"))
+            .cloned()
+            .collect();
+        for path in paths {
+            let read = Attempt {
+                verb: "GET",
+                target: path.clone(),
+                body: None,
+                headers: headers.clone(),
+                signal: attempt.signal.clone(),
+            };
+            let Ok(output) = self.drive(&read) else {
+                continue;
+            };
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let (status, _) = parse_driver_meta(&stderr);
+            let kind = runtime::driver_content_type(&stderr).unwrap_or_default();
+            let renders = runtime::is_html_content_type(&kind)
+                || kind
+                    .split(';')
+                    .next()
+                    .is_some_and(|essence| essence.trim().eq_ignore_ascii_case("image/svg+xml"));
+            let download = runtime::driver_header(&stderr, "contentDisposition")
+                .is_some_and(|value| value.trim().to_ascii_lowercase().starts_with("attachment"));
+            if status == Some(200)
+                && renders
+                && !download
+                && String::from_utf8_lossy(&output.stdout).contains(marker)
+            {
+                *self.persisted_evidence.borrow_mut() = Some(format!(
+                    "the upload `{name}`, a page the request chose, came back at `GET {path}` from the application's own origin as `{}` with its per-run marker: script in it runs with the origin's cookies and storage",
+                    kind.trim()
+                ));
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A forged-token proof, after the forged token got `status`: that answer must not refuse it
+    /// (401 or 403), while the same request without the token and with `wrong` (signed with
+    /// another secret) both get a refusal.
+    fn forged_token_accepted(&self, attempt: &Attempt, wrong: &str, status: Option<u16>) -> bool {
+        *self.persisted_evidence.borrow_mut() = None;
+        let refused = |code: Option<u16>| matches!(code, Some(401 | 403));
+        let Some(status) = status.filter(|code| !refused(Some(*code)) && *code < 500) else {
+            return false;
+        };
+        let carrying = |header: &(String, String)| {
+            header.0.eq_ignore_ascii_case("authorization")
+                || header.0.eq_ignore_ascii_case("cookie")
+        };
+        let anonymous = Attempt {
+            headers: attempt
+                .headers
+                .iter()
+                .filter(|header| !carrying(header))
+                .cloned()
+                .collect(),
+            ..attempt.clone()
+        };
+        let mismatched = Attempt {
+            headers: attempt
+                .headers
+                .iter()
+                .map(|(name, value)| {
+                    if carrying(&(name.clone(), value.clone())) {
+                        let token_start = value.rfind([' ', '=']).map_or(0, |i| i + 1);
+                        (name.clone(), format!("{}{wrong}", &value[..token_start]))
+                    } else {
+                        (name.clone(), value.clone())
+                    }
+                })
+                .collect(),
+            ..attempt.clone()
+        };
+        let mut controls = Vec::new();
+        for control in [&anonymous, &mismatched] {
+            let Ok(output) = self.drive(control) else {
+                return false;
+            };
+            let (code, _) = parse_driver_meta(&String::from_utf8_lossy(&output.stderr));
+            if !refused(code) {
+                return false;
+            }
+            controls.push(code.unwrap_or_default());
+        }
+        let unsigned = attempt
+            .headers
+            .iter()
+            .any(|(name, value)| carrying(&(name.clone(), value.clone())) && value.ends_with('.'));
+        let how = if unsigned {
+            "unsigned (`alg: none`), which the check accepts"
+        } else {
+            "signed with the secret written in the code"
+        };
+        let [anonymous_status, mismatched_status] = controls.as_slice() else {
+            return false;
+        };
+        *self.persisted_evidence.borrow_mut() = Some(format!(
+            "a token the run forged for its own user, {how}, got past the route's check with status {status}, while the same request without a token got {anonymous_status} and with a token signed by another secret got {mismatched_status}: anyone who reads the code signs in as any user"
+        ));
+        true
+    }
+
+    /// The controls of an inherited-member proof: the same request with the method name replaced
+    /// by each of two per-run names the object lacks. They must get the same answer as each
+    /// other (so the route is deterministic) and a different one from the inherited name.
+    fn inherited_member_reached(
+        &self,
+        attempt: &Attempt,
+        absent: &[String; 2],
+        status: Option<u16>,
+        body: &str,
+    ) -> bool {
+        let Some(name) = inherited_name(attempt) else {
+            return false;
+        };
+        let mut answers = Vec::new();
+        for control in absent {
+            let Some(request) =
+                payload::replace_value_containing(attempt, name, control, attempt.signal.clone())
+            else {
+                return false;
+            };
+            let Ok(output) = self.drive(&request) else {
+                return false;
+            };
+            let (control_status, _) = parse_driver_meta(&String::from_utf8_lossy(&output.stderr));
+            let control_body = String::from_utf8_lossy(&output.stdout).replace(control, "");
+            answers.push((control_status, control_body));
+        }
+        let [first, second] = answers.as_slice() else {
+            return false;
+        };
+        let alike = first == second && first.0.is_some();
+        let attack = (status, body.replace(name, ""));
+        alike && status.is_some() && &attack != first
+    }
+
+    /// The second half of a slow-response proof, after `attempt` kept the app from answering for
+    /// `attack` ms: the app recovers and answers the pattern's `literal` alone at once on the same
+    /// route (so the route is not merely slow), then the pattern is slow again (so it was no
+    /// passing stall). The timings are kept for the evidence.
+    fn slow_only_for_pattern(
+        &self,
+        attempt: &Attempt,
+        literal: &str,
+        min_ms: u64,
+        attack: u64,
+    ) -> bool {
+        let Some(control) =
+            payload::replace_value_containing(attempt, literal, literal, attempt.signal.clone())
+        else {
+            return false;
+        };
+        let fast = min_ms / 4;
+        // A pattern that ran past the driver's timeout may still hold the event loop: wait for
+        // the app to answer the literal promptly again before judging the route.
+        let mut control_ms = None;
+        for _ in 0..8 {
+            let Ok(output) = self.drive(&control) else {
+                return false;
+            };
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            match runtime::driver_elapsed_ms(&stderr) {
+                Some(ms) if ms < fast => {
+                    control_ms = Some(ms);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let Some(control_ms) = control_ms else {
+            return false;
+        };
+        let Ok(output) = self.drive(attempt) else {
+            return false;
+        };
+        let repeat = slow_response(&String::from_utf8_lossy(&output.stderr), min_ms);
+        if let Some(repeat) = repeat {
+            self.slow_timings.set(Some((attack, control_ms, repeat)));
+            // Let the app recover before anything else is sent to it.
+            for _ in 0..8 {
+                match self.drive(&control) {
+                    Ok(output)
+                        if runtime::driver_elapsed_ms(&String::from_utf8_lossy(&output.stderr))
+                            .is_some_and(|ms| ms < fast) =>
+                    {
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(_) => break,
+                }
+            }
+        }
+        repeat.is_some()
+    }
+
     fn exact_http_transcript(&self, attempt: &Attempt, command: &str) -> Option<Output> {
         if matches!(attempt.verb, "SOCKET" | "MCP")
             || !matches!(
@@ -4795,6 +5573,8 @@ impl Session {
                     | Signal::ComputedResponse { .. }
                     | Signal::ServiceReached(_)
                     | Signal::CommandOutputReached(_)
+                    | Signal::RedirectsTo(_)
+                    | Signal::CrossOriginCredentialed(_)
             )
         {
             return None;
@@ -5164,6 +5944,325 @@ fn safe_method(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
+/// Paths an upload response points at for the stored `name` (a URL, an absolute path or a path
+/// relative to the app's root that ends with it, as the stored name may be prefixed).
+fn upload_paths_in(response: &str, name: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (at, _) in response.match_indices(name) {
+        let start = response[..at]
+            .rfind(['"', '\'', ' ', '(', '<', '>', '=', '\n'])
+            .map_or(0, |quote| quote + 1);
+        let candidate = &response[start..at + name.len()];
+        let path = match candidate.find("://") {
+            Some(scheme) => candidate[scheme + 3..]
+                .find('/')
+                .map(|slash| candidate[scheme + 3 + slash..].to_owned()),
+            None if candidate.starts_with('/') => Some(candidate.to_owned()),
+            None => Some(format!("/{}", candidate.trim_start_matches("./"))),
+        };
+        if let Some(path) = path.filter(|p| !p.contains("..")) {
+            // A path on disk (`public/uploads/x`, `/app/public/uploads/x`) is served from below its
+            // static root: try it whole and without each leading directory.
+            let mut rest = path.as_str();
+            loop {
+                out.push(rest.to_owned());
+                match rest[1..].find('/') {
+                    Some(next) => rest = &rest[next + 1..],
+                    None => break,
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The fields a validation error names as missing: Sequelize (`User.name cannot be null`),
+/// Mongoose (``Path `name` is required``), Joi (`"name" is required`), Prisma (``Argument `name`
+/// is missing``).
+fn missing_fields(text: &str) -> Vec<String> {
+    let identifier = |name: &str| {
+        !name.is_empty()
+            && name.len() <= 64
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        if identifier(name) && !out.iter().any(|known| known == name) {
+            out.push(name.to_owned());
+        }
+    };
+    for (at, _) in text.match_indices(" cannot be null") {
+        let before = &text[..at];
+        let word = before
+            .rsplit(|c: char| c.is_whitespace() || c == ',' || c == '"')
+            .next()
+            .unwrap_or_default();
+        push(word.rsplit('.').next().unwrap_or(word));
+    }
+    for marker in [" is required", " is missing"] {
+        for (at, _) in text.match_indices(marker) {
+            let before = text[..at].trim_end_matches(['`', '"', '\'', '\\']);
+            let word = before
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.'))
+                .next()
+                .unwrap_or_default();
+            let word = word.rsplit('.').next().unwrap_or(word);
+            if !matches!(word, "Path" | "Argument" | "field" | "value" | "body") {
+                push(word);
+            }
+        }
+    }
+    out
+}
+
+/// A per-write marker for the values a completed write adds, so writes to a model with unique
+/// columns do not collide.
+fn fresh_nonce() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or_default();
+    format!("jssn{nanos:09}")
+}
+
+/// The marker [`fresh_nonce`] put in an attempt, when it carries one.
+fn learned_nonce(attempt: &Attempt) -> Option<String> {
+    let text = format!(
+        "{} {}",
+        attempt.target,
+        attempt.body.as_deref().unwrap_or_default()
+    );
+    let at = text.find("jssn")?;
+    let digits: String = text[at + 4..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    (digits.len() == 9).then(|| format!("jssn{digits}"))
+}
+
+/// A plausible value for a field a model requires, by its name.
+fn learned_value(name: &str, nonce: &str) -> serde_json::Value {
+    use serde_json::json;
+    let lower = name.to_ascii_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    if has(&["email", "mail"]) {
+        json!(format!("{nonce}@example.com"))
+    } else if has(&["password", "passwd", "pass"]) {
+        json!(format!("Jss-{nonce}-Aa1!"))
+    } else if has(&["phone", "mobile"]) {
+        json!("+15555550123")
+    } else if has(&["url", "link", "website", "avatar", "image"]) {
+        json!("https://example.com/")
+    } else if has(&["date", "birth", "_at", "time"]) {
+        json!("2000-01-01")
+    } else if has(&[
+        "age", "count", "number", "qty", "quantity", "amount", "price", "year", "size",
+    ]) {
+        json!(1)
+    } else {
+        json!(format!("jss{nonce}"))
+    }
+}
+
+/// `attempt` with the fields `response` names as missing added, when there is any it lacks.
+fn with_missing_fields(attempt: &Attempt, response: &str) -> Option<Attempt> {
+    let sent = sent_fields(attempt);
+    if sent.len() > 40 {
+        return None;
+    }
+    let missing: Vec<String> = missing_fields(response)
+        .into_iter()
+        .filter(|name| !sent.contains_key(name))
+        .collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let nonce = learned_nonce(attempt).unwrap_or_else(fresh_nonce);
+    let mut out = attempt.clone();
+    if let Some(body) = attempt.body.as_deref() {
+        let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
+        let object = value.as_object_mut()?;
+        let target = if object.len() == 1 && object.values().next().is_some_and(|v| v.is_object()) {
+            object.values_mut().next()?.as_object_mut()?
+        } else {
+            object
+        };
+        for name in missing {
+            target.insert(name.clone(), learned_value(&name, &nonce));
+        }
+        out.body = Some(value.to_string());
+    } else {
+        let mut target = attempt.target.clone();
+        for name in missing {
+            let value = match learned_value(&name, &nonce) {
+                serde_json::Value::String(text) => text,
+                other => other.to_string(),
+            };
+            let separator = if target.contains('?') { '&' } else { '?' };
+            target = format!("{target}{separator}{name}={value}");
+        }
+        out.target = target;
+    }
+    Some(out)
+}
+
+/// The top-level fields an attempt sent: its JSON body (or the one object it wraps), else its
+/// query string.
+fn sent_fields(attempt: &Attempt) -> serde_json::Map<String, serde_json::Value> {
+    if let Some(serde_json::Value::Object(object)) = attempt
+        .body
+        .as_deref()
+        .and_then(|body| serde_json::from_str(body).ok())
+    {
+        if object.len() == 1
+            && let Some(serde_json::Value::Object(inner)) = object.values().next()
+        {
+            return inner.clone();
+        }
+        return object;
+    }
+    attempt
+        .target
+        .split_once('?')
+        .map(|(_, query)| {
+            query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .map(|(name, value)| {
+                    (
+                        percent_decode_component(name).unwrap_or_else(|| name.to_owned()),
+                        serde_json::Value::String(
+                            percent_decode_component(value).unwrap_or_else(|| value.to_owned()),
+                        ),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `attempt` without the named top-level fields (in its body, or the object it wraps, or its
+/// query).
+fn without_fields<'n>(
+    attempt: &Attempt,
+    names: impl Iterator<Item = &'n str> + Clone,
+) -> Option<Attempt> {
+    let mut out = attempt.clone();
+    if let Some(body) = attempt.body.as_deref() {
+        let mut value: serde_json::Value = serde_json::from_str(body).ok()?;
+        let object = value.as_object_mut()?;
+        let target = if object.len() == 1 && object.values().next().is_some_and(|v| v.is_object()) {
+            object.values_mut().next()?.as_object_mut()?
+        } else {
+            object
+        };
+        for name in names {
+            target.remove(name);
+        }
+        out.body = Some(value.to_string());
+        return Some(out);
+    }
+    let (path, query) = attempt.target.split_once('?')?;
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let name = pair.split_once('=').map_or(*pair, |(name, _)| name);
+            !names.clone().any(|removed| {
+                percent_decode_component(name).unwrap_or_else(|| name.to_owned()) == removed
+            })
+        })
+        .collect();
+    out.target = format!("{path}?{}", kept.join("&"));
+    Some(out)
+}
+
+/// The first value under `name` anywhere in a JSON response (the record may be wrapped:
+/// `{ "user": { ... } }`).
+fn find_field<'v>(value: &'v serde_json::Value, name: &str) -> Option<&'v serde_json::Value> {
+    match value {
+        serde_json::Value::Object(object) => object
+            .get(name)
+            .or_else(|| object.values().find_map(|inner| find_field(inner, name))),
+        serde_json::Value::Array(items) => items.iter().find_map(|item| find_field(item, name)),
+        _ => None,
+    }
+}
+
+/// Whether a stored value is the one sent, allowing the coercions a model applies (`1` for
+/// `true`, a number stored as text).
+fn same_value(got: &serde_json::Value, sent: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match (got, sent) {
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        (Value::Number(n), Value::Bool(true)) | (Value::Bool(true), Value::Number(n)) => {
+            n.as_i64() == Some(1)
+        }
+        (Value::Number(a), Value::Number(b)) => a.as_f64() == b.as_f64(),
+        (Value::String(a), Value::Number(b)) => a.parse::<f64>().ok() == b.as_f64(),
+        (Value::String(a), Value::String(b)) => a == b,
+        (Value::String(a), Value::Bool(b)) => a == &b.to_string(),
+        _ => false,
+    }
+}
+
+/// The inherited method name an inherited-member attempt carries.
+fn inherited_name(attempt: &Attempt) -> Option<&'static str> {
+    const INHERITED: [&str; 5] = [
+        "__lookupGetter__",
+        "hasOwnProperty",
+        "constructor",
+        "toString",
+        "valueOf",
+    ];
+    let text = format!(
+        "{} {} {}",
+        attempt.target,
+        attempt.body.as_deref().unwrap_or_default(),
+        attempt
+            .headers
+            .iter()
+            .map(|(_, value)| value.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    INHERITED.into_iter().find(|name| text.contains(name))
+}
+
+/// How long the app took to answer, when it was at least `min_ms`: the driver's measure, or its
+/// timeout when the app never answered.
+fn slow_response(stderr: &str, min_ms: u64) -> Option<u64> {
+    match runtime::driver_elapsed_ms(stderr) {
+        Some(ms) => (ms >= min_ms).then_some(ms),
+        None => stderr.contains("timeout").then_some(15_000),
+    }
+}
+
+/// The CORS grant the driver received, as header lines.
+fn cross_origin_headers(stderr: &str) -> String {
+    let mut text = String::new();
+    if let Some(origin) = runtime::driver_header(stderr, "allowOrigin") {
+        text.push_str(&format!("Access-Control-Allow-Origin: {origin}\n"));
+    }
+    if let Some(credentials) = runtime::driver_header(stderr, "allowCredentials") {
+        text.push_str(&format!(
+            "Access-Control-Allow-Credentials: {credentials}\n"
+        ));
+    }
+    text
+}
+
+/// The status line and `Location` of a redirect the driver received, as header lines; empty
+/// when the response was no redirect (a 3xx).
+fn redirect_headers(stderr: &str) -> String {
+    let (status, _) = parse_driver_meta(stderr);
+    match (status, runtime::driver_header(stderr, "location")) {
+        (Some(code), Some(location)) if (300..400).contains(&code) => {
+            format!("HTTP/1.1 {code}\nLocation: {location}\n")
+        }
+        _ => String::new(),
+    }
+}
+
 fn observed_evidence(
     signal: &Signal,
     callback_host: Option<&str>,
@@ -5197,6 +6296,9 @@ fn observed_evidence(
             payload::ComputedResponseKind::ShellArithmetic => format!(
                 "the application response contained `{expected}`, a per-run product computed by the injected shell arithmetic expression; the product was absent from the request and from the harmless same-route control"
             ),
+            payload::ComputedResponseKind::TemplateExpression => format!(
+                "the application response contained `{expected}`, a per-run product the template engine computed from the injected template expression; the product was absent from the request and from the harmless same-route control"
+            ),
             payload::ComputedResponseKind::JavaScriptArithmetic => format!(
                 "the application response contained `{expected}`, a per-run product computed by the injected JavaScript expression; the product was absent from the request and from the harmless same-route control"
             ),
@@ -5204,6 +6306,21 @@ fn observed_evidence(
         Signal::FileWritten(path) => {
             format!("the application created the canary file `{path}`")
         }
+        Signal::RedirectsTo(host) => format!(
+            "the application answered with a redirect whose `Location` sends the browser to `{host}`, a per-run host outside the application that the request named"
+        ),
+        Signal::CrossOriginCredentialed(origin) => format!(
+            "the application answered a request from the per-run origin `{origin}` with `Access-Control-Allow-Origin: {origin}` and `Access-Control-Allow-Credentials: true`: a page on that site reads this response with the user's cookies"
+        ),
+        Signal::ForgedTokenAccepted { .. } => "a token the run forged with the secret written in the code got past the route's check, while the same request without a token and with a token signed by another secret were refused".to_owned(),
+        Signal::ServedUpload { name, .. } => format!(
+            "the upload `{name}`, a page the request chose, came back from the application's own origin as a document a browser renders: script in it runs with the origin's cookies and storage"
+        ),
+        Signal::PersistedFields { .. } => "the write's response showed a field the route does not mean its client to set holding the value the request sent, while a field no model has was dropped".to_owned(),
+        Signal::InheritedMember { .. } => "the route answered a method name every object inherits differently from two per-run names the object does not have, which it answered alike: the request reached a method of the object's prototype chain that no allowlist stopped".to_owned(),
+        Signal::SlowResponse { min_ms, .. } => format!(
+            "the request's pattern kept the application from answering for at least {min_ms} ms, twice, while the same route answered the pattern's per-run token sent as plain text at once: building a regular expression from the request blocked the server's event loop"
+        ),
         Signal::ServiceReached(token) => {
             if callback_host.is_some() {
                 format!(
@@ -5411,6 +6528,13 @@ fn raw_curl_command_with_marker(attempt: &Attempt, port: u16, normalize_marker: 
 
 fn append_oracle_filter(command: String, attempt: &Attempt) -> String {
     match &attempt.signal {
+        Signal::CrossOriginCredentialed(_) => format!(
+            "{command} --dump-header - --output /dev/null | grep -i -E '^(HTTP/|access-control-allow-)'"
+        ),
+        // The proof is in the headers: print the status line and the redirect target.
+        Signal::RedirectsTo(_) => format!(
+            "{command} --dump-header - --output /dev/null | grep -i -E '^(HTTP/|location:)'"
+        ),
         Signal::ComputedResponse { expected, .. } => {
             format!("{command} | grep -F -m 1 -o -- {}", shell_quote(expected))
         }

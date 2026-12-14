@@ -438,6 +438,9 @@ const ENGINE_FILES: &[&str] = &[
 
 /// Generic labels the engine may use although a pack also mentions them.
 const ENGINE_LABELS: &[&str] = &[
+    // The engine reads regex literals and `new RegExp(...)` itself; the regex pack lists the
+    // constructor as a ReDoS sink.
+    "RegExp",
     // Source-kind labels.
     "stored",
     "http",

@@ -1,0 +1,16 @@
+# XML parsers that resolve external entities (XXE). Most Node XML parsers never do (xml2js, sax,
+# fast-xml-parser, @xmldom/xmldom): only libxml2 bindings do, and only when asked to substitute
+# entities.
+name: xml
+modules:
+  libxmljs: libxmljs
+  libxmljs2: libxmljs
+sinks:
+  # `noent: true` substitutes entities, so `<!ENTITY x SYSTEM "file:///etc/passwd">` puts the
+  # file into the parsed document. Without it external entities stay unresolved references.
+  - module: libxmljs
+    exports: [parseXml, parseXmlString]
+    class: xxe
+    severity: high
+    args: ["any:0"]
+    enabled_by: [noent]

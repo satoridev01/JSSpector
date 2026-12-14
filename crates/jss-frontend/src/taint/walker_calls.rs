@@ -37,6 +37,13 @@ impl Walker<'_> {
             }
         };
 
+        // `handlers[req.body.action](...)`: the request names the method that is called.
+        if let Expression::ComputedMemberExpression(computed) = call.callee.get_inner_expression() {
+            self.reflection(computed, call.span, env);
+        }
+        self.cross_origin(&callee, call, env);
+        self.upload_storage(&callee, call, env);
+        self.token_verification(&callee, call, env);
         // How function arguments are entered.
         let (role, shape) = self.client_role(&callee, &call.callee, &call.arguments, env);
         // A request a client sends, with its callback: no route, no request in the callback.
@@ -933,6 +940,23 @@ impl Walker<'_> {
                     .as_member_expression()
                     .and_then(|mem| guards::path_key(receiver_of_chain(mem.object())))
                     .map(|object| format!("{object}.{method}"));
+                let extra = qualified
+                    .as_deref()
+                    .map(|q| m().extra_method_sinks(q))
+                    .filter(|extra| !extra.is_empty())
+                    .unwrap_or_else(|| m().extra_method_sinks(method));
+                // A method that is also a sink of another class (`res.setHeader('Location', u)`
+                // and `res.setHeader('Access-Control-Allow-Origin', o)`).
+                for sink in extra {
+                    self.check_sink(
+                        sink.clone(),
+                        &callee,
+                        &call.arguments,
+                        &taints,
+                        call.span,
+                        env,
+                    );
+                }
                 qualified
                     .and_then(|q| m().method_sink(&q))
                     .or_else(|| m().method_sink(method))
@@ -2702,5 +2726,370 @@ impl Walker<'_> {
             },
             _ => None,
         }
+    }
+
+    /// A call whose method the request names (`handlers[req.body.action](...)`): it reaches every
+    /// method of the object and of its prototype chain (`constructor`), not just the ones the
+    /// route offers. Critical on an object whose methods run commands, touch files or evaluate
+    /// code ([`models::Pack::reflection_receivers`]), high when a second chosen name follows
+    /// (`obj[a][b](c)` reaches the `Function` constructor), medium otherwise.
+    fn reflection(
+        &mut self,
+        computed: &oxc_ast::ast::ComputedMemberExpression<'_>,
+        call: Span,
+        env: &Env,
+    ) {
+        let mut probe = env.clone();
+        let Some(origin) = self.expr(&computed.expression, &mut probe) else {
+            return;
+        };
+        if origin.param.is_none() != !self.summarize {
+            return;
+        }
+        // A page's own data (a component's props, the DOM, an extension or frame message) is not a
+        // server request: dispatching on it (`resolver[node.type]()`) reaches nothing an attacker
+        // names.
+        if has(&m().page_kinds, origin.kind) || m().props_kind.as_deref() == Some(origin.kind) {
+            return;
+        }
+        let receiver = computed.object.get_inner_expression();
+        let dangerous = match receiver {
+            Expression::Identifier(id) => {
+                let name = id.name.as_str();
+                let family = self
+                    .modules
+                    .get(name)
+                    .filter(|imported| imported.export.is_none())
+                    .map(|imported| imported.family)
+                    .or_else(|| {
+                        m().module_family(name)
+                            .filter(|f| has(&m().implicit_modules, f))
+                    });
+                match family {
+                    Some(family) => has(&m().reflection_receivers, family).then_some(family),
+                    None if !env.vars.contains_key(name) && !env.locals.contains(name) => m()
+                        .reflection_receivers
+                        .iter()
+                        .find(|global| global.as_str() == name)
+                        .map(String::as_str),
+                    None => None,
+                }
+            }
+            _ => require_spec(receiver)
+                .and_then(|spec| m().module_family(&spec))
+                .filter(|family| has(&m().reflection_receivers, family)),
+        };
+        let chained = match receiver {
+            Expression::ComputedMemberExpression(inner)
+                if self.expr(&inner.expression, &mut probe).is_some() =>
+            {
+                Some(inner.object.get_inner_expression())
+            }
+            _ => None,
+        };
+        // The API names the receiver as written (`handlers[key]()`), so the runtime binding finds
+        // the call in the source.
+        let written = guards::path_key(chained.unwrap_or(receiver)).unwrap_or_default();
+        let severity = match dangerous {
+            Some(_) => Severity::Critical,
+            None if chained.is_some() => Severity::High,
+            None => Severity::Medium,
+        };
+        let api = if chained.is_some() {
+            format!("{written}[key][key]()")
+        } else {
+            format!("{written}[key]()")
+        };
+        let with_param = Some(&origin)
+            .filter(|o| self.summarize && o.also.is_empty())
+            .and_then(|o| o.param);
+        self.emit_with_param = with_param;
+        self.emit(
+            RawFinding {
+                class: VulnClass::UnsafeReflection,
+                severity,
+                api,
+                arg: computed.expression.span(),
+                call,
+                function: env.owner.clone(),
+                origin,
+                ext: None,
+                auth: Auth::NoneDetected,
+                start: false,
+            },
+            env,
+        );
+        self.emit_with_param = None;
+    }
+
+    /// CORS middleware set to grant every origin together with credentials
+    /// (`cors({ origin: true, credentials: true })`): a page on any site reads the responses with
+    /// the user's cookies. See [`models::CrossOriginFactory`].
+    fn cross_origin(&mut self, callee: &Callee, call: &CallExpression<'_>, env: &Env) {
+        let factories = &m().cross_origin_factories;
+        let module_of = |expression: &Expression<'_>| match expression.get_inner_expression() {
+            Expression::Identifier(id) => self.modules.get(id.name.as_str()).map(|i| i.family),
+            other => require_spec(other).and_then(|spec| m().module_family(&spec)),
+        };
+        let found = match callee {
+            Callee::Module { family, .. } => factories
+                .iter()
+                .find(|f| f.module.as_deref() == Some(*family))
+                .map(|f| (f, 0)),
+            Callee::Method { method, .. } => factories
+                .iter()
+                .find(|f| f.methods.iter().any(|name| name == method))
+                .map(|f| (f, 0))
+                .or_else(|| {
+                    let plugin = call
+                        .arguments
+                        .first()
+                        .and_then(Argument::as_expression)
+                        .and_then(module_of)?;
+                    factories
+                        .iter()
+                        .find(|f| {
+                            f.module.as_deref() == Some(plugin)
+                                && f.registered_with.iter().any(|name| name == method)
+                        })
+                        .map(|f| (f, 1))
+                }),
+            Callee::Global(_) => None,
+        };
+        let Some((factory, index)) = found else {
+            return;
+        };
+        let Some(options) = call.arguments.get(index).and_then(Argument::as_expression) else {
+            return;
+        };
+        if !matches!(
+            options.get_inner_expression(),
+            Expression::ObjectExpression(_)
+        ) {
+            return;
+        }
+        let credentials = object_prop(options, &["credentials"]).is_some_and(|value| {
+            matches!(value.get_inner_expression(), Expression::BooleanLiteral(b) if b.value)
+        });
+        if !credentials {
+            return;
+        }
+        let grants = match object_prop(options, &["origin"]) {
+            None => factory.reflects_by_default.then_some(options.span()),
+            Some(value) => match value.get_inner_expression() {
+                Expression::BooleanLiteral(b) if b.value => Some(value.span()),
+                // A function with no condition in it grants whatever it is asked
+                // (`(origin, cb) => cb(null, true)`, `(o) => o`); one that decides is judged
+                // by the proof.
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_) => {
+                    let text = value.span().source_text(self.source);
+                    let decides = [
+                        "if",
+                        "?",
+                        "includes(",
+                        "test(",
+                        "has(",
+                        "indexOf(",
+                        "match(",
+                        "endsWith(",
+                        "startsWith(",
+                        "&&",
+                        "||",
+                        "==",
+                        "switch",
+                    ]
+                    .iter()
+                    .any(|word| text.contains(word));
+                    (!decides).then_some(value.span())
+                }
+                _ => None,
+            },
+        };
+        let Some(span) = grants else {
+            return;
+        };
+        let mut origin = Origin::source("http", span);
+        origin.object = false;
+        origin.prefix = false;
+        let api = match callee {
+            Callee::Module { family, .. } => format!("{family}()"),
+            Callee::Method { method, .. } => format!("{method}()"),
+            Callee::Global(name) => format!("{name}()"),
+        };
+        self.emit(
+            RawFinding {
+                class: VulnClass::CrossOriginAccess,
+                severity: Severity::High,
+                api,
+                arg: span,
+                call: call.span,
+                function: env.owner.clone(),
+                origin: origin.step(
+                    span.start,
+                    "every origin granted with credentials".to_owned(),
+                ),
+                ext: None,
+                auth: Auth::NoneDetected,
+                start: false,
+            },
+            env,
+        );
+    }
+
+    /// A disk storage engine whose naming function keeps the client's file name
+    /// (`multer.diskStorage({ filename: (req, file, cb) => cb(null, file.originalname) })`): the
+    /// stored upload keeps the extension, so the type, its sender chose. A naming function that
+    /// checks the name (an extension list, a test) is judged by the proof. See
+    /// [`models::UploadStorage`].
+    fn upload_storage(&mut self, callee: &Callee, call: &CallExpression<'_>, env: &Env) {
+        let Callee::Module { family, export } = callee else {
+            return;
+        };
+        let export = export.as_deref().unwrap_or_default();
+        let Some(storage) = m()
+            .upload_storages
+            .iter()
+            .find(|s| s.module == *family && s.exports.iter().any(|e| e == export))
+        else {
+            return;
+        };
+        let Some(options) = call.arguments.first().and_then(Argument::as_expression) else {
+            return;
+        };
+        let Some(naming) = object_prop(options, &[storage.name_option.as_str()]) else {
+            return;
+        };
+        if !matches!(
+            naming.get_inner_expression(),
+            Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+        ) {
+            return;
+        }
+        let text = naming.span().source_text(self.source);
+        let keeps = storage
+            .client_names
+            .iter()
+            .any(|name| text.contains(name.as_str()));
+        let checks = [
+            "includes(",
+            "test(",
+            "match(",
+            "indexOf(",
+            "has(",
+            "endsWith(",
+        ]
+        .iter()
+        .any(|word| text.contains(word));
+        if !keeps || checks {
+            return;
+        }
+        let span = naming.span();
+        let mut origin = Origin::source("http", span);
+        origin.object = false;
+        origin.prefix = false;
+        self.emit(
+            RawFinding {
+                class: VulnClass::UnrestrictedUpload,
+                severity: Severity::High,
+                api: format!("{family}.{export}"),
+                arg: span,
+                call: call.span,
+                function: env.owner.clone(),
+                origin: origin.step(span.start, "the client's file name is kept".to_owned()),
+                ext: None,
+                auth: Auth::NoneDetected,
+                start: false,
+            },
+            env,
+        );
+    }
+
+    /// Token verification anyone can satisfy: its secret written in the code (a literal, a
+    /// constant, or the fallback of an unset environment variable), or `none` among its
+    /// algorithms. See [`models::TokenVerifier`].
+    fn token_verification(&mut self, callee: &Callee, call: &CallExpression<'_>, env: &Env) {
+        let Callee::Module { family, export } = callee else {
+            return;
+        };
+        let export = export.as_deref().unwrap_or_default();
+        let Some(verifier) = m()
+            .token_verifiers
+            .iter()
+            .find(|v| v.module == *family && v.exports.iter().any(|e| e == export))
+        else {
+            return;
+        };
+        let argument = |index: Option<usize>| {
+            index
+                .and_then(|i| call.arguments.get(i))
+                .and_then(Argument::as_expression)
+        };
+        let options = argument(verifier.options_arg);
+        let secret = match (&verifier.secret_key, verifier.secret_arg) {
+            (Some(key), _) => options.and_then(|o| object_prop(o, &[key.as_str()])),
+            (None, index) => argument(index),
+        };
+        // `'s3cret'`, `SECRET` bound to a literal, `process.env.JWT_SECRET || 's3cret'`.
+        let written = secret.and_then(|secret| match secret.get_inner_expression() {
+            Expression::StringLiteral(_) | Expression::TemplateLiteral(_) => {
+                Some((secret.span(), Severity::Critical))
+            }
+            Expression::LogicalExpression(logical)
+                if matches!(
+                    logical.right.get_inner_expression(),
+                    Expression::StringLiteral(_) | Expression::TemplateLiteral(_)
+                ) =>
+            {
+                Some((logical.right.span(), Severity::High))
+            }
+            Expression::Identifier(id) if self.constants.contains_key(id.name.as_str()) => {
+                Some((secret.span(), Severity::Critical))
+            }
+            _ => None,
+        });
+        let none = options
+            .and_then(|o| object_prop(o, &["algorithms"]))
+            .is_some_and(|algorithms| {
+                matches!(algorithms.get_inner_expression(), Expression::ArrayExpression(array)
+                if array.elements.iter().any(|element| matches!(
+                    element.as_expression().map(Expression::get_inner_expression),
+                    Some(Expression::StringLiteral(l))
+                        if l.value.as_str().is_some_and(|v| v.eq_ignore_ascii_case("none"))
+                )))
+            });
+        let (span, severity, note) = match (written, none) {
+            (_, true) => (
+                options.map_or(call.span, |o| o.span()),
+                Severity::Critical,
+                "the `none` algorithm is accepted",
+            ),
+            (Some((span, severity)), false) => {
+                (span, severity, "the signing secret is in the code")
+            }
+            (None, false) => return,
+        };
+        let mut origin = Origin::source("http", span);
+        origin.object = false;
+        origin.prefix = false;
+        let api = if export.is_empty() {
+            format!("{family}()")
+        } else {
+            format!("{family}.{export}")
+        };
+        self.emit(
+            RawFinding {
+                class: VulnClass::JwtForgery,
+                severity,
+                api,
+                arg: span,
+                call: call.span,
+                function: env.owner.clone(),
+                origin: origin.step(span.start, note.to_owned()),
+                ext: None,
+                auth: Auth::NoneDetected,
+                start: false,
+            },
+            env,
+        );
     }
 }

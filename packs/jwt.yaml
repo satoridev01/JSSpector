@@ -1,0 +1,15 @@
+# Token verification anyone can satisfy: a signing secret written in the code (or used when the
+# environment does not set one), or the `none` algorithm accepted. Whoever reads the code forges a
+# token for any user.
+name: jwt
+modules:
+  jsonwebtoken: jsonwebtoken
+  express-jwt: express-jwt
+  passport-jwt: passport-jwt
+token_verifiers:
+  # `jwt.verify(token, secret, { algorithms })`.
+  - {module: jsonwebtoken, exports: [verify], secret_arg: 1, options_arg: 2}
+  # `expressjwt({ secret, algorithms })`.
+  - {module: express-jwt, exports: [expressjwt, ""], secret_key: secret, options_arg: 0}
+  # `new JwtStrategy({ secretOrKey }, verify)`.
+  - {module: passport-jwt, exports: [Strategy], secret_key: secretOrKey, options_arg: 0}

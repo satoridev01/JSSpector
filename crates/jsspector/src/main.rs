@@ -476,6 +476,9 @@ struct OnlineArgs {
     /// Do not attempt or learn a proven fix after exploitation succeeds.
     #[arg(long)]
     no_evolve: bool,
+    /// Attempt and prove fixes, but never promote a proven fix into the shared recipe corpus.
+    #[arg(long, conflicts_with = "no_evolve")]
+    no_learn: bool,
     /// Print append-only logs instead of the interactive terminal interface.
     #[arg(long)]
     no_tui: bool,
@@ -1469,6 +1472,22 @@ mod repository_input_tests {
     }
 
     #[test]
+    fn online_no_learn_still_fixes_and_publishes_but_never_promotes() {
+        let cli = Cli::try_parse_from(["jsspector", "online", "--no-learn"]).unwrap();
+        let Command::Online(args) = cli.command else {
+            panic!("online did not parse as the online command");
+        };
+        assert!(online_publishes(&args));
+        assert!(online_fixes(&args));
+        assert!(!online_evolves(&args));
+        let arguments = online_arguments(&args, Path::new("/tmp/jsspector"));
+        assert!(arguments.iter().any(|value| value == "--satori-sync"));
+        assert!(arguments.iter().any(|value| value == "--fix-attempts"));
+        assert!(!arguments.iter().any(|value| value == "--learn-fixes"));
+        assert!(Cli::try_parse_from(["jsspector", "online", "--no-learn", "--no-evolve"]).is_err());
+    }
+
+    #[test]
     fn online_without_peer_review_is_local_diagnostics_only() {
         let cli = Cli::try_parse_from(["jsspector", "online", "--no-peer-review"]).unwrap();
         let Command::Online(args) = cli.command else {
@@ -2202,7 +2221,7 @@ fn online_fixes(args: &OnlineArgs) -> bool {
 }
 
 fn online_evolves(args: &OnlineArgs) -> bool {
-    online_fixes(args) && online_publishes(args)
+    online_fixes(args) && online_publishes(args) && !args.no_learn
 }
 
 fn online_arguments(args: &OnlineArgs, scanner: &Path) -> Vec<OsString> {

@@ -66,11 +66,11 @@ pub struct Origin {
     pub object: bool,
     /// Escaped for these classes (bit [`class_bit`]) by an escaper from the packs: an HTML
     /// escaper makes a value safe in HTML, not in a shell command.
-    pub escaped: u8,
+    pub escaped: ClassMask,
     /// Summary pass only: other parameters the value also carries, as (index, span start of
     /// their origin, for its field, whether that parameter's data can be at the start of the
     /// value), at most [`MAX_ALSO`]: `exec(b + a)` carries both, `a` after `b`.
-    pub also: Vec<(usize, u32, bool, u8)>,
+    pub also: Vec<(usize, u32, bool, ClassMask)>,
     /// Upload objects (`req.files`, wherever they went): the fields the server chose (`path`,
     /// `filename`, `destination`) are not the attacker's.
     pub upload: bool,
@@ -82,7 +82,7 @@ pub struct Origin {
     /// Classes the primary parameter was escaped for on its own path before this value was
     /// merged with others (on top of `escaped`, which holds for the whole value). Each entry of
     /// `also` keeps its own the same way.
-    pub primary_escaped: u8,
+    pub primary_escaped: ClassMask,
 }
 
 /// The source kind of a value a request stored and a later request reads back.
@@ -117,12 +117,17 @@ fn unnamed_fields(fields: &BTreeMap<String, Origin>) -> Option<Origin> {
 pub const NAMESPACE: &str = jss_core::ir::NAMESPACE;
 
 /// The classes percent-encoded text is safe for: no markup, quote, separator or shell character
-/// survives encoding.
-const ENCODED: u8 = class_bit(VulnClass::Xss)
+/// survives encoding, nor the `//` or `scheme:` that starts another site's address, nor a
+/// template delimiter; and encoded text is a string, never an object.
+const ENCODED: ClassMask = class_bit(VulnClass::Xss)
     | class_bit(VulnClass::SqlInjection)
     | class_bit(VulnClass::CommandInjection)
     | class_bit(VulnClass::CodeInjection)
-    | class_bit(VulnClass::PathTraversal);
+    | class_bit(VulnClass::PathTraversal)
+    | class_bit(VulnClass::OpenRedirect)
+    | class_bit(VulnClass::CrossOriginAccess)
+    | class_bit(VulnClass::TemplateInjection)
+    | class_bit(VulnClass::MassAssignment);
 
 /// Most extra parameters an [`Origin`] remembers.
 const MAX_ALSO: usize = 4;
@@ -133,8 +138,8 @@ impl Origin {
     /// merged with (never at the start once the whole value is not).
     /// ... and the classes each one was escaped for on its way in (`cwd = sanitized(url)`
     /// merged with an unchecked `cwd` parameter: the first is safe, the second is not).
-    fn contributors(&self) -> Vec<(usize, u32, bool, u8)> {
-        let mut all: Vec<(usize, u32, bool, u8)> = self
+    fn contributors(&self) -> Vec<(usize, u32, bool, ClassMask)> {
+        let mut all: Vec<(usize, u32, bool, ClassMask)> = self
             .param
             .map(|p| {
                 (
@@ -194,7 +199,16 @@ fn url_rule(class: VulnClass, api: &str) -> bool {
 }
 
 /// The bit of `class` in [`Origin::escaped`].
-const fn class_bit(class: VulnClass) -> u8 {
+/// The key of a partial clean mask that holds for exactly `key`, never for a member of it: read
+/// only where a sink's argument is that very path.
+fn exact_key(key: &str) -> String {
+    format!("={key}")
+}
+
+/// One bit per vulnerability class: the classes a value is clean (safe) for.
+pub type ClassMask = u32;
+
+const fn class_bit(class: VulnClass) -> ClassMask {
     1 << (class as u8)
 }
 
@@ -817,7 +831,7 @@ struct Env {
     /// Access paths a guard proved scalar: never an object.
     scalars: BTreeSet<String>,
     /// Access paths a guard validated for some classes only (bits of [`class_bit`]).
-    partial: BTreeMap<String, u8>,
+    partial: BTreeMap<String, ClassMask>,
     /// Names bound to `new C()` of a class whose objects hold no HTML (`URLSearchParams`):
     /// method sinks such as `.append()` do not apply to them.
     plain: BTreeSet<String>,
@@ -833,6 +847,9 @@ struct Env {
     remote: BTreeMap<String, Vec<ClassRef>>,
     /// Variables bound to a DOM node created here (`document.createElement('iframe')`).
     nodes: BTreeSet<String>,
+    /// Variables holding a whole request object that can carry any field the client sends
+    /// (`const data = req.body`, `const { body } = req`): see [`ArgRule::Whole`].
+    whole: BTreeSet<String>,
     /// Variables built, unchanged, from one tainted variable and clean parts
     /// (`const file = join(root, dir, name)`): variable -> that one. A later check that the
     /// variable is clean cleans what was built from it.
@@ -897,7 +914,7 @@ struct PathState {
     vars: BTreeMap<String, Origin>,
     clean: BTreeSet<String>,
     scalars: BTreeSet<String>,
-    partial: BTreeMap<String, u8>,
+    partial: BTreeMap<String, ClassMask>,
     fields: BTreeMap<String, BTreeMap<String, Origin>>,
     nodes: BTreeSet<String>,
     node_tags: BTreeMap<String, String>,
@@ -1036,7 +1053,7 @@ impl Env {
     fn learn(&mut self, facts: Vec<(String, guards::Fact)>) {
         // Values confined to a base that is a parameter: as much the attacker's as the base the
         // caller passes, for what the base confines.
-        let mut rebased: Vec<(String, Origin, u8)> = Vec::new();
+        let mut rebased: Vec<(String, Origin, ClassMask)> = Vec::new();
         let mut facts: Vec<(String, guards::Fact)> = facts
             .into_iter()
             .filter_map(|(key, fact)| match fact {
@@ -1149,7 +1166,17 @@ impl Env {
         }
         for (key, fact) in facts {
             match fact {
-                guards::Fact::Clean(_) | guards::Fact::Allowed if self.is_request_object(&key) => {}
+                // A check of a whole request object says nothing of its members (`req.body.x`),
+                // and an object body is `[object Object]` to it. An XML parser, though, takes the
+                // body itself as its document and throws on an object: for XXE the check covers
+                // exactly that value, and nothing below it.
+                guards::Fact::Clean(classes) if self.is_request_object(&key) => {
+                    let xxe = classes & class_bit(VulnClass::Xxe);
+                    if xxe != 0 {
+                        *self.partial.entry(exact_key(&key)).or_insert(0) |= xxe;
+                    }
+                }
+                guards::Fact::Allowed if self.is_request_object(&key) => {}
                 guards::Fact::Clean(guards::ALL) | guards::Fact::Allowed => {
                     self.vars.remove(&key);
                     self.clean.insert(key);
@@ -1221,6 +1248,7 @@ impl Env {
             remote: BTreeMap::new(),
             tuples: BTreeMap::new(),
             nodes: BTreeSet::new(),
+            whole: BTreeSet::new(),
             node_tags: BTreeMap::new(),
             derived: BTreeMap::new(),
             same_file: BTreeMap::new(),
@@ -1268,6 +1296,7 @@ impl Env {
             remote: self.remote.clone(),
             tuples: self.tuples.clone(),
             nodes: self.nodes.clone(),
+            whole: self.whole.clone(),
             node_tags: self.node_tags.clone(),
             derived: self.derived.clone(),
             same_file: self.same_file.clone(),
@@ -1506,7 +1535,7 @@ struct Walker<'e> {
     service_worker: bool,
     /// Variables bound to a regular expression (`const re = /a(.*)/`): `re.exec(s)` returns
     /// parts of `s`; with the classes its captures are safe for (an anchored allowlist).
-    regexes: BTreeMap<String, u8>,
+    regexes: BTreeMap<String, ClassMask>,
     modules: BTreeMap<String, Imported>,
     /// Local names bound to relative modules: name -> (specifier, export or None).
     relative: BTreeMap<String, (String, Option<String>)>,
@@ -1703,7 +1732,7 @@ fn router_key(name: &str, env: &Env) -> String {
 
 /// The classes a call escapes for, from the packs' escapers: `escapeHtml`, `mysql.escape`, a
 /// method `.escape()` on any receiver, `he.encode`.
-fn escaper_classes(callee: &Callee) -> u8 {
+fn escaper_classes(callee: &Callee) -> ClassMask {
     let names: Vec<String> = match callee {
         Callee::Global(name) => vec![name.clone()],
         Callee::Method { object, method } => {
@@ -1721,19 +1750,10 @@ fn escaper_classes(callee: &Callee) -> u8 {
         },
     };
     let model = m();
-    [
-        VulnClass::CommandInjection,
-        VulnClass::CodeInjection,
-        VulnClass::SqlInjection,
-        VulnClass::NosqlInjection,
-        VulnClass::PathTraversal,
-        VulnClass::Ssrf,
-        VulnClass::Xss,
-        VulnClass::PrototypePollution,
-    ]
-    .into_iter()
-    .filter(|class| names.iter().any(|name| model.escapes(*class, name)))
-    .fold(0, |bits, class| bits | class_bit(class))
+    VulnClass::ALL
+        .into_iter()
+        .filter(|class| names.iter().any(|name| model.escapes(*class, name)))
+        .fold(0, |bits, class| bits | class_bit(class))
 }
 
 fn contains(list: &[&str], name: &str) -> bool {
@@ -1783,7 +1803,7 @@ fn table_rows(array: &oxc_ast::ast::ArrayExpression<'_>) -> Vec<BTreeMap<String,
 /// The pack sink a finding's `api` names: `fetch`, `http-client.get`, `.query`, `db.query`.
 /// The classes the captures of a regular expression literal are safe for: an anchored allowlist
 /// (`/^(\d{15,25})\.(png|gif)$/`) admits only its characters; anything else, none.
-fn capture_mask(expr: &Expression<'_>) -> u8 {
+fn capture_mask(expr: &Expression<'_>) -> ClassMask {
     match expr.get_inner_expression() {
         Expression::RegExpLiteral(regex) => guards::match_charset(
             regex.regex.pattern.text.as_str(),
@@ -2911,7 +2931,7 @@ fn sink_for_api(api: &str) -> Option<&'static models::Sink> {
 
 /// `s.replace(/[^a-z0-9_-]/g, '')`: the classes a value is safe for once only the characters of
 /// the negated class remain (`None` if the arguments are no such strip).
-fn allowlist_strip(arguments: &[Argument<'_>]) -> Option<u8> {
+fn allowlist_strip(arguments: &[Argument<'_>]) -> Option<ClassMask> {
     let (Some(Argument::RegExpLiteral(regex)), Some(Argument::StringLiteral(replacement))) =
         (arguments.first(), arguments.get(1))
     else {

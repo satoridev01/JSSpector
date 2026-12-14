@@ -51,6 +51,20 @@ pub const BUILTIN_PACKS: &[(&str, &str)] = &[
         include_str!("../../../../packs/dev-servers.yaml"),
     ),
     ("mcp", include_str!("../../../../packs/mcp.yaml")),
+    ("xml", include_str!("../../../../packs/xml.yaml")),
+    ("redirect", include_str!("../../../../packs/redirect.yaml")),
+    (
+        "templates",
+        include_str!("../../../../packs/templates.yaml"),
+    ),
+    ("regex", include_str!("../../../../packs/regex.yaml")),
+    ("cors", include_str!("../../../../packs/cors.yaml")),
+    ("upload", include_str!("../../../../packs/upload.yaml")),
+    ("jwt", include_str!("../../../../packs/jwt.yaml")),
+    (
+        "mass-assignment",
+        include_str!("../../../../packs/mass-assignment.yaml"),
+    ),
     (
         "n8n-nodes",
         include_str!("../../../../packs/n8n-nodes.yaml"),
@@ -164,6 +178,19 @@ pub struct Pack {
     /// Module families also usable without an import, by their own name: `fs.readFile(...)`.
     #[serde(default)]
     pub implicit_modules: Vec<String>,
+    /// Module families and globals whose methods run commands, touch files or evaluate code:
+    /// calling one the request names is unsafe reflection at its worst.
+    #[serde(default)]
+    pub reflection_receivers: Vec<String>,
+    /// CORS middleware whose options can grant every origin together with credentials.
+    #[serde(default)]
+    pub cross_origin_factories: Vec<CrossOriginFactory>,
+    /// Upload storage engines whose name option can keep the client's file name.
+    #[serde(default)]
+    pub upload_storages: Vec<UploadStorage>,
+    /// Token verification calls whose secret or algorithms can make every token valid.
+    #[serde(default)]
+    pub token_verifiers: Vec<TokenVerifier>,
     /// Sub-objects of a module that are the same family: `fs.promises`.
     #[serde(default)]
     pub module_namespaces: Vec<String>,
@@ -282,6 +309,20 @@ pub struct SinkSpec {
     /// Option keys (in a later object argument) that confine the sink: `sendFile(p, { root })`.
     #[serde(default)]
     pub confined_by: Vec<String>,
+    /// Option keys (in a later object argument) one of which must be set, and not to a literal
+    /// `false`, for the call to be a sink at all: libxmljs `parseXml(xml, { noent: true })` resolves
+    /// external entities only then.
+    #[serde(default)]
+    pub enabled_by: Vec<String>,
+    /// Names one of which the first argument must hold, compared without case, for the call to be
+    /// a sink: `res.setHeader('Location', url)` sets a redirect, other headers do not.
+    #[serde(default)]
+    pub named: Vec<String>,
+    /// The keys of an object-literal argument that carry the URL a `url:N` rule checks, in place
+    /// of the request-option keys (`res.writeHead(302, { Location: url })`), or the object a
+    /// `whole:N` rule checks (`prisma.user.create({ data: req.body })`).
+    #[serde(default)]
+    pub option_keys: Vec<String>,
     #[serde(default)]
     pub escalate: Option<Escalate>,
     /// Weaker matches checked when `args` find nothing: `spawn('git', ['clone', url])`.
@@ -861,6 +902,15 @@ pub enum VulnClassName {
     Ssrf,
     Xss,
     PrototypePollution,
+    Xxe,
+    MassAssignment,
+    TemplateInjection,
+    JwtForgery,
+    CrossOriginAccess,
+    UnrestrictedUpload,
+    OpenRedirect,
+    UnsafeReflection,
+    Redos,
 }
 
 impl VulnClassName {
@@ -874,6 +924,15 @@ impl VulnClassName {
             Self::Ssrf => VulnClass::Ssrf,
             Self::Xss => VulnClass::Xss,
             Self::PrototypePollution => VulnClass::PrototypePollution,
+            Self::Xxe => VulnClass::Xxe,
+            Self::MassAssignment => VulnClass::MassAssignment,
+            Self::TemplateInjection => VulnClass::TemplateInjection,
+            Self::JwtForgery => VulnClass::JwtForgery,
+            Self::CrossOriginAccess => VulnClass::CrossOriginAccess,
+            Self::UnrestrictedUpload => VulnClass::UnrestrictedUpload,
+            Self::OpenRedirect => VulnClass::OpenRedirect,
+            Self::UnsafeReflection => VulnClass::UnsafeReflection,
+            Self::Redos => VulnClass::Redos,
         }
     }
 }
@@ -893,6 +952,56 @@ pub struct UrlAttributesSpec {
 }
 
 /// A severity cap for a source kind that holds unless the repository constructs one of
+/// A CORS middleware factory (`cors(options)`, `app.enableCors(options)`), or a plugin module
+/// registered with its options (`fastify.register(cors, options)`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CrossOriginFactory {
+    /// The module family, called as a function or through any export.
+    #[serde(default)]
+    pub module: Option<String>,
+    /// Methods that take the options themselves.
+    #[serde(default)]
+    pub methods: Vec<String>,
+    /// Methods that take the module as a plugin and its options next (`register`).
+    #[serde(default)]
+    pub registered_with: Vec<String>,
+    /// The middleware echoes the request's origin when the options name none.
+    #[serde(default)]
+    pub reflects_by_default: bool,
+}
+
+/// An upload storage engine (`multer.diskStorage(options)`) whose name option is a function: when
+/// it uses the client's file name, the stored file keeps the extension the client chose.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadStorage {
+    pub module: String,
+    pub exports: Vec<String>,
+    /// The option holding the naming function.
+    pub name_option: String,
+    /// Fields of the file object that hold the client's name.
+    pub client_names: Vec<String>,
+}
+
+/// A token verification call (`jwt.verify(token, secret, options)`) or middleware factory
+/// (`expressjwt({ secret })`): where its secret and its options are.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenVerifier {
+    pub module: String,
+    pub exports: Vec<String>,
+    /// The argument holding the secret.
+    #[serde(default)]
+    pub secret_arg: Option<usize>,
+    /// The option (of the options argument) holding the secret.
+    #[serde(default)]
+    pub secret_key: Option<String>,
+    /// The argument holding the options (`algorithms`).
+    #[serde(default)]
+    pub options_arg: Option<usize>,
+}
+
 /// `unless_new` anywhere (`new StreamableHTTPServerTransport(..)`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -964,6 +1073,10 @@ pub enum ArgRule {
     /// A value (or an element of an argument list) whose start the attacker chooses: an
     /// argument that can begin with `-` (argument injection).
     Start(usize),
+    /// A whole request object that carries every field the client sends (`req.body`,
+    /// `req.query`, an alias of one, or an object literal that spreads one), not a field read
+    /// from it: `User.create(req.body)`, never `User.create({ name: req.body.name })`.
+    Whole(usize),
 }
 
 impl ArgRule {
@@ -980,6 +1093,7 @@ impl ArgRule {
             "object" => Self::Object(index),
             "object-after-name" => Self::ObjectAfterName(index),
             "fragment" => Self::Fragment(index),
+            "whole" => Self::Whole(index),
             _ => return None,
         })
     }
@@ -992,6 +1106,12 @@ pub struct Sink {
     pub severity: Severity,
     pub args: Vec<ArgRule>,
     pub confined_by: Vec<String>,
+    /// See [`SinkSpec::enabled_by`].
+    pub enabled_by: Vec<String>,
+    /// See [`SinkSpec::named`].
+    pub named: Vec<String>,
+    /// See [`SinkSpec::option_keys`].
+    pub option_keys: Vec<String>,
     /// (option, severity, rules)
     pub escalate: Option<(String, Severity, Vec<ArgRule>)>,
     /// (severity, rules) tried when `args` match nothing.
@@ -1012,6 +1132,9 @@ pub struct Model {
     pub(crate) module_sinks: BTreeMap<(String, String), Sink>,
     pub(crate) global_sinks: BTreeMap<String, Sink>,
     pub(crate) method_sinks: BTreeMap<String, Sink>,
+    /// Further sinks of other classes on a method that already has one (`res.setHeader` sets a
+    /// redirect or a CORS grant, by its header name): each is checked as well.
+    pub(crate) extra_method_sinks: BTreeMap<String, Vec<Sink>>,
     pub(crate) assign_sinks: BTreeMap<String, Sink>,
     pub request_names: Vec<String>,
     pub request_props: Vec<String>,
@@ -1115,6 +1238,10 @@ pub struct Model {
     pub url_checks: Vec<String>,
     pub url_attributes: Option<UrlAttributes>,
     pub implicit_modules: Vec<String>,
+    pub reflection_receivers: Vec<String>,
+    pub cross_origin_factories: Vec<CrossOriginFactory>,
+    pub upload_storages: Vec<UploadStorage>,
+    pub token_verifiers: Vec<TokenVerifier>,
     pub module_namespaces: Vec<String>,
     pub url_option_keys: Vec<String>,
     pub module_pass: Vec<String>,
@@ -1297,6 +1424,9 @@ impl Model {
                 severity: spec.severity.severity(),
                 args,
                 confined_by: spec.confined_by.clone(),
+                enabled_by: spec.enabled_by.clone(),
+                named: spec.named.clone(),
+                option_keys: spec.option_keys.clone(),
                 escalate,
                 also: spec
                     .also
@@ -1324,7 +1454,17 @@ impl Model {
                 self.global_sinks.insert(name.clone(), sink.clone());
             }
             for name in &spec.methods {
-                self.method_sinks.insert(name.clone(), sink.clone());
+                match self.method_sinks.get(name) {
+                    Some(existing) if existing.class != sink.class => {
+                        self.extra_method_sinks
+                            .entry(name.clone())
+                            .or_default()
+                            .push(sink.clone());
+                    }
+                    _ => {
+                        self.method_sinks.insert(name.clone(), sink.clone());
+                    }
+                }
             }
             for target in &spec.assign {
                 self.assign_sinks.insert(target.clone(), sink.clone());
@@ -1437,6 +1577,9 @@ impl Model {
                     severity: spec.severity.severity(),
                     args: vec![ArgRule::UrlPrefix(0)],
                     confined_by: Vec::new(),
+                    enabled_by: Vec::new(),
+                    named: Vec::new(),
+                    option_keys: Vec::new(),
                     escalate: None,
                     also: Vec::new(),
                     ignore_kinds: Vec::new(),
@@ -1501,6 +1644,11 @@ impl Model {
                 unless_new: c.unless_new,
             }));
         self.implicit_modules.extend(pack.implicit_modules);
+        self.reflection_receivers.extend(pack.reflection_receivers);
+        self.cross_origin_factories
+            .extend(pack.cross_origin_factories);
+        self.upload_storages.extend(pack.upload_storages);
+        self.token_verifiers.extend(pack.token_verifiers);
         self.module_namespaces.extend(pack.module_namespaces);
         self.url_option_keys.extend(pack.url_option_keys);
         self.module_pass.extend(pack.module_pass);
@@ -1562,6 +1710,13 @@ impl Model {
 
     pub fn method_sink(&self, method: &str) -> Option<&Sink> {
         self.method_sinks.get(method)
+    }
+
+    /// The sinks of other classes a method also is (see [`Self::extra_method_sinks`]).
+    pub fn extra_method_sinks(&self, method: &str) -> &[Sink] {
+        self.extra_method_sinks
+            .get(method)
+            .map_or(&[], Vec::as_slice)
     }
 
     /// The sink an assignment to `target` (an access path) is.
@@ -1640,7 +1795,14 @@ impl Model {
                 self.method_sinks
                     .iter()
                     .filter(|(_, sink)| sink.class == class)
-                    .map(|(name, _)| {
+                    .map(|(name, _)| name)
+                    .chain(
+                        self.extra_method_sinks
+                            .iter()
+                            .filter(|(_, sinks)| sinks.iter().any(|sink| sink.class == class))
+                            .map(|(name, _)| name),
+                    )
+                    .map(|name| {
                         if name.contains('.') {
                             name.clone()
                         } else {

@@ -774,6 +774,15 @@ enum PublicSinkFamily {
     SqlQuery,
     HtmlInjection,
     ObjectWrite,
+    XmlParse,
+    ModelWrite,
+    TemplateCompile,
+    TokenVerification,
+    CrossOriginPolicy,
+    UploadStore,
+    Redirect,
+    MethodDispatch,
+    RegexCompile,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -2677,6 +2686,15 @@ fn validate_case(case: &Case) -> Result<()> {
             | "ssrf"
             | "xss"
             | "prototype-pollution"
+            | "xxe"
+            | "mass-assignment"
+            | "template-injection"
+            | "jwt-forgery"
+            | "cross-origin-access"
+            | "unrestricted-upload"
+            | "open-redirect"
+            | "unsafe-reflection"
+            | "redos"
     ) {
         bail!("invalid benchmark vulnerability class: {}", case.class);
     }

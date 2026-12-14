@@ -581,7 +581,29 @@ Rules:
   all of: a pre-request snapshot, a post-request delta to a pre-existing document, the exact sink
   marker during that request, two match-none operator controls that leave the same state unchanged,
   and restoration of the snapshot so the proof is repeatable. This is concrete integrity impact,
-  not a generic response. Everything else is `oracle_kind=generic` and cannot publish. Set
+  not a generic response. The same classes apply to these proofs:
+  - `unique_per_run`: a redirect whose `Location` sends the browser to a per-run host outside the
+    app; a per-run foreign origin echoed in `Access-Control-Allow-Origin` together with
+    `Access-Control-Allow-Credentials: true`; an upload carrying a per-run marker served back from
+    the app's origin as HTML or SVG (not as a download); a per-run value stored in a privileged
+    field (`role`, `plan`) while a per-run field no model has was dropped; a per-run product or a
+    system file returned by injected template code.
+  - `state_differential`: a forged token (signed with the secret in the code, or unsigned) let past
+    the route's check while the same request without a token and with a token signed by another
+    secret were both refused; a privileged field (`isAdmin`, `role`) holding the sent value while a
+    control write without it stored another, and a per-run field no model has was dropped; a
+    per-run regular expression that kept the app from answering for seconds, twice, while the same
+    route answered the same token sent as plain text at once (availability). An inherited method
+    name (`constructor`, `toString`) answered differently from two absent per-run names answered
+    alike proves only that the request reaches the object's prototype chain: count it only when
+    the source shows the reachable object holds methods with a concrete CIA impact, else
+    hold_inconclusive.
+  - CORS middleware and an upload storage engine are configured once, when the app starts: their
+    planned sink is observed when the response shows the configured behavior for the per-run input
+    (the per-run origin granted with credentials, the per-run upload served), not by a per-request
+    marker. An open redirect's impact is the app's own link sending users to another site
+    (phishing, stolen OAuth codes); judge it as integrity impact on the user, rated medium.
+  Everything else is `oracle_kind=generic` and cannot publish. Set
   `reproduced` true when those conditions hold even if the read-only reviewer sandbox cannot repeat
   the network replay. If any element is absent or contradictory, replay it or hold_inconclusive.
 - No fix is acceptable: publish_unfixed when the exploit is real and a fix is absent/rejected.

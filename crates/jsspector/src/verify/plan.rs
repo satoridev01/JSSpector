@@ -296,9 +296,22 @@ pub struct Probe {
     /// the common case where the body field reaches the sink as a scalar. Mined from the handler source
     /// and the finding trace only; nothing here is target-specific.
     pub element_body: Option<ElementBody>,
+    /// For a forgeable-token finding, how to forge a token the route accepts: sign it with the
+    /// secret written in the code, or send it unsigned (`none`). Mined from the finding and the
+    /// handler source only.
+    pub token_forge: Option<TokenForge>,
 }
 
 /// How to shape an array-of-objects body field whose element property reaches the sink (see
+/// How a forgeable-token proof signs its token (see [`Probe::token_forge`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenForge {
+    /// HMAC-SHA256 with this secret, which the code holds.
+    Secret(String),
+    /// No signature at all (`alg: none`).
+    Unsigned,
+}
+
 /// [`Probe::element_body`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ElementBody {
@@ -357,6 +370,7 @@ impl Probe {
             text_wrap: None,
             mcp: None,
             element_body: None,
+            token_forge: None,
         }
     }
 
@@ -1373,9 +1387,18 @@ impl Probe {
                 | VulnClass::Ssrf
                 | VulnClass::NosqlInjection
                 | VulnClass::SqlInjection
+                | VulnClass::Xxe
+                | VulnClass::OpenRedirect
+                | VulnClass::TemplateInjection
+                | VulnClass::Redos
+                | VulnClass::UnsafeReflection
+                | VulnClass::CrossOriginAccess
+                | VulnClass::MassAssignment
+                | VulnClass::UnrestrictedUpload
+                | VulnClass::JwtForgery
         ) {
             return skip(&format!(
-                "{} is not driven by verify v1 (HTTP path-traversal, command/code-injection, SSRF, NoSQL and SQL injection only)",
+                "{} is not driven by verify v1 (HTTP path-traversal, command/code-injection, SSRF, NoSQL and SQL injection, XXE, open redirect, template injection, ReDoS, unsafe reflection, cross-origin access, mass assignment, unrestricted upload and forgeable tokens only)",
                 finding.class.name()
             ));
         }
@@ -1440,6 +1463,7 @@ impl Probe {
                 text_wrap: None,
                 mcp: None,
                 element_body: None,
+                token_forge: None,
             });
         }
         if finding.source.kind == "stored" {
@@ -1461,20 +1485,70 @@ impl Probe {
             ));
         }
         let login_gated = finding.auth == Auth::User;
-        let Some(entry_point) = finding.entry.as_deref() else {
-            return skip("no entry point maps to this sink; nothing to send");
+        // A token check in a middleware: a route it guards, from this file.
+        let mined_guard = (finding.class == VulnClass::JwtForgery && finding.entry.is_none())
+            .then(|| source.and_then(|src| guarded_route(src, &finding.function)))
+            .flatten();
+        // An upload storage configured once: the route that uploads through it, from this file.
+        let mined_upload = (finding.class == VulnClass::UnrestrictedUpload
+            && finding.entry.is_none())
+        .then(|| source.and_then(upload_route))
+        .flatten();
+        let entry_point = match (finding.entry.as_deref(), &mined_upload) {
+            (Some(entry), _) => entry,
+            (None, Some((entry, _))) => entry.as_str(),
+            (None, None) if mined_guard.is_some() => mined_guard.as_deref().unwrap_or("GET /"),
+            (None, None) if finding.class == VulnClass::JwtForgery => {
+                return skip(
+                    "no route in this file is guarded by the token check; nothing to send a forged token to",
+                );
+            }
+            // CORS middleware the whole app runs: any route answers with its grant.
+            (None, None) if finding.class == VulnClass::CrossOriginAccess => "GET /",
+            (None, None) if finding.class == VulnClass::UnrestrictedUpload => {
+                return skip(
+                    "no route in this file uploads through the storage; nothing to upload to",
+                );
+            }
+            (None, None) => return skip("no entry point maps to this sink; nothing to send"),
         };
         let (method, path) = parse_entry(entry_point)
             .ok_or_else(|| Skip(format!("entry `{entry_point}` is not a routable HTTP path")))?;
         // The engine's `source.expr` is often the coarse request object (`req.query`); the
         // specific accessor (`req.query.name`) tends to appear in the sink argument. Gather the
-        // request-access paths from both and keep the most specific.
-        let entry = best_entry(finding, &path, source).ok_or_else(|| {
-            Skip(format!(
-                "cannot tell which request input reaches the sink (source `{}`, argument `{}`)",
-                finding.source.expr, finding.sink.arg
-            ))
-        })?;
+        // request-access paths from both and keep the most specific. A CORS grant answers the
+        // `Origin` header, whatever the code reads it as.
+        let entry = if finding.class == VulnClass::CrossOriginAccess {
+            Entry::Header("origin".to_owned())
+        } else if finding.class == VulnClass::JwtForgery {
+            Entry::Header("authorization".to_owned())
+        } else if finding.class == VulnClass::UnrestrictedUpload {
+            // The file part of a multipart body: the field the route reads, when it is known.
+            Entry::Body(
+                mined_upload
+                    .as_ref()
+                    .and_then(|(_, field)| field.clone())
+                    .or_else(|| upload_field(finding)),
+            )
+        } else {
+            best_entry(finding, &path, source).ok_or_else(|| {
+                Skip(format!(
+                    "cannot tell which request input reaches the sink (source `{}`, argument `{}`)",
+                    finding.source.expr, finding.sink.arg
+                ))
+            })?
+        };
+        // A redirect hurts a victim who follows a link or submits a page's form: their browser
+        // chooses the headers, so a target read from one is no open redirect.
+        if finding.class == VulnClass::OpenRedirect && matches!(entry, Entry::Header(_)) {
+            return skip(&format!(
+                "the redirect target comes from the `{}` header, which a victim's browser does not let another site set",
+                match &entry {
+                    Entry::Header(name) => name.as_str(),
+                    _ => "",
+                }
+            ));
+        }
         let mut tainted = tainted_identifiers(finding, &entry);
         if let Some(src) = source {
             propagate_path_derived_taint(src, &mut tainted);
@@ -1663,7 +1737,9 @@ impl Probe {
             removed_child_marker,
             proto_pollution: None,
             alt_paths: Vec::new(),
-            auth: login_gated.then(AuthBootstrap::route_gate),
+            // A forgeable-token proof mints the app's own session for its benign control.
+            auth: (login_gated || finding.class == VulnClass::JwtForgery)
+                .then(AuthBootstrap::route_gate),
             multipart: None,
             cmd_quote,
             cmd_dir_segment,
@@ -1677,6 +1753,9 @@ impl Probe {
             text_wrap: None,
             mcp: None,
             element_body: None,
+            token_forge: (finding.class == VulnClass::JwtForgery)
+                .then(|| token_forge(finding, source))
+                .flatten(),
         })
     }
 
@@ -1828,6 +1907,7 @@ impl Probe {
             text_wrap: None,
             mcp: None,
             element_body: None,
+            token_forge: None,
         })
     }
 
@@ -1844,6 +1924,7 @@ impl Probe {
                 | VulnClass::CommandInjection
                 | VulnClass::CodeInjection
                 | VulnClass::Ssrf
+                | VulnClass::Xxe
         ) {
             return skip(&format!(
                 "a second-order {} (one request stores the value, another reads it back) is not driven by verify v1 yet",
@@ -1922,6 +2003,7 @@ impl Probe {
             text_wrap: None,
             mcp: None,
             element_body: None,
+            token_forge: None,
         })
     }
 }
@@ -10871,6 +10953,157 @@ fn boundary_after(text: &str, at: usize) -> bool {
 
 /// `GET /api/files`, `POST /a/b`, `ANY /{wildcard}`: the method and the path. The path keeps its
 /// `{param}` segments and always starts with `/`.
+/// A route of this file a middleware named `guard` protects: `app.get('/me', guard, ...)` gives
+/// `GET /me` (a read first), and `app.use(guard)` any path (`GET /`), since every later route
+/// answers through it.
+fn guarded_route(source: &str, guard: &str) -> Option<String> {
+    let names_guard = |text: &str| {
+        text.match_indices(guard).any(|(at, _)| {
+            let before = text[..at].chars().next_back();
+            let after = text[at + guard.len()..].chars().next();
+            let identifier = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+            before.is_none_or(|c| !identifier(c)) && after.is_none_or(|c| !identifier(c))
+        })
+    };
+    if guard.is_empty() || guard.starts_with('<') {
+        return None;
+    }
+    for verb in ["get", "post", "put", "patch", "delete"] {
+        for (at, _) in source.match_indices(&format!(".{verb}(")) {
+            let rest = &source[at + verb.len() + 2..];
+            let end = ["=>", "function", ";"]
+                .iter()
+                .filter_map(|stop| rest.find(stop))
+                .min()
+                .unwrap_or(rest.len())
+                .min(400);
+            let head = &rest[..end];
+            if !names_guard(head) {
+                continue;
+            }
+            let start = head.find(['\'', '"', '`'])?;
+            let quote = head[start..].chars().next()?;
+            let path_end = head[start + 1..].find(quote)?;
+            let path = &head[start + 1..start + 1 + path_end];
+            if path.starts_with('/') {
+                return Some(format!("{} {path}", verb.to_ascii_uppercase()));
+            }
+        }
+    }
+    source.match_indices(".use(").find_map(|(at, _)| {
+        let rest = &source[at + 5..];
+        let end = rest.find(')').unwrap_or(rest.len()).min(200);
+        names_guard(&rest[..end]).then(|| "GET /".to_owned())
+    })
+}
+
+/// How to forge a token for a forgeable-token finding: unsigned where `none` is accepted, else
+/// signed with the secret the code writes (the literal itself, or a constant's literal value).
+fn token_forge(finding: &Finding, source: Option<&str>) -> Option<TokenForge> {
+    if finding
+        .trace
+        .iter()
+        .any(|step| step.note.contains("`none` algorithm"))
+    {
+        return Some(TokenForge::Unsigned);
+    }
+    let literal = |text: &str| -> Option<String> {
+        let text = text.trim();
+        let quote = text
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '\'' | '"' | '`'))?;
+        let inner = text.strip_prefix(quote)?.strip_suffix(quote)?;
+        (!inner.contains("${")).then(|| inner.to_owned())
+    };
+    let arg = finding.sink.arg.trim();
+    if let Some(secret) = literal(arg) {
+        return Some(TokenForge::Secret(secret));
+    }
+    let name = arg;
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$')
+    {
+        return None;
+    }
+    let source = source?;
+    for pattern in [
+        format!("{name} = "),
+        format!("{name}: "),
+        format!("{name}="),
+    ] {
+        for (at, _) in source.match_indices(&pattern) {
+            let rest = source[at + pattern.len()..].trim_start();
+            let quote = rest
+                .chars()
+                .next()
+                .filter(|c| matches!(c, '\'' | '"' | '`'))?;
+            if let Some(end) = rest[1..].find(quote) {
+                return literal(&rest[..end + 2]).map(TokenForge::Secret);
+            }
+        }
+    }
+    None
+}
+
+/// The route that uploads through a storage configured in this file, with its file field:
+/// `app.post('/avatar', upload.single('avatar'), ...)` gives `POST /avatar` and `avatar`. A route
+/// that takes any field (`upload.any()`) has none.
+fn upload_route(source: &str) -> Option<(String, Option<String>)> {
+    let first_string = |text: &str| -> Option<String> {
+        let start = text.find(['\'', '"', '`'])?;
+        let quote = text[start..].chars().next()?;
+        let rest = &text[start + 1..];
+        let end = rest.find(quote)?;
+        Some(rest[..end].to_owned())
+    };
+    for middleware in [".single(", ".array(", ".fields(", ".any("] {
+        for (at, _) in source.match_indices(middleware) {
+            let before = &source[at.saturating_sub(400)..at];
+            let Some((verb_at, verb)) = ["post", "put", "patch"]
+                .iter()
+                .filter_map(|verb| before.rfind(&format!(".{verb}(")).map(|i| (i, *verb)))
+                .max_by_key(|(i, _)| *i)
+            else {
+                continue;
+            };
+            let between = &before[verb_at..];
+            if between.contains(';') {
+                continue;
+            }
+            let Some(path) =
+                first_string(&between[verb.len() + 2..]).filter(|p| p.starts_with('/'))
+            else {
+                continue;
+            };
+            let field = match middleware {
+                ".any(" => None,
+                _ => first_string(&source[at + middleware.len()..])
+                    .filter(|f| !f.is_empty() && f.len() < 64),
+            };
+            return Some((format!("{} {path}", verb.to_ascii_uppercase()), field));
+        }
+    }
+    None
+}
+
+/// The file field an upload finding reads (`req.files.avatar`, `req.files['avatar']`).
+fn upload_field(finding: &Finding) -> Option<String> {
+    [finding.source.expr.as_str(), finding.sink.arg.as_str()]
+        .into_iter()
+        .chain(finding.trace.iter().map(|step| step.note.as_str()))
+        .find_map(|text| {
+            let rest = &text[text.find("files")? + "files".len()..];
+            let name: String = rest
+                .trim_start_matches(['.', '[', '\'', '"'])
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                .collect();
+            (!name.is_empty()).then_some(name)
+        })
+}
+
 fn parse_entry(entry: &str) -> Option<(Method, String)> {
     let (verb, path) = entry.split_once(' ')?;
     let method = Method::parse(verb)?;
@@ -10897,6 +11130,7 @@ fn remote_call_class(class: VulnClass) -> bool {
             | VulnClass::CommandInjection
             | VulnClass::CodeInjection
             | VulnClass::Ssrf
+            | VulnClass::Xxe
     )
 }
 

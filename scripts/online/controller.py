@@ -27,6 +27,7 @@ from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Callable
 
 EVOLUTION_DIR = Path(__file__).resolve().parents[1] / "evolution"
@@ -50,7 +51,9 @@ DEFAULT_SCANNER = Path(
     os.environ.get("JSSPECTOR_BINARY")
     or ROOT.parents[1] / "target" / "release" / "jsspector"
 )
-SEVERITY_ORDER = {"critical": 0, "high": 1}
+# Medium covers the classes whose impact CVSS rates 4.0-6.9 (open redirect, a plain unsafe
+# reflection); it is verified after every critical and high candidate of the repository.
+SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2}
 RETRYABLE_STATUSES = {
     "clone-timeout",
     "static-timeout",
@@ -65,6 +68,16 @@ RETRYABLE_STATUSES = {
     "peer-review-inconclusive",
     "peer-review-shadow",
 }
+# A retryable failure is tried again on a later pass, but only this many times in all. Most startup
+# and repository timeouts repeat on the same code (8 of 10 startup timeouts in one pass repeated the
+# previous pass's), and each one holds a slot for the whole startup budget.
+MAX_RETRYABLE_ATTEMPTS = 2
+# A repository skipped for having no contact channel comes back only this long after the skip. Its
+# findings cannot change without a push and an owner seldom publishes an email or a LinkedIn
+# account within hours, yet rechecked on every pass nine in ten contact skips repeated an earlier
+# pass's, each paying a clone, a scan and five calls of the token's hourly GitHub API budget. A
+# skip for unknown contactability (a failed lookup) is still rechecked on the next pass.
+CONTACT_RECHECK_S = 24 * 3600
 VERIFY_RUN_LABEL_KEY = "ci.satori.jsspector.verify-run"
 GIB = 1024**3
 DOCKER_QUERY_TIMEOUT_S = 30
@@ -277,6 +290,13 @@ class VerificationBudgetState:
         if now >= self.started + repository_budget:
             return "verify-repository-timeout"
         return None
+
+
+def probe_budget_s(candidate_hard_s: int) -> int:
+    """Seconds the verifier lets one candidate probe without a sink signal: under the watchdog's
+    hard deadline by enough margin for the candidate to wind down before the watchdog fires. The
+    first sink signal restarts the verifier's clock with twice this, once."""
+    return max(30, candidate_hard_s - 30)
 
 
 @dataclass(frozen=True)
@@ -689,15 +709,48 @@ def hold_unrecoverable_recipe_promotions(
     return tuple(held)
 
 
-def completed_repositories(state: dict[str, Any]) -> frozenset[str]:
-    """Repositories whose terminal result should be skipped on the next pass."""
-    return frozenset(
+def with_attempts(
+    state: dict[str, Any], repository: str, entry: dict[str, Any]
+) -> dict[str, Any]:
+    """`entry` with the number of consecutive retryable failures it makes for `repository`."""
+    if entry.get("status") in RETRYABLE_STATUSES:
+        previous = state["processed"].get(repository)
+        prior = (
+            int(previous.get("attempts", 1))
+            if isinstance(previous, dict) and previous.get("status") in RETRYABLE_STATUSES
+            else 0
+        )
+        entry["attempts"] = prior + 1
+    return entry
+
+
+def completed_repositories(
+    state: dict[str, Any], now: datetime | None = None
+) -> frozenset[str]:
+    """Repositories the next pass should not take up again: every result but a retryable failure
+    that has not yet used up its attempts, and contact skips younger than CONTACT_RECHECK_S."""
+    now = now or datetime.now(UTC)
+    completed = {
         repository
         for repository, value in state["processed"].items()
         if not (
-            isinstance(value, dict) and value.get("status") in RETRYABLE_STATUSES
+            isinstance(value, dict)
+            and value.get("status") in RETRYABLE_STATUSES
+            and int(value.get("attempts", 1)) < MAX_RETRYABLE_ATTEMPTS
         )
-    )
+    }
+    for repository, value in state.get("contact_skips", {}).items():
+        if not isinstance(value, dict) or value.get("status") != "no-contact-channel":
+            continue
+        try:
+            skipped_at = datetime.fromisoformat(str(value.get("processed_at")))
+        except ValueError:
+            continue
+        if skipped_at.tzinfo is None:
+            skipped_at = skipped_at.replace(tzinfo=UTC)
+        if (now - skipped_at).total_seconds() < CONTACT_RECHECK_S:
+            completed.add(repository)
+    return frozenset(completed)
 
 
 def _satori_paged_items(
@@ -1090,6 +1143,72 @@ def reusable_images() -> frozenset[str]:
     return frozenset(keep)
 
 
+# Every repository a verifier session tags, the content-addressed XSS browser excepted.
+STALE_SESSION_IMAGE_REPOSITORIES = SESSION_IMAGE_REPOSITORIES | {"jsspector-verify-cache"}
+# Longer than any verification can hold its image, so another verifier's fresh images stay.
+STALE_SESSION_IMAGE_S = 3600
+
+
+def stale_session_images(
+    images: frozenset[str],
+    *,
+    min_age_s: int,
+    now: datetime | None = None,
+) -> tuple[str, ...]:
+    """References, among `images`, of verifier session images that have gone stale.
+
+    Two kinds pile up where the run delta does not reach them. A pass that stops mid-verification
+    (disk pressure, a restart) leaves the images its workers held in the next pass's baseline:
+    184 of them, from two days of passes, kept the disk under the 40 GB budget and stopped two
+    passes. Within a pass, the periodic GC keeps every content-addressed cache image as
+    reusable, though only the same repository's fix, retry or rescue minutes later reuses it:
+    135 of them took 50 GB in an hour. Removal is by reference, because one image can be tagged
+    in two session repositories and `docker image rm <id>` then refuses; without --force, an
+    image a container uses stays.
+    """
+    reference = now or datetime.now(UTC)
+    try:
+        completed = subprocess.run(
+            [
+                "docker",
+                "image",
+                "ls",
+                "--format",
+                "{{.ID}}\t{{.Repository}}:{{.Tag}}\t{{.CreatedAt}}",
+            ],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=DOCKER_QUERY_TIMEOUT_S,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    if completed.returncode:
+        return ()
+    stale = set()
+    for line in completed.stdout.splitlines():
+        fields = line.split("\t")
+        if len(fields) != 3:
+            continue
+        image, name, created_raw = (field.strip() for field in fields)
+        repository, _, tag = name.rpartition(":")
+        if (
+            image not in images
+            or repository not in STALE_SESSION_IMAGE_REPOSITORIES
+            or not tag
+            or tag == "<none>"
+        ):
+            continue
+        try:
+            created = datetime.strptime(created_raw[:25], "%Y-%m-%d %H:%M:%S %z")
+        except ValueError:
+            continue
+        if (reference - created).total_seconds() >= min_age_s:
+            stale.add(name)
+    return tuple(sorted(stale))
+
+
 def _docker_cleanup_command(command: list[str]) -> dict[str, Any] | None:
     """Run one bounded GC command and return a compact failure, if any."""
     try:
@@ -1125,10 +1244,11 @@ def cleanup_online_docker_storage(
     the XSS browser) so later builds do not download them again; disk pressure and the final
     cleanup remove them too.
     """
-    removed_candidates = {"images": 0, "volumes": 0, "kept_images": 0}
+    removed_candidates = {"images": 0, "volumes": 0, "kept_images": 0, "stale_images": 0}
     failures: list[dict[str, Any]] = []
     with DOCKER_CLEANUP_LOCK:
         if baseline is not None:
+            kept: frozenset[str] = frozenset()
             current = capture_docker_inventory()
             if current is None:
                 failures.append(
@@ -1137,7 +1257,6 @@ def cleanup_online_docker_storage(
             else:
                 new_images = sorted(current.images - baseline.images)
                 new_volumes = sorted(current.volumes - baseline.volumes)
-                kept = frozenset()
                 if keep_reusable_images:
                     kept = reusable_images() & frozenset(new_images)
                     new_images = [image for image in new_images if image not in kept]
@@ -1161,6 +1280,14 @@ def cleanup_online_docker_storage(
                                 f"DOCKER_GC_DEFERRED resource={resource} "
                                 f"count={len(identifiers[start : start + 100])}"
                             )
+            stale = stale_session_images(
+                baseline.images | kept, min_age_s=STALE_SESSION_IMAGE_S
+            )
+            removed_candidates["stale_images"] = len(stale)
+            for start in range(0, len(stale), 100):
+                batch = stale[start : start + 100]
+                if _docker_cleanup_command(["docker", "image", "rm", *batch]) is not None:
+                    log(f"DOCKER_GC_DEFERRED resource=stale-image count={len(batch)}")
         prune = buildx_prune_command(cache_gb, min_free_gb)
         failure = _docker_cleanup_command(prune)
         if failure is not None:
@@ -1171,6 +1298,7 @@ def cleanup_online_docker_storage(
     log(
         f"DOCKER_STORAGE_GC images={removed_candidates['images']} "
         f"kept_images={removed_candidates['kept_images']} "
+        f"stale_images={removed_candidates['stale_images']} "
         f"volumes={removed_candidates['volumes']} cache_limit_gb={cache_gb} "
         f"failures={len(failures)}"
     )
@@ -1180,6 +1308,38 @@ def cleanup_online_docker_storage(
 def free_disk_gb(path: Path) -> float:
     """Host filesystem headroom at the run directory."""
     return shutil.disk_usage(path).free / GIB
+
+
+def reclaim_docker_storage(
+    baseline: DockerInventory | None,
+    *,
+    cache_gb: int,
+    min_free_gb: int,
+    keep_reusable_images: bool,
+    free_before: float,
+    free_gb: Callable[[], float],
+    cleanup: Callable[..., dict[str, Any]] | None = None,
+) -> list[tuple[dict[str, Any], float, float]]:
+    """GC cycles as (result, free before, free after). A periodic cycle keeps the reusable images;
+    when the disk falls under the minimum anyway (other tenants write while it runs), one more cycle
+    removes them too, so the pass stops only if even that is not enough. Without it, a pass with
+    nearly 80 GiB of its own reclaimable cache images once stopped at 39.4 GiB free."""
+    cleanup = cleanup or cleanup_online_docker_storage
+    cycles: list[tuple[dict[str, Any], float, float]] = []
+    keep = keep_reusable_images
+    while True:
+        result = cleanup(
+            baseline,
+            cache_gb=cache_gb,
+            min_free_gb=min_free_gb,
+            keep_reusable_images=keep,
+        )
+        free_after = free_gb()
+        cycles.append((result, free_before, free_after))
+        if not (keep and min_free_gb and free_after < min_free_gb):
+            return cycles
+        keep = False
+        free_before = free_after
 
 
 def _owned_docker_resources(run_label: str) -> dict[str, tuple[str, ...]]:
@@ -1817,61 +1977,6 @@ def static_repository(
         [*candidate.contact_emails, *contact_emails_from_checkout(checkout, repository)]
     )
     contact_socials = _merge_contact_socials(list(candidate.contact_socials))
-    if contact_pool is not None:
-        policy_url, policy_content, policy_complete = contact_pool.security_policy(repository)
-        if policy_url is not None:
-            security_policy_url = policy_url
-        remote_contacts = list(contact_emails)
-        if policy_content:
-            remote_contacts.extend(
-                (email, "effective SECURITY.md", "security")
-                for email in _emails_in(policy_content)
-            )
-        public_email, owner_complete = contact_pool.public_owner_email(repository)
-        if public_email:
-            remote_contacts.append((public_email, "GitHub owner/org public email", "general"))
-        owner_socials, socials_complete = contact_pool.public_owner_social_accounts(repository)
-        contact_socials = _merge_contact_socials(
-            [
-                *contact_socials,
-                *(
-                    (provider, url, "GitHub owner social account")
-                    for provider, url in owner_socials
-                ),
-            ]
-        )
-        profile_lookup = contact_pool.owner_profile_readme(repository)
-        if isinstance(profile_lookup, tuple) and len(profile_lookup) == 3:
-            _profile_url, profile_content, profile_complete = profile_lookup
-            if isinstance(profile_content, str):
-                remote_contacts.extend(contact_emails_from_owner_profile(profile_content))
-            owner_complete = owner_complete and bool(profile_complete)
-        owner_complete = owner_complete and bool(socials_complete)
-        contact_emails = _merge_contact_emails(remote_contacts)
-        if security_advisories == "unknown":
-            pvr = contact_pool.has_pvr(repository)
-            security_advisories = (
-                "enabled" if pvr is True else "disabled" if pvr is False else "unknown"
-            )
-        reason = contact_skip_reason(
-            security_advisories,
-            contact_emails,
-            contact_socials,
-            metadata_complete=policy_complete and owner_complete,
-        )
-        if reason is not None:
-            remove_checkout(checkout, run_dir)
-            log(f"CONTACT_SKIPPED {repository} reason={reason}")
-            return StaticResult(
-                repository=repository,
-                revision=checkout_revision,
-                security_advisories=security_advisories,
-                security_policy_url=security_policy_url,
-                contact_emails=contact_emails,
-                contact_socials=contact_socials,
-                skip_reason=reason,
-                elapsed_s=round(time.monotonic() - started, 1),
-            )
 
     result = run(
         [
@@ -1883,7 +1988,7 @@ def static_repository(
             "--output",
             str(static_path),
             "--min-severity",
-            "high",
+            "medium",
             "--allow-incomplete",
             "--no-config",
             "--no-inline-ignores",
@@ -1983,6 +2088,66 @@ def static_repository(
             failure_reason="missing-revision",
             elapsed_s=round(time.monotonic() - started, 1),
         )
+
+    # The owner and policy lookups cost GitHub API calls, the scan does not (p90 2 s): asked only
+    # for repositories with candidates, one token's hourly budget no longer stalls discovery. Before
+    # this order, three in four repositories were looked up and then skipped for having no channel,
+    # and the pass sat idle for most of each hour waiting for the budget to reset.
+    if contact_pool is not None:
+        policy_url, policy_content, policy_complete = contact_pool.security_policy(repository)
+        if policy_url is not None:
+            security_policy_url = policy_url
+        remote_contacts = list(contact_emails)
+        if policy_content:
+            remote_contacts.extend(
+                (email, "effective SECURITY.md", "security")
+                for email in _emails_in(policy_content)
+            )
+        public_email, owner_complete = contact_pool.public_owner_email(repository)
+        if public_email:
+            remote_contacts.append((public_email, "GitHub owner/org public email", "general"))
+        owner_socials, socials_complete = contact_pool.public_owner_social_accounts(repository)
+        contact_socials = _merge_contact_socials(
+            [
+                *contact_socials,
+                *(
+                    (provider, url, "GitHub owner social account")
+                    for provider, url in owner_socials
+                ),
+            ]
+        )
+        profile_lookup = contact_pool.owner_profile_readme(repository)
+        if isinstance(profile_lookup, tuple) and len(profile_lookup) == 3:
+            _profile_url, profile_content, profile_complete = profile_lookup
+            if isinstance(profile_content, str):
+                remote_contacts.extend(contact_emails_from_owner_profile(profile_content))
+            owner_complete = owner_complete and bool(profile_complete)
+        owner_complete = owner_complete and bool(socials_complete)
+        contact_emails = _merge_contact_emails(remote_contacts)
+        if security_advisories == "unknown":
+            pvr = contact_pool.has_pvr(repository)
+            security_advisories = (
+                "enabled" if pvr is True else "disabled" if pvr is False else "unknown"
+            )
+        reason = contact_skip_reason(
+            security_advisories,
+            contact_emails,
+            contact_socials,
+            metadata_complete=policy_complete and owner_complete,
+        )
+        if reason is not None:
+            remove_checkout(checkout, run_dir)
+            log(f"CONTACT_SKIPPED {repository} reason={reason}")
+            return StaticResult(
+                repository=repository,
+                revision=checkout_revision,
+                security_advisories=security_advisories,
+                security_policy_url=security_policy_url,
+                contact_emails=contact_emails,
+                contact_socials=contact_socials,
+                skip_reason=reason,
+                elapsed_s=round(time.monotonic() - started, 1),
+            )
 
     log(f"STATIC_CANDIDATES {repository}@{revision} count={len(candidates)}")
     return StaticResult(
@@ -2529,6 +2694,7 @@ def verify_repository(
     run_label: str,
     exploit_plan: Path | None = None,
     emit_started: bool = True,
+    extra_environment: Mapping[str, str] | None = None,
 ) -> ResearchResult:
     """Require strict Docker proof for the selected candidate ordering."""
     started = time.monotonic()
@@ -2580,7 +2746,7 @@ def verify_repository(
         "--output",
         str(verified_path),
         "--min-severity",
-        "high",
+        "medium",
         "--allow-incomplete",
         "--no-config",
         "--no-inline-ignores",
@@ -2650,11 +2816,19 @@ def verify_repository(
                     # across fresh per-finding containers. The run label lets the existing cleanup
                     # remove the cached image when this repository verification finishes.
                     "JSS_VERIFY_IMAGE_CACHE": "1",
+                    # The watchdog's candidate deadline can only kill the whole verification, and
+                    # every candidate queued behind the slow one with it. The verifier stops that
+                    # candidate's probing a little earlier on its own and moves on to the next.
+                    # A sink signal lifts the watchdog's candidate deadline; the verifier still
+                    # stops two budgets after the first one, so a sink the app runs on every
+                    # request cannot spend the repository's whole budget on one candidate.
+                    "JSS_VERIFY_PROBE_BUDGET_S": str(probe_budget_s(candidate_hard_timeout)),
                     **(
                         {"JSS_EXPLOIT_PLAN": str(exploit_plan)}
                         if exploit_plan is not None and exploit_plan.is_file()
                         else {}
                     ),
+                    **(extra_environment or {}),
                 },
                 budgets=budgets,
                 repository=repository,
@@ -2835,6 +3009,26 @@ def peer_review_config(args: argparse.Namespace) -> peer_review.PeerReviewConfig
     )
 
 
+def peer_fix_feedback(verdict: Mapping[str, Any], limit: int = 24_000) -> str | None:
+    """The reviewers' objections to a rejected fix, as fix-retry feedback for the verifier."""
+
+    parts: list[str] = []
+    agents = verdict.get("agents")
+    for agent in agents if isinstance(agents, list) else ():
+        conclusion = agent.get("conclusion") if isinstance(agent, dict) else None
+        if isinstance(conclusion, str) and conclusion.strip():
+            parts.append(f"Reviewer conclusion: {conclusion.strip()}")
+    dissent = verdict.get("dissent")
+    for concern in dissent if isinstance(dissent, list) else ():
+        if isinstance(concern, str) and concern.strip():
+            parts.append(f"Reviewer concern: {concern.strip()}")
+    fix = verdict.get("fix")
+    if isinstance(fix, dict) and isinstance(fix.get("status"), str):
+        parts.append(f"Rejected fix status: {fix['status']}")
+    feedback = "\n".join(parts)[:limit]
+    return feedback if feedback.strip() else None
+
+
 def review_repository(
     result: ResearchResult,
     *,
@@ -2845,8 +3039,14 @@ def review_repository(
     state: dict[str, Any],
     state_path: Path,
     state_lock: threading.Lock,
+    retry_fix: Callable[[dict[str, Any], str], ResearchResult | None] | None = None,
 ) -> ReviewedResult:
-    """Run or resume one independent, schema-bound review per verified finding."""
+    """Run or resume one independent, schema-bound review per verified finding.
+
+    When the reviewers confirm the exploit but reject a fix the verifier had proven, `retry_fix`
+    (if given) verifies that finding once more with their objections as fix feedback, and the new
+    fix replaces the rejected one only if a fresh review publishes it as fixed.
+    """
 
     if result.report is None or result.revision is None or not result.findings:
         return ReviewedResult(result=result)
@@ -3023,6 +3223,105 @@ def review_repository(
                 (review_run.collaboration_receipt or {}).get("agents", [])
             ),
         )
+
+        if (
+            retry_fix is not None
+            and not SHUTDOWN.is_set()
+            and verdict.decision in {"publish_unfixed", "hold_inconclusive", "retry_fix"}
+            and verdict.exploit_reproduced
+            and isinstance(finding.get("fix"), dict)
+            and finding["fix"].get("outcome") == "proven"
+            and (feedback := peer_fix_feedback(verdict.raw))
+        ):
+            log(
+                f"PEER_REVIEW_FIX_RETRY {result.repository}@{result.revision} "
+                f"fingerprint={fingerprint} decision={verdict.decision}"
+            )
+            emit_event(
+                "peer_review_fix_retry",
+                repository=result.repository,
+                fingerprint=fingerprint,
+                lane=lane,
+                decision=verdict.decision,
+            )
+            retried = retry_fix(finding, feedback)
+            retry_finding = next(
+                (
+                    candidate
+                    for candidate in (retried.findings if retried is not None else ())
+                    if candidate.get("fingerprint") == fingerprint
+                ),
+                None,
+            )
+            if (
+                retried is not None
+                and retried.report is not None
+                and retry_finding is not None
+                and isinstance(retry_finding.get("fix"), dict)
+                and retry_finding["fix"].get("outcome") == "proven"
+            ):
+                retry_stages, retry_held = reviewable_stages_by_fingerprint(
+                    retried.fix_stages, kind="fix"
+                )
+                retry_stage = retry_stages.get(fingerprint)
+                retry_stage_sha256 = (
+                    file_sha256(retry_stage) if retry_stage is not None else None
+                )
+                retry_stage_value = (
+                    read_json(retry_stage) if retry_stage is not None else None
+                )
+                retry_bundle = peer_review.prepare_review_bundle(
+                    review_root.with_name(f"{review_root.name}-retry"),
+                    subject=checkout,
+                    repository=result.repository,
+                    revision=result.revision,
+                    report=retried.report,
+                    finding=retry_finding,
+                    recipe_stage=retry_stage_value,
+                    recipe_stage_sha256=retry_stage_sha256,
+                    exploit_recipe_stage=exploit_stage_value,
+                    exploit_recipe_stage_sha256=exploit_stage_sha256,
+                    config=config,
+                )
+                retry_run = peer_review.run_peer_review(
+                    retry_bundle, config, cancel_event=SHUTDOWN
+                )
+                runs.append(retry_run)
+                retry_verdict = retry_run.verdict
+                emit_event(
+                    "peer_review_finished",
+                    repository=result.repository,
+                    fingerprint=fingerprint,
+                    lane=f"{lane}-review-retry",
+                    outcome=(
+                        retry_verdict.decision if retry_verdict is not None else "failed"
+                    ),
+                    elapsed_s=retry_run.elapsed_s,
+                    fix=retry_verdict.fix_status if retry_verdict is not None else None,
+                )
+                if retry_verdict is not None and retry_verdict.decision == "publish_fixed":
+                    if not retry_bundle.verdict.exists():
+                        write_json(retry_bundle.verdict, retry_verdict.raw)
+                    with state_lock:
+                        state["reviews"][retry_bundle.artifact_sha256] = {
+                            "repository": result.repository,
+                            "revision": result.revision,
+                            "fingerprint": fingerprint,
+                            "policy": peer_review.POLICY,
+                            "reviewed_at": datetime.now(UTC).isoformat(),
+                            "elapsed_s": retry_run.elapsed_s,
+                            "verdict": retry_verdict.raw,
+                            "collaboration_receipt": retry_run.collaboration_receipt,
+                            "retry_of": bundle.artifact_sha256,
+                        }
+                        write_json(state_path, state)
+                    finding = retry_finding
+                    verdict = retry_verdict
+                    bundle = retry_bundle
+                    fix_stage = retry_stage
+                    fix_stage_sha256 = retry_stage_sha256
+                    fix_stage_value = retry_stage_value
+                    held_fix_stages = {**held_fix_stages, **retry_held}
 
         if verdict.decision == "delete_false_positive":
             false_positive += 1
@@ -4410,6 +4709,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="hard wall-clock peer-review ceiling per verified finding (default: 600s)",
     )
     parser.add_argument(
+        "--peer-review-fix-retry",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "when reviewers confirm an exploit but reject its proven fix, verify it once more "
+            "with their objections as fix feedback and review the new fix (default: enabled)"
+        ),
+    )
+    parser.add_argument(
         "--parallel-peer-review",
         type=positive,
         default=1,
@@ -5266,27 +5574,28 @@ def main(argv: list[str] | None = None) -> int:
             under_budget = bool(args.min_free_gb and free_before < args.min_free_gb)
             if not (force or due or under_budget):
                 return
-            result = cleanup_online_docker_storage(
+            for result, cycle_before, free_after in reclaim_docker_storage(
                 docker_baseline,
                 cache_gb=args.docker_cache_gb,
                 min_free_gb=args.min_free_gb,
                 keep_reusable_images=not (force or under_budget),
-            )
-            free_after = free_disk_gb(out)
-            with state_lock:
-                counters["docker_storage_gc_cycles"] += 1
-                counters["docker_storage_gc_failed"] += len(result["failures"])
-            log(
-                f"DISK_BUDGET free_before_gb={free_before:.1f} "
-                f"free_after_gb={free_after:.1f} required_gb={args.min_free_gb}"
-            )
-            emit_event(
-                "storage_gc",
-                free_gb=round(free_after, 1),
-                minimum_gb=args.min_free_gb,
-                images=result["images"],
-                volumes=result["volumes"],
-            )
+                free_before=free_before,
+                free_gb=lambda: free_disk_gb(out),
+            ):
+                with state_lock:
+                    counters["docker_storage_gc_cycles"] += 1
+                    counters["docker_storage_gc_failed"] += len(result["failures"])
+                log(
+                    f"DISK_BUDGET free_before_gb={cycle_before:.1f} "
+                    f"free_after_gb={free_after:.1f} required_gb={args.min_free_gb}"
+                )
+                emit_event(
+                    "storage_gc",
+                    free_gb=round(free_after, 1),
+                    minimum_gb=args.min_free_gb,
+                    images=result["images"],
+                    volumes=result["volumes"],
+                )
             if args.min_free_gb and free_after < args.min_free_gb:
                 log(
                     f"DISK_PRESSURE_STOP free_gb={free_after:.1f} "
@@ -5401,6 +5710,43 @@ def main(argv: list[str] | None = None) -> int:
             ),
         )
 
+    def review_fix_retry(
+        result: ResearchResult, checkout: Path, lane: str
+    ) -> Callable[[dict[str, Any], str], ResearchResult | None] | None:
+        """One more verification of a finding whose proven fix the reviewers rejected."""
+
+        if not getattr(args, "peer_review_fix_retry", True) or getattr(args, "fix_attempts", 0) <= 0:
+            return None
+
+        def retry(finding: dict[str, Any], feedback: str) -> ResearchResult | None:
+            if SHUTDOWN.is_set() or not checkout.is_dir():
+                return None
+            static = StaticResult(
+                repository=result.repository,
+                revision=result.revision,
+                security_advisories=result.security_advisories,
+                security_policy_url=result.security_policy_url,
+                contact_emails=result.contact_emails,
+                contact_socials=result.contact_socials,
+                checkout=checkout,
+            )
+            retry_args = argparse.Namespace(**vars(args))
+            retry_args.verify_extended_timeout = args.verify_timeout
+            return verify_repository(
+                static,
+                candidates=(finding,),
+                args=retry_args,
+                scanner=scanner,
+                run_dir=run_dir,
+                lane=f"{lane}-review-retry",
+                docker_slots=docker_slots,
+                run_label=run_label,
+                emit_started=False,
+                extra_environment={"JSSPECTOR_FIX_REVIEW_FEEDBACK": feedback},
+            )
+
+        return retry
+
     def no_ai_job(static: StaticResult) -> ResearchResult:
         backlog_started()
         selected = tuple(static.candidates[: args.max_candidates])
@@ -5492,20 +5838,24 @@ def main(argv: list[str] | None = None) -> int:
                 state_lock=state_lock,
             )
         with state_lock:
-            state["processed"][result.repository] = {
-                "revision": result.revision,
-                "verified": len(result.findings),
-                "fix_attempted": result.fix_attempted,
-                "fix_proven": result.fix_proven,
-                "peer_review": peer_status,
-                "lane": lane,
-                "exploit_strategy": result.exploit_strategy,
-                "positive_evidence": result.positive_evidence,
-                "sonnet_plan_attempted": result.ai_plan_attempted,
-                "opus_rescue_attempted": result.rescue_attempted,
-                "elapsed_s": result.elapsed_s,
-                "processed_at": datetime.now(UTC).isoformat(),
-            }
+            state["processed"][result.repository] = with_attempts(
+                state,
+                result.repository,
+                {
+                    "revision": result.revision,
+                    "verified": len(result.findings),
+                    "fix_attempted": result.fix_attempted,
+                    "fix_proven": result.fix_proven,
+                    "peer_review": peer_status,
+                    "lane": lane,
+                    "exploit_strategy": result.exploit_strategy,
+                    "positive_evidence": result.positive_evidence,
+                    "sonnet_plan_attempted": result.ai_plan_attempted,
+                    "opus_rescue_attempted": result.rescue_attempted,
+                    "elapsed_s": result.elapsed_s,
+                    "processed_at": datetime.now(UTC).isoformat(),
+                },
+            )
             write_json(state_path, state)
         return True
 
@@ -5547,12 +5897,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             with state_lock:
                 counters["verification_failed"] += 1
-                state["processed"][repository] = {
-                    "status": "verification-exception",
-                    "lane": lane,
-                    "error": str(error),
-                    "processed_at": datetime.now(UTC).isoformat(),
-                }
+                state["processed"][repository] = with_attempts(
+                    state,
+                    repository,
+                    {
+                        "status": "verification-exception",
+                        "lane": lane,
+                        "error": str(error),
+                        "processed_at": datetime.now(UTC).isoformat(),
+                    },
+                )
                 write_json(state_path, state)
             log(f"RESEARCH_FAILED lane={lane} repository={repository} error={error}")
             emit_event(
@@ -5638,13 +5992,17 @@ def main(argv: list[str] | None = None) -> int:
                 }:
                     counters["verification_timeout"] += 1
                     timeout_repositories.add(result.repository)
-                state["processed"][result.repository] = {
-                    "revision": result.revision,
-                    "status": result.failure_reason or "verify-failed",
-                    "lane": lane,
-                    "elapsed_s": result.elapsed_s,
-                    "processed_at": datetime.now(UTC).isoformat(),
-                }
+                state["processed"][result.repository] = with_attempts(
+                    state,
+                    result.repository,
+                    {
+                        "revision": result.revision,
+                        "status": result.failure_reason or "verify-failed",
+                        "lane": lane,
+                        "elapsed_s": result.elapsed_s,
+                        "processed_at": datetime.now(UTC).isoformat(),
+                    },
+                )
                 write_json(state_path, state)
             emit_event(
                 "verification_finished",
@@ -5734,12 +6092,16 @@ def main(argv: list[str] | None = None) -> int:
             )
             with state_lock:
                 counters["peer_review_failed"] += 1
-                state["processed"][repository] = {
-                    "status": "peer-review-failed",
-                    "lane": lane,
-                    "error": str(error),
-                    "processed_at": datetime.now(UTC).isoformat(),
-                }
+                state["processed"][repository] = with_attempts(
+                    state,
+                    repository,
+                    {
+                        "status": "peer-review-failed",
+                        "lane": lane,
+                        "error": str(error),
+                        "processed_at": datetime.now(UTC).isoformat(),
+                    },
+                )
                 write_json(state_path, state)
             log(f"PEER_REVIEW_EXCEPTION {repository}: {error}")
             return
@@ -5765,16 +6127,20 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.peer_review_mode == "shadow":
             with state_lock:
-                state["processed"][repository] = {
-                    "revision": reviewed.result.revision,
-                    "status": "peer-review-shadow",
-                    "approved": len(reviewed.approved),
-                    "false_positive": reviewed.false_positive,
-                    "inconclusive": reviewed.inconclusive,
-                    "failed": reviewed.failed,
-                    "lane": lane,
-                    "processed_at": datetime.now(UTC).isoformat(),
-                }
+                state["processed"][repository] = with_attempts(
+                    state,
+                    repository,
+                    {
+                        "revision": reviewed.result.revision,
+                        "status": "peer-review-shadow",
+                        "approved": len(reviewed.approved),
+                        "false_positive": reviewed.false_positive,
+                        "inconclusive": reviewed.inconclusive,
+                        "failed": reviewed.failed,
+                        "lane": lane,
+                        "processed_at": datetime.now(UTC).isoformat(),
+                    },
+                )
                 write_json(state_path, state)
             return
 
@@ -5792,12 +6158,16 @@ def main(argv: list[str] | None = None) -> int:
                 artifact="peer-reviews",
             )
             with state_lock:
-                state["processed"][repository] = {
-                    "revision": reviewed.result.revision,
-                    "status": status,
-                    "lane": lane,
-                    "processed_at": datetime.now(UTC).isoformat(),
-                }
+                state["processed"][repository] = with_attempts(
+                    state,
+                    repository,
+                    {
+                        "revision": reviewed.result.revision,
+                        "status": status,
+                        "lane": lane,
+                        "processed_at": datetime.now(UTC).isoformat(),
+                    },
+                )
                 write_json(state_path, state)
             return
 
@@ -5883,13 +6253,17 @@ def main(argv: list[str] | None = None) -> int:
         # Every locally verified finding was independently refuted.  Future runs skip the exact
         # terminal repository state, while the retained review artifact remains reversible.
         with state_lock:
-            state["processed"][repository] = {
-                "revision": reviewed.result.revision,
-                "status": "peer-review-false-positive",
-                "false_positive": reviewed.false_positive,
-                "lane": lane,
-                "processed_at": datetime.now(UTC).isoformat(),
-            }
+            state["processed"][repository] = with_attempts(
+                state,
+                repository,
+                {
+                    "revision": reviewed.result.revision,
+                    "status": "peer-review-false-positive",
+                    "false_positive": reviewed.false_positive,
+                    "lane": lane,
+                    "processed_at": datetime.now(UTC).isoformat(),
+                },
+            )
             write_json(state_path, state)
 
     def finish_verification_with_cleanup(
@@ -5913,6 +6287,7 @@ def main(argv: list[str] | None = None) -> int:
                     state=state,
                     state_path=state_path,
                     state_lock=state_lock,
+                    retry_fix=review_fix_retry(result, checkout, lane),
                 )
                 deferred = True
                 submitted.add_done_callback(
@@ -6060,11 +6435,15 @@ def main(argv: list[str] | None = None) -> int:
                 if static.failure_reason == "clone-timeout":
                     counters["clone_timeout"] += 1
                     timeout_repositories.add(static.repository)
-                state["processed"][static.repository] = {
-                    "status": static.failure_reason or "static-failed",
-                    "elapsed_s": static.elapsed_s,
-                    "processed_at": datetime.now(UTC).isoformat(),
-                }
+                state["processed"][static.repository] = with_attempts(
+                    state,
+                    static.repository,
+                    {
+                        "status": static.failure_reason or "static-failed",
+                        "elapsed_s": static.elapsed_s,
+                        "processed_at": datetime.now(UTC).isoformat(),
+                    },
+                )
                 write_json(state_path, state)
             emit_event(
                 "static_finished",
@@ -6083,8 +6462,8 @@ def main(argv: list[str] | None = None) -> int:
             with state_lock:
                 counters[counter] += 1
                 # Contactability can change without a new commit. Keep the audit trail outside
-                # `processed`, so the next online pass rechecks this repository instead of
-                # blacklisting it forever.
+                # `processed`, so a later pass rechecks this repository (after CONTACT_RECHECK_S
+                # for a missing channel) instead of blacklisting it forever.
                 state.setdefault("contact_skips", {})[static.repository] = {
                     "revision": static.revision,
                     "status": static.skip_reason,
@@ -6103,12 +6482,16 @@ def main(argv: list[str] | None = None) -> int:
         if not static.candidates:
             with state_lock:
                 counters["no_high_findings"] += 1
-                state["processed"][static.repository] = {
-                    "revision": static.revision,
-                    "verified": 0,
-                    "elapsed_s": static.elapsed_s,
-                    "processed_at": datetime.now(UTC).isoformat(),
-                }
+                state["processed"][static.repository] = with_attempts(
+                    state,
+                    static.repository,
+                    {
+                        "revision": static.revision,
+                        "verified": 0,
+                        "elapsed_s": static.elapsed_s,
+                        "processed_at": datetime.now(UTC).isoformat(),
+                    },
+                )
                 write_json(state_path, state)
             emit_event(
                 "static_finished",

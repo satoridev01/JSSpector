@@ -1,0 +1,29 @@
+# Mass assignment: a whole request object written into a model, or used as its query, through an
+# ORM or ODM. The client then sets fields the route never meant to expose (`isAdmin`, `role`) or
+# filters on any column. A field read from the request (`{ name: req.body.name }`) is not this.
+name: mass-assignment
+sinks:
+  # Sequelize `Model.create(body)`, `Model.update(body, { where })`, `instance.update(body)`,
+  # `instance.set(body)`; Mongoose `Model.create(body)`, `doc.set(body)`; TypeORM
+  # `repo.save(body)`, `repo.update(id, body)`, `repo.merge(entity, body)`; Prisma
+  # `create({ data: body })`, `update({ where, data: body })`; Knex `insert(body)`.
+  - {methods: [create, bulkCreate, build, insert, insertOne, insertMany, upsert, findOrCreate, update,
+      set, save, merge, patch, updateMany],
+     requires: [sequelize, mongoose, "@prisma/client", prisma, typeorm, "@mikro-orm/core", objection,
+       bookshelf, "sequelize-typescript", "@nestjs/typeorm", "@nestjs/mongoose", "@nestjs/sequelize",
+       typegoose, "@typegoose/typegoose", waterline, knex],
+     option_keys: [data, defaults, values, create],
+     class: mass-assignment, severity: high, args: ["whole:0", "whole:1"],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  # Mongoose updates take the changes second: `findByIdAndUpdate(id, body)`.
+  - {methods: [findByIdAndUpdate, findOneAndUpdate, updateOne, replaceOne],
+     requires: [mongoose, "@nestjs/mongoose", typegoose, "@typegoose/typegoose", mongodb],
+     class: mass-assignment, severity: high, args: ["whole:1"],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  # Prisma reads with the request object as their filter: `findMany({ where: req.body })` takes
+  # operators (`{ password: { startsWith: 'a' } }`) on any column (CWE-943).
+  - {methods: [findMany, findFirst, findUnique, findFirstOrThrow, findUniqueOrThrow, count,
+      aggregate, groupBy, deleteMany],
+     requires: ["@prisma/client", prisma], option_keys: [where],
+     class: mass-assignment, severity: high, args: ["whole:0"],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}

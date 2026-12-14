@@ -542,6 +542,64 @@ class ControllerTests(unittest.TestCase):
             frozenset({"owner/clean", "owner/permanent-failure"}),
         )
 
+    def test_a_repository_without_a_contact_channel_waits_a_day_before_its_recheck(self) -> None:
+        now = controller.datetime(2026, 12, 13, 17, 0, tzinfo=controller.UTC)
+        state = {
+            "processed": {},
+            "contact_skips": {
+                "owner/fresh": {
+                    "status": "no-contact-channel",
+                    "processed_at": "2026-12-13T16:00:00+00:00",
+                },
+                "owner/stale": {
+                    "status": "no-contact-channel",
+                    "processed_at": "2026-12-12T16:59:00+00:00",
+                },
+                # A failed lookup says nothing about the owner: rechecked on the next pass.
+                "owner/unknown": {
+                    "status": "contactability-unknown",
+                    "processed_at": "2026-12-13T16:00:00+00:00",
+                },
+                "owner/garbled": {"status": "no-contact-channel", "processed_at": "yesterday"},
+            },
+        }
+        self.assertEqual(
+            controller.completed_repositories(state, now), frozenset({"owner/fresh"})
+        )
+
+    def test_a_repeated_retryable_failure_stops_being_retried(self) -> None:
+        state: dict = {"processed": {}}
+        timeout = {"revision": "abc", "status": "verify-startup-timeout"}
+        state["processed"]["owner/slow"] = controller.with_attempts(
+            state, "owner/slow", dict(timeout)
+        )
+        self.assertEqual(state["processed"]["owner/slow"]["attempts"], 1)
+        self.assertNotIn("owner/slow", controller.completed_repositories(state))
+
+        state["processed"]["owner/slow"] = controller.with_attempts(
+            state, "owner/slow", dict(timeout)
+        )
+        self.assertEqual(state["processed"]["owner/slow"]["attempts"], 2)
+        self.assertIn("owner/slow", controller.completed_repositories(state))
+
+        # A failure recorded before attempts were counted counts as one.
+        state["processed"]["owner/legacy"] = {"status": "verify-repository-timeout"}
+        self.assertNotIn("owner/legacy", controller.completed_repositories(state))
+        state["processed"]["owner/legacy"] = controller.with_attempts(
+            state, "owner/legacy", {"status": "clone-timeout"}
+        )
+        self.assertIn("owner/legacy", controller.completed_repositories(state))
+
+        # A terminal result resets the count; a later timeout starts again from one.
+        state["processed"]["owner/slow"] = controller.with_attempts(
+            state, "owner/slow", {"revision": "def", "verified": 0}
+        )
+        self.assertNotIn("attempts", state["processed"]["owner/slow"])
+        state["processed"]["owner/slow"] = controller.with_attempts(
+            state, "owner/slow", dict(timeout)
+        )
+        self.assertEqual(state["processed"]["owner/slow"]["attempts"], 1)
+
     def test_public_recipe_promotion_is_selected_by_the_evolution_environment(self) -> None:
         with mock.patch.dict(os.environ, {}, clear=True):
             self.assertEqual(controller.fix_learning_flag(), "--learn-fixes")
@@ -635,6 +693,193 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(reviewed.result.findings[0]["fix"]["outcome"], "unproven")
         self.assertFalse(reviewed.result.fix_proven)
         self.assertEqual(reviewed.result.findings[0]["peer_review"]["decision"], "publish_unfixed")
+
+    def test_a_rejected_proven_fix_is_retried_once_with_the_reviewers_objections(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+            "poc": {"command": "curl example", "evidence": "CANARY token"},
+            "fix": {"outcome": "proven", "attempts": 1, "diff": "--- a/a.js\n+++ b/a.js\n-x\n+y\n"},
+        }
+        retried_finding = {
+            **finding,
+            "fix": {"outcome": "proven", "attempts": 1, "diff": "--- a/a.js\n+++ b/a.js\n-x\n+z\n"},
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            report={"findings": [finding]},
+            findings=(finding,),
+            fix_attempted=True,
+            fix_proven=True,
+        )
+        args = Namespace(
+            claude_cli="claude",
+            peer_review_model="claude-opus-5-5",
+            peer_review_reasoning="medium",
+            peer_review_timeout=600,
+        )
+        decisions = iter(("publish_unfixed", "publish_fixed"))
+        feedback_seen: list[str] = []
+
+        def review(bundle, _config, **_kwargs):
+            decision = next(decisions)
+            raw = {
+                "finding_fingerprint": "verified",
+                "decision": decision,
+                "agents": [{"conclusion": "The diff also edits an unrelated prompt string."}],
+                "dissent": ["Without the unrelated hunk the fix would be acceptable."],
+                "fix": {"status": "rejected" if decision == "publish_unfixed" else "verified"},
+            }
+            verdict = controller.peer_review.PeerReviewVerdict(
+                decision=decision,
+                fingerprint="verified",
+                reviewed_commit="abc123",
+                artifact_sha256=bundle.artifact_sha256,
+                exploit_verdict="real",
+                exploit_reproduced=True,
+                cia=("confidentiality",),
+                sink_observed=True,
+                fix_status=raw["fix"]["status"],
+                diff_sha256=None,
+                exploit_blocked=decision == "publish_fixed",
+                legitimate_behavior_preserved=True,
+                recipe_action="none",
+                recipe_stage_sha256=None,
+                recipe_anonymous=True,
+                recipe_safe_to_publish=False,
+                dissent=tuple(raw["dissent"]),
+                operational_errors=(),
+                raw=raw,
+            )
+            return controller.peer_review.PeerReviewRun(
+                bundle=bundle,
+                elapsed_s=2.0,
+                returncode=0,
+                verdict=verdict,
+                collaboration_receipt=self.peer_receipt(bundle),
+            )
+
+        def retry_fix(selected, feedback):
+            self.assertEqual(selected["fingerprint"], "verified")
+            feedback_seen.append(feedback)
+            return controller.ResearchResult(
+                repository="owner/repo",
+                revision="abc123",
+                report={"findings": [retried_finding]},
+                findings=(retried_finding,),
+                fix_attempted=True,
+                fix_proven=True,
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            state = {"schema_version": 2, "processed": {}, "synced": {}, "reviews": {}}
+            with mock.patch.object(controller.peer_review, "run_peer_review", side_effect=review):
+                reviewed = controller.review_repository(
+                    result,
+                    checkout=checkout,
+                    args=args,
+                    run_dir=root,
+                    lane="no-ai",
+                    state=state,
+                    state_path=root / "state.json",
+                    state_lock=threading.Lock(),
+                    retry_fix=retry_fix,
+                )
+
+        self.assertEqual(len(feedback_seen), 1)
+        self.assertIn("unrelated prompt string", feedback_seen[0])
+        self.assertIn("Rejected fix status: rejected", feedback_seen[0])
+        self.assertEqual(len(reviewed.runs), 2)
+        self.assertEqual(len(reviewed.approved), 1)
+        self.assertTrue(reviewed.result.fix_proven)
+        published = reviewed.result.findings[0]
+        self.assertEqual(published["fix"]["diff"], retried_finding["fix"]["diff"])
+        self.assertEqual(published["peer_review"]["decision"], "publish_fixed")
+
+    def test_a_retried_fix_that_reviewers_still_reject_is_published_unfixed(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+            "fix": {"outcome": "proven", "attempts": 1, "diff": "d"},
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            report={"findings": [finding]},
+            findings=(finding,),
+            fix_attempted=True,
+            fix_proven=True,
+        )
+        args = Namespace(
+            claude_cli="claude",
+            peer_review_model="claude-opus-5-5",
+            peer_review_reasoning="medium",
+            peer_review_timeout=600,
+        )
+
+        def rejected(bundle, _config, **_kwargs):
+            raw = {"decision": "publish_unfixed", "agents": [{"conclusion": "still bypassable"}]}
+            verdict = controller.peer_review.PeerReviewVerdict(
+                decision="publish_unfixed",
+                fingerprint="verified",
+                reviewed_commit="abc123",
+                artifact_sha256=bundle.artifact_sha256,
+                exploit_verdict="real",
+                exploit_reproduced=True,
+                cia=("confidentiality",),
+                sink_observed=True,
+                fix_status="rejected",
+                diff_sha256=None,
+                exploit_blocked=False,
+                legitimate_behavior_preserved=True,
+                recipe_action="none",
+                recipe_stage_sha256=None,
+                recipe_anonymous=True,
+                recipe_safe_to_publish=False,
+                dissent=(),
+                operational_errors=(),
+                raw=raw,
+            )
+            return controller.peer_review.PeerReviewRun(
+                bundle=bundle,
+                elapsed_s=1.0,
+                returncode=0,
+                verdict=verdict,
+                collaboration_receipt=self.peer_receipt(bundle),
+            )
+
+        retries: list[str] = []
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            state = {"schema_version": 2, "processed": {}, "synced": {}, "reviews": {}}
+            with mock.patch.object(controller.peer_review, "run_peer_review", side_effect=rejected):
+                reviewed = controller.review_repository(
+                    result,
+                    checkout=checkout,
+                    args=args,
+                    run_dir=root,
+                    lane="no-ai",
+                    state=state,
+                    state_path=root / "state.json",
+                    state_lock=threading.Lock(),
+                    retry_fix=lambda selected, feedback: retries.append(feedback) or controller.ResearchResult(
+                        repository="owner/repo",
+                        revision="abc123",
+                        report={"findings": [finding]},
+                        findings=(finding,),
+                    ),
+                )
+
+        self.assertEqual(len(retries), 1)
+        self.assertEqual(len(reviewed.runs), 2)
+        self.assertEqual(reviewed.result.findings[0]["fix"]["outcome"], "unproven")
+        self.assertFalse(reviewed.result.fix_proven)
 
     def test_peer_review_binds_an_anonymous_fix_stage_before_promotion(self) -> None:
         finding = {
@@ -1524,6 +1769,10 @@ class ControllerTests(unittest.TestCase):
                 )
                 self.assertEqual(kwargs["environment"]["JSS_VERIFY_IMAGE_CACHE"], "1")
                 self.assertEqual(kwargs["environment"]["JSS_VERIFY_PROGRESS"], "1")
+                self.assertEqual(
+                    kwargs["environment"]["JSS_VERIFY_PROBE_BUDGET_S"],
+                    str(budgets.candidate_hard_s - 30),
+                )
                 output = Path(command[command.index("--output") + 1])
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_text(
@@ -2428,51 +2677,117 @@ class ControllerTests(unittest.TestCase):
             (("patelshlok1411@gmail.com", "GitHub owner profile README", "general"),),
         )
 
-    def test_static_preflight_skips_before_scanning_without_email_or_pvr(self) -> None:
-        candidate = discover.Candidate(repo="owner/repo", security_advisories="unknown")
-        contact_pool = mock.Mock()
-        contact_pool.security_policy.return_value = (None, None, True)
-        contact_pool.public_owner_email.return_value = (None, True)
-        contact_pool.public_owner_social_accounts.return_value = ((), True)
-        contact_pool.has_pvr.return_value = False
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            run_dir = root / "run"
-            checkout = controller.checkout_directory(run_dir, candidate.repo)
-            checkout.mkdir(parents=True)
-            subprocess.run(["git", "init", "-q", str(checkout)], check=True)
-            subprocess.run(
-                [
-                    "git",
-                    "-C",
-                    str(checkout),
-                    "-c",
-                    "user.name=Test",
-                    "-c",
-                    "user.email=test@local.dev",
-                    "commit",
-                    "--allow-empty",
-                    "-qm",
-                    "initial",
-                ],
-                check=True,
-            )
-            with (
-                mock.patch.object(
-                    controller, "clone_repository", return_value=(checkout, None)
-                ),
-                mock.patch.object(controller, "run") as scanner,
-            ):
-                result = controller.static_repository(
-                    candidate,
-                    args=Namespace(),
-                    scanner=Path("/unused/jsspector"),
-                    run_dir=run_dir,
-                    contact_pool=contact_pool,
-                )
+    def test_a_periodic_gc_that_ends_under_the_minimum_also_removes_reusable_images(
+        self,
+    ) -> None:
+        calls: list[bool] = []
+        free = iter([39.4, 117.0])
 
+        def cleanup(_baseline: object, **kwargs: object) -> dict:
+            calls.append(bool(kwargs["keep_reusable_images"]))
+            return {"images": 1, "volumes": 0, "failures": []}
+
+        cycles = controller.reclaim_docker_storage(
+            None,
+            cache_gb=20,
+            min_free_gb=40,
+            keep_reusable_images=True,
+            free_before=43.5,
+            free_gb=lambda: next(free),
+            cleanup=cleanup,
+        )
+        self.assertEqual(calls, [True, False])
+        self.assertEqual([(before, after) for _, before, after in cycles], [(43.5, 39.4), (39.4, 117.0)])
+
+        # Above the minimum, one cycle; already aggressive, never a second.
+        for keep, after in ((True, 60.0), (False, 30.0)):
+            calls.clear()
+            cycles = controller.reclaim_docker_storage(
+                None,
+                cache_gb=20,
+                min_free_gb=40,
+                keep_reusable_images=keep,
+                free_before=45.0,
+                free_gb=lambda after=after: after,
+                cleanup=cleanup,
+            )
+            self.assertEqual(calls, [keep])
+            self.assertEqual(len(cycles), 1)
+
+    def test_contacts_are_looked_up_only_for_repositories_with_candidates(self) -> None:
+        def scenario(findings: list[dict]) -> tuple[controller.StaticResult, mock.Mock]:
+            candidate = discover.Candidate(repo="owner/repo", security_advisories="unknown")
+            contact_pool = mock.Mock()
+            contact_pool.security_policy.return_value = (None, None, True)
+            contact_pool.public_owner_email.return_value = (None, True)
+            contact_pool.public_owner_social_accounts.return_value = ((), True)
+            contact_pool.owner_profile_readme.return_value = (None, None, True)
+            contact_pool.has_pvr.return_value = False
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                run_dir = root / "run"
+                checkout = controller.checkout_directory(run_dir, candidate.repo)
+                checkout.mkdir(parents=True)
+                subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+                subprocess.run(
+                    [
+                        "git",
+                        "-C",
+                        str(checkout),
+                        "-c",
+                        "user.name=Test",
+                        "-c",
+                        "user.email=test@local.dev",
+                        "commit",
+                        "--allow-empty",
+                        "-qm",
+                        "initial",
+                    ],
+                    check=True,
+                )
+                revision = subprocess.run(
+                    ["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                ).stdout.strip()
+
+                def scan(command: list[str], **_kwargs: object) -> mock.Mock:
+                    output = Path(command[command.index("--output") + 1])
+                    output.write_text(
+                        json.dumps({"git": {"revision": revision}, "findings": findings})
+                    )
+                    return mock.Mock(returncode=0)
+
+                with (
+                    mock.patch.object(
+                        controller, "clone_repository", return_value=(checkout, None)
+                    ),
+                    mock.patch.object(controller, "run", side_effect=scan) as scanner,
+                ):
+                    result = controller.static_repository(
+                        candidate,
+                        args=Namespace(scan_threads=1, static_timeout=60),
+                        scanner=Path("/unused/jsspector"),
+                        run_dir=run_dir,
+                        contact_pool=contact_pool,
+                    )
+                scanner.assert_called_once()
+            return result, contact_pool
+
+        # No candidate: the scan is enough, and no GitHub API call is spent.
+        result, contact_pool = scenario([])
+        self.assertIsNone(result.skip_reason)
+        self.assertEqual(result.candidates, ())
+        contact_pool.security_policy.assert_not_called()
+        contact_pool.public_owner_email.assert_not_called()
+        contact_pool.has_pvr.assert_not_called()
+
+        # A candidate without any disclosure channel is skipped after the lookup.
+        finding = {"severity": "high", "fingerprint": "abc", "source": {"kind": "http"}}
+        result, contact_pool = scenario([finding])
         self.assertEqual(result.skip_reason, "no-contact-channel")
-        scanner.assert_not_called()
+        contact_pool.security_policy.assert_called_once()
 
     def test_contact_gate_separates_absence_from_operational_uncertainty(self) -> None:
         self.assertEqual(
@@ -2855,6 +3170,7 @@ class ControllerTests(unittest.TestCase):
         with (
             mock.patch.object(controller, "capture_docker_inventory", return_value=current),
             mock.patch.object(controller, "buildx_prune_flags", return_value=flags),
+            mock.patch.object(controller, "stale_session_images", return_value=()),
             mock.patch.object(
                 controller, "_docker_cleanup_command", return_value=None
             ) as cleanup,
@@ -2914,6 +3230,79 @@ class ControllerTests(unittest.TestCase):
             else:
                 self.assertEqual(removed, [["dangling-id", "node-id", "session-id", "xss-id"]])
                 self.assertEqual(result["kept_images"], 0)
+
+    def test_session_images_an_earlier_pass_left_are_stale_once_old_enough(self) -> None:
+        eligible = frozenset({"left-id", "shared-id", "fresh-id", "xss-id", "mongo-id"})
+        listing = mock.Mock(
+            returncode=0,
+            stdout=(
+                "left-id\tjsspector-verify:18f0e\t2026-12-13 20:26:35 +0000 UTC\n"
+                "shared-id\tjsspector-verify:18f1a\t2026-12-14 06:10:00 +0000 UTC\n"
+                "shared-id\tjsspector-verify-cache:e8d8\t2026-12-14 06:10:00 +0000 UTC\n"
+                "fresh-id\tjsspector-verify-browser:18f2\t2026-12-14 08:30:00 +0000 UTC\n"
+                "xss-id\tjsspector-verify-xss-browser:1af2\t2026-12-12 02:00:00 +0000 UTC\n"
+                "mongo-id\tmongo:7\t2026-11-20 00:00:00 +0000 UTC\n"
+                "run-id\tjsspector-verify:18f3\t2026-12-14 06:00:00 +0000 UTC\n"
+                "dangling-id\tjsspector-verify:<none>\t2026-12-13 01:00:00 +0000 UTC\n"
+                "malformed line\n"
+            ),
+        )
+        now = datetime(2026, 12, 14, 9, 0, tzinfo=timezone.utc)
+        with mock.patch.object(controller.subprocess, "run", return_value=listing):
+            stale = controller.stale_session_images(eligible, min_age_s=3600, now=now)
+
+        # The verifier's own leftovers, by reference; not a fresh one another verifier may still
+        # start, not the reusable XSS browser, not the operator's images, not an ineligible one.
+        self.assertEqual(
+            stale,
+            (
+                "jsspector-verify-cache:e8d8",
+                "jsspector-verify:18f0e",
+                "jsspector-verify:18f1a",
+            ),
+        )
+
+    def test_periodic_gc_lets_cache_images_it_keeps_go_stale(self) -> None:
+        baseline = controller.DockerInventory(images=frozenset({"old"}), volumes=frozenset())
+        current = controller.DockerInventory(
+            images=frozenset({"old", "cache-id", "node-id", "session-id"}),
+            volumes=frozenset(),
+        )
+        with (
+            mock.patch.object(controller, "capture_docker_inventory", return_value=current),
+            mock.patch.object(controller, "buildx_prune_flags", return_value=frozenset()),
+            mock.patch.object(
+                controller, "reusable_images", return_value=frozenset({"cache-id", "node-id"})
+            ),
+            mock.patch.object(controller, "stale_session_images", return_value=()) as stale,
+            mock.patch.object(controller, "_docker_cleanup_command", return_value=None),
+        ):
+            controller.cleanup_online_docker_storage(
+                baseline, cache_gb=20, min_free_gb=40, keep_reusable_images=True
+            )
+
+        # A cache image kept as reusable this pass is still checked for age: only the same
+        # repository's fix, retry or rescue reuses it, minutes after it was built.
+        self.assertEqual(stale.call_args.args[0], frozenset({"old", "cache-id", "node-id"}))
+
+    def test_storage_gc_removes_stale_session_images_by_reference(self) -> None:
+        baseline = controller.DockerInventory(images=frozenset({"old"}), volumes=frozenset())
+        stale = ("jsspector-verify-cache:e8d8", "jsspector-verify:18f0e")
+        with (
+            mock.patch.object(controller, "capture_docker_inventory", return_value=baseline),
+            mock.patch.object(controller, "buildx_prune_flags", return_value=frozenset()),
+            mock.patch.object(controller, "stale_session_images", return_value=stale),
+            mock.patch.object(
+                controller, "_docker_cleanup_command", return_value=None
+            ) as cleanup,
+        ):
+            result = controller.cleanup_online_docker_storage(
+                baseline, cache_gb=20, min_free_gb=40, keep_reusable_images=True
+            )
+
+        commands = [call.args[0] for call in cleanup.call_args_list]
+        self.assertIn(["docker", "image", "rm", *stale], commands)
+        self.assertEqual(result["stale_images"], 2)
 
     def test_docker_inventory_failure_disables_run_delta_deletion(self) -> None:
         with mock.patch.object(

@@ -883,7 +883,7 @@ impl Walker<'_> {
         }
         // `function getDir(req) { return req.query.dir }`: returns client data itself. A value
         // built from several parameters returns each of them.
-        let contributors: Vec<(usize, u32, bool, u8)> = match origin.param {
+        let contributors: Vec<(usize, u32, bool, ClassMask)> = match origin.param {
             Some(_) => origin.contributors(),
             None => std::iter::once((
                 RETURNS_SOURCE,

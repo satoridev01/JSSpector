@@ -218,8 +218,10 @@ holdouts pass. The repair agent cannot modify the dynamic verifier or redefine t
 
 JSSpector understands common Node.js and browser entry points, module systems and frameworks,
 including Express, Fastify, Koa, Hono, Next.js, NestJS, Socket.IO, Electron, GraphQL, tRPC and MCP.
-Rules cover command and code injection, SQL and NoSQL injection, path traversal, SSRF, XSS and
-prototype pollution.
+Rules cover command and code injection, SQL and NoSQL injection, path traversal, SSRF, XSS,
+prototype pollution, XML external entities (XXE), mass assignment, server-side template injection,
+forgeable authentication tokens, cross-origin access with credentials, unrestricted file upload,
+open redirect, unsafe reflection and regular expression denial of service (ReDoS).
 
 Text, JSON and SARIF output include stable fingerprints, source-to-sink flow, route and authentication
 context, remediation, completeness and—when verified—the exact structured proof and fix result.

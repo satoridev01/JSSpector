@@ -245,6 +245,23 @@ pub const RULES: &[Rule] = &[
         pattern: Pattern::Infix(&[".test.", ".spec.", ".e2e.", ".stories."]),
     },
     Rule {
+        // Development mock servers (`tools/devMock.js`, `mock-server.js`, `api.mock.ts`): run by
+        // developers in place of the real backend, never deployed.
+        class: FileClass::Test,
+        pattern: Pattern::Prefix(&[
+            "devmock",
+            "dev-mock",
+            "dev_mock",
+            "mockserver",
+            "mock-server",
+            "mock_server",
+        ]),
+    },
+    Rule {
+        class: FileClass::Test,
+        pattern: Pattern::Infix(&[".mock."]),
+    },
+    Rule {
         // Test-runner configuration: never application code.
         class: FileClass::Test,
         pattern: Pattern::Prefix(&[
@@ -430,6 +447,19 @@ mod tests {
         }
         assert_eq!(c("scripts/bench/server.js"), FileClass::Test);
         assert_eq!(c("src/bench/a.js"), FileClass::Source);
+        for path in [
+            "tools/devMock.js",
+            "scripts/dev-mock.mjs",
+            "mockServer.js",
+            "server/mock-server.ts",
+            "src/api.mock.ts",
+        ] {
+            assert_eq!(c(path), FileClass::Test, "{path}");
+        }
+        // A product that mocks APIs for its users is real code.
+        for path in ["src/mockRouter.js", "src/mocks.js", "lib/mocking.js"] {
+            assert_eq!(c(path), FileClass::Source, "{path}");
+        }
         for name in [
             "jest.config.js",
             "jest.setup.ts",

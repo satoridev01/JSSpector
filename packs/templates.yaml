@@ -1,0 +1,55 @@
+# Template engines that compile text into code (server-side template injection). A template made
+# from request data runs the attacker's template code; request data passed only as the values of
+# a fixed template does not.
+name: templates
+modules:
+  ejs: ejs
+  pug: pug
+  jade: pug
+  handlebars: handlebars
+  nunjucks: nunjucks
+  dot: dot
+  eta: eta
+  underscore: underscore
+  lodash.template: lodash-template
+  velocityjs: velocityjs
+  squirrelly: squirrelly
+  art-template: art-template
+sinks:
+  # EJS, Pug, Nunjucks, doT and Eta evaluate JavaScript expressions in their templates.
+  - {module: ejs, exports: [render, compile], class: template-injection, severity: critical,
+     args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: pug, exports: [render, compile, compileClient, compileClientWithDependenciesTracked],
+     class: template-injection, severity: critical, args: ["any:0"],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: nunjucks, exports: [renderString, compile, Template], class: template-injection,
+     severity: critical, args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: dot, exports: [template, compile], class: template-injection, severity: critical,
+     args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: eta, exports: [renderString, renderStringAsync, compile], class: template-injection,
+     severity: critical, args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: lodash, exports: [template], class: template-injection, severity: critical,
+     args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: underscore, exports: [template], class: template-injection, severity: critical,
+     args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: lodash-template, exports: [""], class: template-injection, severity: critical,
+     args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: velocityjs, exports: [render, compile, parse], class: template-injection,
+     severity: critical, args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: squirrelly, exports: [render, compile], class: template-injection, severity: critical,
+     args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: art-template, exports: [render, compile, ""], class: template-injection,
+     severity: critical, args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  # Handlebars templates call helpers but evaluate no JavaScript: since 4.6 prototype access is
+  # closed, so a compiled request template reads and calls what it is given.
+  - {module: handlebars, exports: [compile, precompile], class: template-injection, severity: high,
+     args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  # `new nunjucks.Environment().renderString(text)`, an Eta instance's `renderString`.
+  - {methods: [renderString, renderStringAsync], requires: [nunjucks, eta],
+     class: template-injection, severity: critical, args: ["any:0"],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  # `res.render('page', req.query)`: Express hands the locals to EJS as its options too, so the
+  # client sets `settings['view options']` (`outputFunctionName`, `escapeFunction` with `client`)
+  # and EJS writes their text into the compiled template's code.
+  - {methods: [res.render, response.render], requires: [ejs], class: template-injection,
+     severity: critical, args: ["whole:1"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}

@@ -302,7 +302,7 @@ mod tests {
         );
         assert_eq!(
             run["tool"]["driver"]["rules"].as_array().map(Vec::len),
-            Some(8)
+            Some(crate::rules::CLASSES.len())
         );
         let result = &run["results"][0];
         assert_eq!(result["ruleId"], "jsspector.sql-injection");

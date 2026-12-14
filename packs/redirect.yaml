@@ -1,0 +1,36 @@
+# Redirects whose target the request chooses (open redirect). Only a target whose start the
+# attacker writes can leave the app: `res.redirect('/login?next=' + x)` stays on it.
+name: redirect
+modules:
+  next/navigation: next-navigation
+  "@sveltejs/kit": sveltekit
+  "@remix-run/node": remix
+  "@remix-run/server-runtime": remix
+  "@remix-run/cloudflare": remix
+sinks:
+  # Express `res.redirect([status,] url)`, Fastify `reply.redirect([code,] url)` (v4) and
+  # `reply.redirect(url, code)` (v5), Koa `ctx.redirect(url)`, Hono `c.redirect(url)`, Hapi
+  # `h.redirect(url)`, and the Fetch API's `Response.redirect(url)`.
+  - {methods: [res.redirect, response.redirect, reply.redirect, ctx.redirect, context.redirect,
+      c.redirect, h.redirect, NextResponse.redirect, Response.redirect],
+     class: open-redirect, severity: medium, args: ["url:0", "url:1"],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {methods: [res.location, response.location], class: open-redirect, severity: medium,
+     args: ["url:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  # A `Location` header set by hand.
+  - {methods: [res.setHeader, res.set, res.header, response.setHeader, response.set,
+      response.header, reply.header, ctx.set, c.header],
+     named: [location], class: open-redirect, severity: medium, args: ["url:1"],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  # `res.writeHead(302, { Location: url })`.
+  - {methods: [res.writeHead, response.writeHead], option_keys: [Location, location],
+     class: open-redirect, severity: medium, args: ["url:1", "url:2"],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  # Framework helpers that throw or return a redirect: Next.js `redirect(url)`, SvelteKit
+  # `redirect(status, url)`, Remix `redirect(url)`.
+  - {module: next-navigation, exports: [redirect, permanentRedirect], class: open-redirect,
+     severity: medium, args: ["url:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: sveltekit, exports: [redirect], class: open-redirect, severity: medium,
+     args: ["url:1"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  - {module: remix, exports: [redirect, redirectDocument, replace], class: open-redirect,
+     severity: medium, args: ["url:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}

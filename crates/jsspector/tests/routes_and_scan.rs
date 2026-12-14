@@ -3327,3 +3327,34 @@ fn a_factory_handler_on_a_handed_router_is_a_route() {
         .collect();
     assert_eq!(entries, vec![("high", "ALL /dlna/event/cds")]);
 }
+
+#[test]
+fn xml_parsed_with_external_entities_is_reported_as_xxe() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "server.js",
+        "const express = require('express');\nconst libxmljs = require('libxmljs2');\n\
+         const app = express();\napp.use(express.text({ type: 'application/xml' }));\n\
+         app.post('/import', (req, res) => {\n  const doc = libxmljs.parseXml(req.body, { noent: true });\n  res.send(doc.root().text());\n});\n\
+         app.post('/preview', (req, res) => {\n  res.send(libxmljs.parseXml(req.body).root().text());\n});\n\
+         app.listen(3000);\n",
+    );
+    let root = dir.path().to_str().unwrap();
+    let report = run(&["scan", root, "--format", "json"]);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 1, "{findings:#?}");
+    let xxe = &findings[0];
+    assert_eq!(xxe["class"], "xxe");
+    assert_eq!(xxe["severity"], "high");
+    assert_eq!(xxe["entry"], "POST /import");
+    assert_eq!(xxe["cwe"], "CWE-611");
+    assert_eq!(xxe["sink"]["api"], "libxmljs.parseXml");
+
+    let sarif = run(&["scan", root, "--format", "sarif"]);
+    let rules = sarif["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap();
+    assert!(rules.iter().any(|rule| rule["id"] == "jsspector.xxe"));
+    assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "jsspector.xxe");
+}

@@ -1,0 +1,14 @@
+# Uploads stored under the name (so the extension, so the type) their sender chose. Where the app
+# serves the directory, an `.html` or `.svg` upload comes back as a page of the app's own origin.
+name: upload
+modules:
+  express-fileupload: express-fileupload
+  multer: multer
+sinks:
+  # express-fileupload `req.files.avatar.mv(path.join(dir, req.files.avatar.name))`.
+  - {methods: [mv], requires: [express-fileupload], class: unrestricted-upload, severity: high,
+     args: ["any:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+# Disk storage engines whose name callback keeps the client's file name (or its extension):
+# `multer.diskStorage({ filename: (req, file, cb) => cb(null, file.originalname) })`.
+upload_storages:
+  - {module: multer, exports: [diskStorage], name_option: filename, client_names: [originalname]}

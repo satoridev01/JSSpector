@@ -1,0 +1,28 @@
+# Cross-origin access: a response another site's page may read with the user's cookies. Echoing
+# the request's `Origin` into `Access-Control-Allow-Origin` grants it to every site; with
+# `Access-Control-Allow-Credentials: true` the browser sends the user's cookies along.
+name: cors
+modules:
+  cors: cors
+  "@koa/cors": koa-cors
+  koa2-cors: koa-cors
+  "@fastify/cors": fastify-cors
+  fastify-cors: fastify-cors
+  hono/cors: hono-cors
+sinks:
+  # `res.setHeader('Access-Control-Allow-Origin', req.headers.origin)`.
+  - {methods: [res.setHeader, res.set, res.header, response.setHeader, response.set,
+      response.header, reply.header, ctx.set, c.header],
+     named: [access-control-allow-origin], class: cross-origin-access, severity: high, args: ["any:1"],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+# CORS middleware whose options grant every origin together with credentials: `origin: true` or a
+# function (the `cors` package echoes the request's origin for both), or no `origin` at all where
+# the middleware echoes it by default (`@koa/cors`). An origin given as a string, a list or a
+# regular expression is an allowlist.
+cross_origin_factories:
+  - {module: cors}
+  - {module: koa-cors, reflects_by_default: true}
+  - {module: fastify-cors, registered_with: [register]}
+  - {module: hono-cors}
+  # NestJS `app.enableCors({ origin: true, credentials: true })`.
+  - {methods: [enableCors]}

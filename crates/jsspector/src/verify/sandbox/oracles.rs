@@ -117,13 +117,20 @@ impl Session {
         if present.trim().is_empty() {
             return None;
         }
-        let present_n = strip_request_echo(&present, &oracle.present.target, &oracle.present_value);
-        let absent_n = strip_request_echo(&absent, &oracle.absent.target, &oracle.absent_value);
-        let absent_sub_n = strip_request_echo(
-            &absent_sub,
-            &oracle.absent_sub.target,
-            &oracle.absent_sub_value,
-        );
+        let requests = [
+            (
+                oracle.present.target.as_str(),
+                oracle.present_value.as_str(),
+            ),
+            (oracle.absent.target.as_str(), oracle.absent_value.as_str()),
+            (
+                oracle.absent_sub.target.as_str(),
+                oracle.absent_sub_value.as_str(),
+            ),
+        ];
+        let present_n = strip_request_echoes(&present, &requests);
+        let absent_n = strip_request_echoes(&absent, &requests);
+        let absent_sub_n = strip_request_echoes(&absent_sub, &requests);
         let differential =
             present_n != absent_n && present_n != absent_sub_n && absent_n == absent_sub_n;
         if !self.accept_bound_effect_with_hit(differential, sink_hit) {
@@ -136,7 +143,7 @@ impl Session {
         // still have to agree, and the selected sink must execute in the positive request.
         if let payload::ReadOracleProof::SensitiveFile { path } = &oracle.proof
             && let Some(prefix) = sensitive_file_prefix(path)
-            && present.contains(prefix)
+            && payload::contains_proof_text(&present, prefix)
         {
             let command = self.poc_command(&present_attempt);
             let transcript = self.exact_http_transcript(&present_attempt, &command);
@@ -1911,6 +1918,20 @@ mod oracle_tests {
             Some("root:x:0:0:root:")
         );
         assert_eq!(sensitive_file_prefix("/tmp/jss-canary-read"), None);
+        // The shadow prefix proves the file only with the root entry's shape after it.
+        let shown = |body: &str| crate::verify::payload::contains_proof_text(body, "root:");
+        assert!(shown(
+            "root:*:19675:0:99999:7:::\ndaemon:*:19675:0:99999:7:::\n"
+        ));
+        assert!(shown("root:*::0:::::\n"));
+        assert!(shown(
+            r#"{"data":"root:$y$j9T$a.b/c$d:20000:0:99999:7:::\n"}"#
+        ));
+        assert!(!shown(
+            r#"<style>@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--ink:#e9e9e9}}</style>"#
+        ));
+        assert!(!shown("createRoot({root: el, hydrate: true})"));
+        assert!(!shown("root:x:0:0:root:/root:/bin/bash"));
     }
 
     #[test]

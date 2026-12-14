@@ -23,6 +23,15 @@ const CLASSES: &[&str] = &[
     "ssrf",
     "xss",
     "prototype-pollution",
+    "xxe",
+    "mass-assignment",
+    "template-injection",
+    "jwt-forgery",
+    "cross-origin-access",
+    "unrestricted-upload",
+    "open-redirect",
+    "unsafe-reflection",
+    "redos",
 ];
 
 /// Sparse-checkout patterns: sources and the package files that decide module types.

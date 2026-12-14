@@ -938,6 +938,7 @@ pub(crate) fn run(mut command: Command) -> io::Result<ExitStatus> {
 
     let mut state = State::new();
     let started = Instant::now();
+    let mut terminal_lost = false;
     let status = {
         let _session = TerminalSession::enter()?;
         let backend = CrosstermBackend::new(io::stdout());
@@ -946,11 +947,25 @@ pub(crate) fn run(mut command: Command) -> io::Result<ExitStatus> {
         // operator closes it; only a stop the operator asked for closes it on its own.
         let mut exited = None;
         let mut stop_requested = false;
-        loop {
+        let status = loop {
             consume(&receiver, &mut state);
-            terminal.draw(|frame| draw(frame, &state, started))?;
-
-            if event::poll(Duration::from_millis(80))?
+            // A closed window or `screen` session leaves the terminal hung up. Nobody can see or
+            // close the dashboard any more, so stop drawing; a pass still running finishes on its
+            // own, as it would with its output redirected.
+            let input = if redraw(&mut terminal, &state, started)? {
+                terminal_input(INPUT_WAIT)
+            } else {
+                TerminalInput::HungUp
+            };
+            if input == TerminalInput::HungUp {
+                terminal_lost = true;
+                break match exited {
+                    Some(status) => status,
+                    None => wait_headless(&mut child, &receiver, &mut state)?,
+                };
+            }
+            if input == TerminalInput::Ready
+                && event::poll(Duration::ZERO)?
                 && let Event::Key(key) = event::read()?
                 && key.kind == KeyEventKind::Press
                 && state.on_key(key.code, key.modifiers) == KeyAction::Stop
@@ -977,20 +992,121 @@ pub(crate) fn run(mut command: Command) -> io::Result<ExitStatus> {
                 thread::sleep(Duration::from_millis(200));
                 consume(&receiver, &mut state);
                 state.controller_exited(status, started.elapsed());
-                terminal.draw(|frame| draw(frame, &state, started))?;
+                if !redraw(&mut terminal, &state, started)? {
+                    terminal_lost = true;
+                    break status;
+                }
                 if stop_requested {
                     thread::sleep(Duration::from_millis(900));
                     break status;
                 }
                 exited = Some(status);
             }
+        };
+        if terminal_lost {
+            // ratatui's drop shows the cursor again and reports a failure with `eprintln!`, which
+            // panics when stderr is the same hung-up terminal.
+            std::mem::forget(terminal);
         }
+        status
     };
-    if let Some(report) = &state.report {
-        println!("{report}");
+    // On a hung-up terminal these writes fail, and `println!` would panic.
+    if !terminal_lost {
+        if let Some(report) = &state.report {
+            println!("{report}");
+        }
+        eprintln!("{}", state.summary(state.elapsed(started)));
     }
-    eprintln!("{}", state.summary(state.elapsed(started)));
     Ok(status)
+}
+
+/// Draws the dashboard; `Ok(false)` when the write failed because the terminal hung up, so the
+/// caller stops drawing instead of failing a pass nobody can watch any more.
+fn redraw(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    state: &State,
+    started: Instant,
+) -> io::Result<bool> {
+    match terminal.draw(|frame| draw(frame, state, started)) {
+        Ok(_) => Ok(true),
+        Err(_) if terminal_input(Duration::ZERO) == TerminalInput::HungUp => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// How long the dashboard waits for a key between redraws.
+const INPUT_WAIT: Duration = Duration::from_millis(80);
+
+/// What the dashboard's terminal has for it after a wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalInput {
+    /// Nothing typed within the wait.
+    Idle,
+    /// Bytes are waiting: a key, or part of one.
+    Ready,
+    /// The window or `screen` session closed. The terminal still looks like one (`isatty`
+    /// holds) but every read returns end-of-file (`EIO` on Linux) and every write fails.
+    HungUp,
+}
+
+/// Waits up to `timeout` for the terminal on stdin. crossterm's reader is only entered once bytes
+/// are waiting: on a hung-up terminal it retries the failed read forever, ignoring its own
+/// timeout, and spins a core.
+#[cfg(unix)]
+fn terminal_input(timeout: Duration) -> TerminalInput {
+    use std::os::fd::AsFd;
+    input_on(io::stdin().as_fd(), timeout)
+}
+
+#[cfg(not(unix))]
+fn terminal_input(timeout: Duration) -> TerminalInput {
+    match event::poll(timeout) {
+        Ok(true) => TerminalInput::Ready,
+        _ => TerminalInput::Idle,
+    }
+}
+
+#[cfg(unix)]
+fn input_on(fd: std::os::fd::BorrowedFd<'_>, timeout: Duration) -> TerminalInput {
+    use nix::errno::Errno;
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    let wait = PollTimeout::try_from(timeout).unwrap_or(PollTimeout::MAX);
+    let mut fds = [PollFd::new(fd, PollFlags::POLLIN)];
+    match poll(&mut fds, wait) {
+        Ok(0) | Err(Errno::EINTR) => TerminalInput::Idle,
+        Ok(_) => {
+            let events = fds
+                .first()
+                .and_then(PollFd::revents)
+                .unwrap_or(PollFlags::empty());
+            if events.intersects(PollFlags::POLLHUP | PollFlags::POLLERR | PollFlags::POLLNVAL) {
+                TerminalInput::HungUp
+            } else if events.contains(PollFlags::POLLIN) {
+                TerminalInput::Ready
+            } else {
+                TerminalInput::Idle
+            }
+        }
+        // A terminal that cannot even be polled can no longer be read either.
+        Err(_) => TerminalInput::HungUp,
+    }
+}
+
+/// Wait for a controller whose dashboard can no longer be shown, still draining its output so it
+/// never blocks on a full pipe.
+fn wait_headless(
+    child: &mut Child,
+    receiver: &Receiver<ControllerLine>,
+    state: &mut State,
+) -> io::Result<ExitStatus> {
+    loop {
+        consume(receiver, state);
+        if let Some(status) = child.try_wait()? {
+            consume(receiver, state);
+            return Ok(status);
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
 }
 
 #[cfg(test)]
@@ -999,6 +1115,45 @@ mod tests {
 
     use super::*;
     use ratatui::backend::TestBackend;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_terminal_whose_other_end_closed_is_hung_up() {
+        use std::io::Write;
+        use std::os::fd::AsFd;
+        let (reader, mut writer) = io::pipe().unwrap();
+        let wait = Duration::from_millis(10);
+        assert_eq!(input_on(reader.as_fd(), wait), TerminalInput::Idle);
+        writer.write_all(b"q").unwrap();
+        assert_eq!(input_on(reader.as_fd(), wait), TerminalInput::Ready);
+        drop(writer);
+        // A process another test is spawning right now briefly holds a copy of the write end
+        // until it execs, so the hang-up can show a moment late under a full parallel run.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut input = input_on(reader.as_fd(), wait);
+        while input != TerminalInput::HungUp && Instant::now() < deadline {
+            thread::sleep(wait);
+            input = input_on(reader.as_fd(), wait);
+        }
+        assert_eq!(input, TerminalInput::HungUp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_headless_wait_drains_the_controller_and_returns_its_status() {
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", "printf 'one\\ntwo\\n'; exit 3"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        reader(child.stdout.take().unwrap(), sender.clone(), false);
+        reader(child.stderr.take().unwrap(), sender, true);
+        let mut state = State::new();
+        let status = wait_headless(&mut child, &receiver, &mut state).unwrap();
+        assert_eq!(status.code(), Some(3));
+    }
 
     #[test]
     fn structured_events_drive_only_verified_metrics() {

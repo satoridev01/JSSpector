@@ -672,6 +672,60 @@ fn worker_host_serves_a_vercel_node_req_res_function() {
 }
 
 #[test]
+fn worker_host_exits_with_the_error_when_the_module_does_not_load() {
+    // An ES module that calls `require` (as a CommonJS-style edit of an export-only handler does)
+    // fails to load. The host must exit with the load error, so a fix trial reads "the app does
+    // not start", rather than keep listening and answer every request (the exploit included)
+    // with an error status that looks like a blocked exploit.
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "jss-worker-host.mjs",
+        &String::from_utf8(local_helper_source(WORKER_HOST_JS)).unwrap(),
+    );
+    write(
+        root,
+        "api/meta.js",
+        "const net = require('node:net');\n\
+         export default async function handler(req, res) { res.status(200).json({ ok: true }) }\n",
+    );
+    write(root, "package.json", "{\"type\":\"module\"}\n");
+    let port = available_local_port().unwrap();
+    let mut server = Command::new("node")
+        .arg("jss-worker-host.mjs")
+        .arg("api/meta.js")
+        .current_dir(root)
+        .env("PORT", port.to_string())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut status = None;
+    for _ in 0..100 {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        if let Some(done) = server.try_wait().unwrap() {
+            status = Some(done);
+            break;
+        }
+    }
+    let Some(status) = status else {
+        let _ = server.kill();
+        let _ = server.wait();
+        panic!("the host kept running although the module never loaded");
+    };
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut server.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(!status.success());
+    assert!(
+        stderr.contains("[worker-host] load error") && stderr.contains("require is not defined"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn request_driver_outlives_mongoose_default_buffer_timeout() {
     let driver = String::from_utf8(local_helper_source(DRIVER_JS)).unwrap();
     assert!(
@@ -964,6 +1018,53 @@ fn startup_stack_config_fills_only_typed_variables_from_the_crashing_app_file() 
         .map(|item| item.name)
         .collect();
     assert_eq!(local_names, ["RAZORPAY_KEY", "RAZORPAY_SECRET"]);
+}
+
+/// A config module that validates its variables one by one through its own helpers: the error
+/// names the first, and every literal those helpers read in the crashing file is filled at once,
+/// typed by its name.
+#[test]
+fn a_demanded_helper_variable_fills_the_whole_helper_family() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "middleware/limits.js",
+        "function readFlag(n){const v=process.env[n];if(!v)throw new Error(`missing required env '${n}'`);return v!=='false';}\n\
+         function readCount(n){return Number(process.env[n]);}\n\
+         export const limits = () => ({ on: getBooleanEnv('LIMITS_ENABLED'),\n\
+           windowMs: getIntegerEnv( \"LIMITS_WINDOW_MS\", { min: 1 }),\n\
+           perMinute: getIntegerEnv('LIMITS_UPLOAD_PER_MINUTE'), label: env('LIMITS_LABEL'),\n\
+           other: lookup('NOT_AN_ENV_HELPER') });\n",
+    );
+    let log = "Error: limits(), missing required env 'LIMITS_ENABLED'\n    \
+               at getBooleanEnv (file:///app/middleware/limits.js:1:9)\n";
+    let demanded = required_env(log);
+    assert_eq!(demanded.len(), 1);
+    assert_eq!(demanded[0].name, "LIMITS_ENABLED");
+    assert_eq!(demanded[0].value, "true");
+    let env = helper_env(log, dir.path());
+    let pairs: Vec<(&str, &str)> = env
+        .iter()
+        .map(|item| (item.name.as_str(), item.value.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("LIMITS_ENABLED", "true"),
+            ("LIMITS_WINDOW_MS", "1000"),
+            ("LIMITS_UPLOAD_PER_MINUTE", "1000"),
+            ("LIMITS_LABEL", "jsspector"),
+        ]
+    );
+    // An error that names nothing those helpers read fills nothing.
+    assert!(
+        helper_env(
+            "Error: missing required env 'SOMETHING_ELSE'\n    at x (/app/middleware/limits.js:1:1)",
+            dir.path()
+        )
+        .is_empty()
+    );
+    assert!(helper_env("the app did not listen within 90s", dir.path()).is_empty());
 }
 
 #[test]
@@ -1303,6 +1404,7 @@ http.createServer((req, res) => {
         }),
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
     let mut session = Session::start(dir.path()).expect("the stored fixture should start");
     let initial = session.exercise(&probe);
@@ -1429,6 +1531,7 @@ http.createServer((req, res) => {
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
     let mut session = Session::start(dir.path()).expect("the authenticated fixture should start");
     let initial = session.exercise(&probe);
@@ -1774,6 +1877,20 @@ fn marker_hit_count_distinguishes_a_fresh_callback_from_a_stale_one() {
     assert_eq!(marker_hit_count(once, "run-token-2"), 1);
     assert_eq!(marker_hit_count(&twice, "run-token-2"), 2);
     assert_eq!(marker_hit_count(&twice, "another-token"), 0);
+}
+
+#[test]
+fn a_browser_load_is_credited_only_with_a_callback_it_caused() {
+    let callback = "MARKER {\"method\":\"GET\",\"path\":\"/run-token-2\",\"userAgent\":null}\n";
+    let sink = "MARKER {\"method\":\"GET\",\"path\":\"/jss-sink-7\",\"userAgent\":null}\n";
+    // An earlier load of the same probe reached the marker; this load only ran the planned sink.
+    let before = callback.to_owned();
+    let after = format!("{callback}{sink}");
+    assert!(!fresh_marker_hit(&before, &after, "run-token-2"));
+    // This load reached it again: that record is its own.
+    let after = format!("{callback}{sink}{callback}");
+    assert!(fresh_marker_hit(&before, &after, "run-token-2"));
+    assert!(fresh_marker_hit("", callback, "run-token-2"));
 }
 
 #[test]
@@ -2308,13 +2425,13 @@ fn documented_first_run_passwords_precede_defaults_without_reading_dotenv_secret
     write(
         dir.path(),
         ".env.example",
-        "INITIAL_PASSWORD=change-me\nDATABASE_PASSWORD=db-secret\n",
+        "INITIAL_PASSWORD=change-me   # rotate after the first login\nDATABASE_PASSWORD=db-secret\n",
     );
     write(dir.path(), ".env", "INITIAL_PASSWORD=real-secret\n");
     write(
         dir.path(),
         "packages/app/.env.sample",
-        "DASHBOARD_PASSWORD='dashboard-first-run'\nREDIS_PASSWORD=cache\n",
+        "DASHBOARD_PASSWORD='dashboard-first-run' # quoted\nREDIS_PASSWORD=cache\n",
     );
     assert_eq!(
         template_login_passwords(dir.path()),
@@ -4340,6 +4457,58 @@ fn an_exited_launcher_keeps_the_local_app_running_while_its_group_has_children()
     assert!(!local_process_group_running(group));
 }
 
+#[test]
+fn lsof_listings_yield_each_listening_port_once() {
+    let listing = "COMMAND   PID USER   FD   TYPE DEVICE SIZE/OFF NODE NAME\n\
+                   node    41 fear   21u  IPv4 0x1      0t0  TCP 127.0.0.1:3000 (LISTEN)\n\
+                   node    41 fear   22u  IPv6 0x2      0t0  TCP [::1]:3000 (LISTEN)\n\
+                   uvicorn 77 fear    7u  IPv4 0x3      0t0  TCP *:8000 (LISTEN)\n";
+    assert_eq!(lsof_listening_ports(listing), vec![3000, 8000]);
+    assert!(lsof_listening_ports("").is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn only_the_launched_groups_own_ports_are_its_listening_ports() {
+    use std::os::unix::process::CommandExt;
+
+    let _serial = local_listeners();
+    if Command::new("node").arg("--version").output().is_err()
+        || Command::new("lsof").arg("-v").output().is_err()
+    {
+        return;
+    }
+    // Another service on the host opens a port while the application boots.
+    let foreign = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let foreign_port = foreign.local_addr().unwrap().port();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let script = format!(
+        "node -e \"require('http').createServer((q,s)=>s.end('ok')).listen({port},'127.0.0.1')\" & wait"
+    );
+    let mut command = Command::new("sh");
+    command.args(["-c", &script]).process_group(0);
+    let mut child = command.spawn().unwrap();
+    let group = child.id();
+    let mut owned = Vec::new();
+    for _ in 0..100 {
+        owned = local_group_listening_ports(group).unwrap_or_default();
+        if owned.contains(&port) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    stop_local_process(&mut child);
+    assert!(owned.contains(&port), "{owned:?}");
+    assert!(!owned.contains(&foreign_port), "{owned:?}");
+    assert!(local_listening_ports().contains(&foreign_port));
+    // Once the group is stopped it owns nothing, and its port is free again.
+    assert_eq!(local_group_listening_ports(group), Some(Vec::new()));
+    assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok());
+    drop(foreign);
+}
+
 #[cfg(unix)]
 #[test]
 fn stopping_a_local_launcher_stops_its_server_child() {
@@ -4613,6 +4782,7 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
     let confined = Probe {
         method: Method::Get,
@@ -4657,6 +4827,7 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
     let command = Probe {
         method: Method::Get,
@@ -4701,6 +4872,7 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
     let visible_command = Probe {
         path: "/run".to_owned(),
@@ -4772,6 +4944,7 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
     let vulnerable = session.exercise(&traversal);
     let safe = session.exercise(&confined);
@@ -5061,6 +5234,7 @@ fn end_to_end_verifies_a_login_gated_route_with_a_registered_session() {
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
 
     let mut session = Session::start(dir.path()).expect("the login fixture sandbox should start");
@@ -5586,6 +5760,7 @@ socket.on('error', (e) => { console.error('database unreachable: ' + e.message);
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
     let outcome = session.exercise(&read);
     let sidecars: Vec<String> = session.sql.iter().map(|(c, _)| c.clone()).collect();
@@ -5788,6 +5963,7 @@ fn exact_listing_replay_replants_a_consumed_fixture() {
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
 
     let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
@@ -5915,6 +6091,7 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
 
     let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
@@ -6119,6 +6296,7 @@ fn a_socket_io_event_is_exploited_by_direct_member_access_and_through_a_built_lo
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
 
     let mut session = Session::start(dir.path()).expect("the socket.io fixture should start");
@@ -6268,6 +6446,7 @@ fn a_socket_io_fix_is_proven_only_when_the_event_keeps_acking() {
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
     let mut session = Session::start(dir.path()).expect("the socket.io fixture should start");
     let outcome = session.exercise(&probe);
@@ -6415,10 +6594,11 @@ fn a_confined_handlers_error_naming_the_file_is_not_a_file_found() {
         "/read?name=../../../../jss-oracle-absent-1-2",
         "../../../../jss-oracle-absent-1-2",
     );
+    let requests = [(target, value), (absent_target, absent_value)];
     let compare = |present: &str, absent: &str| {
         (
-            strip_request_echo(present, target, value),
-            strip_request_echo(absent, absent_target, absent_value),
+            strip_request_echoes(present, &requests),
+            strip_request_echoes(absent, &requests),
         )
     };
     // The handler keeps only the file's base name, and its error message says which file it
@@ -6443,8 +6623,41 @@ fn a_confined_handlers_error_naming_the_file_is_not_a_file_found() {
     assert_ne!(present, absent);
     // Short tails are not names: `tmp` stays wherever it appears.
     assert_eq!(
-        strip_request_echo("tmp is a directory", "/r", "../tmp"),
+        strip_request_echoes("tmp is a directory", &[("/r", "../tmp")]),
         "tmp is a directory"
+    );
+}
+
+#[test]
+fn a_tail_that_is_also_page_text_leaves_one_not_found_page_alike() {
+    // A confined static server answers all three requests with its one not-found page, whose CSS
+    // says `box-shadow`. The positive request's tail `shadow` must leave every answer alike.
+    let page = "<style>.card{box-shadow:0 1px 2px #0003}</style><h1>Pagina non trovata</h1>";
+    let requests = [
+        ("/../../../../etc/shadow", "../../../../etc/shadow"),
+        (
+            "/../../../../etc/jss-oracle-absent-1-2",
+            "../../../../etc/jss-oracle-absent-1-2",
+        ),
+        (
+            "/../../../../etc/jss-oracle-absent-1-2-control",
+            "../../../../etc/jss-oracle-absent-1-2-control",
+        ),
+    ];
+    let normalized: Vec<String> = (0..3)
+        .map(|_| strip_request_echoes(page, &requests))
+        .collect();
+    assert_eq!(normalized[0], normalized[1]);
+    assert_eq!(normalized[1], normalized[2]);
+    // Each answer's own echo still goes, and a control's longer name leaves no `-control` behind.
+    assert_eq!(
+        strip_request_echoes("no /srv/etc/jss-oracle-absent-1-2-control here", &requests),
+        strip_request_echoes("no /srv/etc/jss-oracle-absent-1-2 here", &requests),
+    );
+    // The bytes of a file found stay: they are the signal.
+    assert_ne!(
+        strip_request_echoes("root:*:19675:0:99999:7:::", &requests),
+        strip_request_echoes(page, &requests),
     );
 }
 
@@ -7811,6 +8024,183 @@ fn a_dom_xss_fix_is_proven_only_when_the_page_keeps_showing_the_value() {
     );
 }
 
+const TRANSIENT_PAGE: &str = "<!doctype html><html><body><div id=\"status\"></div>\
+<script src=\"status.js\"></script></body></html>\n";
+const TRANSIENT_SCRIPT: &str = "const params = new URLSearchParams(location.search);\n\
+const status = document.getElementById('status');\n\
+status.innerHTML = 'Loading ' + (params.get('run') || 'latest');\n\
+setTimeout(() => { status.textContent = 'Run not found'; }, 300);\n";
+
+#[test]
+fn a_dom_xss_whose_page_replaces_the_value_is_proven_by_its_write() {
+    let _serial = local_listeners();
+    use super::super::fix::{self, Benign, Candidate, FixOptions, FixOutcome};
+    use super::super::plan::{BrowserProbe, BrowserSink, UrlVector};
+    use super::super::recipes::{Book, Learned};
+    use jss_core::{Auth, Finding, Severity, SinkLoc, SourceLoc, VulnClass};
+
+    if local_browser_executable().is_none() || !command_available("node") {
+        eprintln!("transient DOM XSS fix proof: skipped (needs node and a local Chromium/Chrome)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "index.html", TRANSIENT_PAGE);
+    write(dir.path(), "status.js", TRANSIENT_SCRIPT);
+    let finding = Finding {
+        file: "status.js".to_owned(),
+        sink: SinkLoc {
+            file: None,
+            api: "innerHTML =".to_owned(),
+            arg: "'Loading ' + (params.get('run') || 'latest')".to_owned(),
+            line: 3,
+            col: 1,
+        },
+        class: VulnClass::Xss,
+        severity: Severity::High,
+        confidence: "heuristic",
+        auth: Auth::NoneDetected,
+        function: "<module>".to_owned(),
+        entry: None,
+        entry_at: None,
+        source: SourceLoc {
+            kind: "dom",
+            expr: "location.search".to_owned(),
+            line: 1,
+            col: 37,
+        },
+        stored_by: None,
+        trace: Vec::new(),
+        key: "k".to_owned(),
+        fingerprint: "transient".to_owned(),
+    };
+    let probe = BrowserProbe {
+        file: "status.js".to_owned(),
+        vector: UrlVector::Search,
+        sink: BrowserSink::Html,
+        params: vec!["run".to_owned()],
+    };
+    let mut session =
+        BrowserSession::start_local(dir.path()).expect("the browser phase should start");
+    // As verification does, bind the exact sink so its own execution is observable.
+    session
+        .activate_sink(&finding)
+        .expect("the status write should be bindable");
+    let outcome = session.exercise(&probe);
+    if !matches!(outcome, Outcome::Verified { .. }) {
+        session.teardown();
+        panic!("the unescaped status write should verify first, got {outcome:?}");
+    }
+    // The final page no longer shows the value: only its write through the sink is observed,
+    // and only when that weaker control is allowed.
+    let strict = session.benign_shows(&probe, "jsspectorbenign", None, false);
+    let written = session.benign_shows(&probe, "jsspectorbenign", None, true);
+    assert!(matches!(strict, Some((200, None, false))), "{strict:?}");
+    let Some((200, Some(at), true)) = written else {
+        session.teardown();
+        panic!("the page's own write should be observed, got {written:?}");
+    };
+
+    // Encoding the value keeps the page's own write, which is what this control can observe.
+    let store = tempfile::tempdir().unwrap();
+    let encoded = TRANSIENT_SCRIPT.replace(
+        "status.innerHTML = 'Loading ' + (params.get('run') || 'latest');",
+        "const esc = (v) => String(v).replace(/[&<>\"']/g, (c) => '&#' + c.charCodeAt(0) + ';');\n\
+         status.innerHTML = 'Loading ' + esc(params.get('run') || 'latest');",
+    );
+    assert_ne!(encoded, TRANSIENT_SCRIPT);
+    Book::new(store.path())
+        .record(&Learned {
+            finding: &finding,
+            file: "status.js",
+            original: TRANSIENT_SCRIPT,
+            proven: Some(&encoded),
+            poc: None,
+            benign_status: 200,
+            offered: &[],
+            first_try: false,
+        })
+        .unwrap();
+    let options = FixOptions {
+        llm: false,
+        recipes: Some(store.path().to_path_buf()),
+        ..FixOptions::default()
+    };
+    let proven = fix::prove(
+        fix::Target::Browser {
+            session: &mut session,
+            probe: &probe,
+        },
+        &finding,
+        dir.path(),
+        &outcome,
+        &options,
+    );
+    let FixOutcome::Proven { strategy, .. } = &proven else {
+        session.teardown();
+        panic!("the recorded encoding fix should be proven by the write control, got {proven:?}");
+    };
+    assert_eq!(strategy, "replay");
+
+    // A change that no longer runs that write stops the exploit too, but the page's own job
+    // cannot be shown to survive: dropping the write, or replacing it with a text write.
+    let benign = Benign {
+        status: 200,
+        shows: Some(
+            "running the page's own write of the plain value `jsspectorbenign` through the planned \
+             sink (the page replaces it later, so only that write is observable: keep the same write \
+             and encode the value for its context instead of replacing the write)"
+                .to_owned(),
+        ),
+        at: Some(at),
+        path_value: None,
+    };
+    let mut rejected = Vec::new();
+    for (strategy, content) in [
+        (
+            "test:silent",
+            TRANSIENT_SCRIPT.replace(
+                "status.innerHTML = 'Loading ' + (params.get('run') || 'latest');\n",
+                "",
+            ),
+        ),
+        (
+            "test:as-text",
+            TRANSIENT_SCRIPT.replace("status.innerHTML =", "status.textContent ="),
+        ),
+    ] {
+        let candidate = Candidate {
+            strategy: strategy.to_owned(),
+            file: "status.js".to_owned(),
+            content,
+        };
+        // Each check starts from the unchanged page, as a fix search does between candidates.
+        session.restore_files().expect("the page is restored");
+        let mut state = fix::ProofState::default();
+        rejected.push((
+            strategy,
+            fix::check(
+                &mut fix::Target::Browser {
+                    session: &mut session,
+                    probe: &probe,
+                },
+                &finding,
+                dir.path(),
+                &candidate,
+                &benign,
+                &mut state,
+            ),
+        ));
+    }
+    session.teardown();
+    for (strategy, result) in rejected {
+        let error = result.expect_err("a change that stops the observable write is not proven");
+        assert!(
+            error.contains("no longer keeps running the page's own write"),
+            "{strategy}: {error}"
+        );
+    }
+}
+
 const NAV_PAGE: &str =
     "<!doctype html><html><body><script src=\"nav.js\"></script></body></html>\n";
 const NAV_SCRIPT: &str = "const next = new URLSearchParams(location.search).get('next');\n\
@@ -8474,4 +8864,147 @@ fn local_target_commands_receive_only_the_verifier_environment() {
             home.path().display()
         )
     );
+}
+
+#[test]
+fn vantage_specs_carry_the_client_s_host_origin_and_address() {
+    let attempt = Attempt {
+        verb: "GET",
+        target: "/api/browse?path=%2Ftmp".to_owned(),
+        body: None,
+        headers: vec![("host".to_owned(), "attempt-set".to_owned())],
+        signal: Signal::InResponse,
+    };
+    let spec = request_spec(&attempt, 4000, false, false);
+    assert_eq!(with_vantage(&spec, Vantage::Local, 4000), spec);
+    let remote: serde_json::Value =
+        serde_json::from_str(&with_vantage(&spec, Vantage::Remote, 4000)).unwrap();
+    assert_eq!(remote["remote"], true);
+    assert_eq!(remote["headers"]["Host"], "localhost:4000");
+    assert!(remote["headers"].get("host").is_none());
+    let rebinding: serde_json::Value =
+        serde_json::from_str(&with_vantage(&spec, Vantage::Rebinding, 4000)).unwrap();
+    assert!(rebinding.get("remote").is_none());
+    assert_eq!(
+        rebinding["headers"]["Host"],
+        format!("{FOREIGN_HOST}:4000").as_str()
+    );
+    let cross: serde_json::Value =
+        serde_json::from_str(&with_vantage(&spec, Vantage::CrossOrigin, 4000)).unwrap();
+    assert_eq!(
+        cross["headers"]["Origin"],
+        format!("http://{FOREIGN_HOST}").as_str()
+    );
+
+    let origin = format!("http://{FOREIGN_HOST}");
+    let meta =
+        |allow: &str| format!("noise\n__JSS_META__{{\"status\":200,\"allowOrigin\":{allow}}}\n");
+    assert!(grants_origin(&meta("\"*\""), &origin));
+    assert!(grants_origin(&meta(&format!("\"{origin}\"")), &origin));
+    assert!(!grants_origin(&meta("\"http://localhost:4000\""), &origin));
+    assert!(!grants_origin(&meta("null"), &origin));
+    assert!(!grants_origin("", &origin));
+}
+
+#[test]
+fn request_driver_reaches_the_app_as_a_remote_client_or_a_foreign_page() {
+    // The driver sends a remote-client control to a non-loopback address of this host: an app on
+    // every interface answers it and sees a non-loopback peer, an app bound to loopback refuses
+    // it. A rebound page's foreign Host and a cross-origin page's Origin arrive as sent.
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "jss-driver.js",
+        &String::from_utf8(local_helper_source(DRIVER_JS)).unwrap(),
+    );
+    write(
+        root,
+        "server.js",
+        "require('http').createServer((req, res) => {\n\
+           res.setHeader('Access-Control-Allow-Origin', '*');\n\
+           res.end(JSON.stringify({ peer: req.socket.remoteAddress, host: req.headers.host, origin: req.headers.origin || null }));\n\
+         }).listen(Number(process.env.PORT), process.env.BIND);\n",
+    );
+    let start = |bind: &str| {
+        let port = available_local_port().unwrap();
+        let child = Command::new("node")
+            .arg("server.js")
+            .current_dir(root)
+            .env("PORT", port.to_string())
+            .env("BIND", bind)
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        (port, child)
+    };
+    let drive = |port: u16, vantage: Vantage| {
+        let attempt = Attempt {
+            verb: "GET",
+            target: "/".to_owned(),
+            body: None,
+            headers: Vec::new(),
+            signal: Signal::InResponse,
+        };
+        let spec = with_vantage(&request_spec(&attempt, port, false, false), vantage, port);
+        let mut last = None;
+        for _ in 0..50 {
+            let output = Command::new("node")
+                .arg("jss-driver.js")
+                .arg(&spec)
+                .current_dir(root)
+                .output()
+                .unwrap();
+            let done = !output.stdout.is_empty()
+                || String::from_utf8_lossy(&output.stderr).contains("no non-loopback address");
+            last = Some(output);
+            if done {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        last.unwrap()
+    };
+    let (open_port, mut open) = start("0.0.0.0");
+    let (local_port, mut local) = start("127.0.0.1");
+    // Wait until the loopback-bound app answers locally, so its refusal below is not a slow start.
+    let ready = drive(local_port, Vantage::Local);
+    let remote_open = drive(open_port, Vantage::Remote);
+    let remote_local = drive(local_port, Vantage::Remote);
+    let rebinding = drive(open_port, Vantage::Rebinding);
+    let cross = drive(open_port, Vantage::CrossOrigin);
+    for child in [&mut open, &mut local] {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    assert!(
+        !ready.stdout.is_empty(),
+        "the loopback-bound app never answered locally"
+    );
+    if String::from_utf8_lossy(&remote_open.stderr).contains("no non-loopback address") {
+        return;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&remote_open.stdout).unwrap();
+    let peer = body["peer"].as_str().unwrap();
+    assert!(
+        !peer.starts_with("127.") && peer != "::1" && peer != "::ffff:127.0.0.1",
+        "{body}"
+    );
+    assert_eq!(body["host"], format!("localhost:{open_port}").as_str());
+    assert!(
+        remote_local.stdout.is_empty(),
+        "an app bound to loopback answered a remote client: {}",
+        String::from_utf8_lossy(&remote_local.stdout)
+    );
+    let body: serde_json::Value = serde_json::from_slice(&rebinding.stdout).unwrap();
+    assert_eq!(body["host"], format!("{FOREIGN_HOST}:{open_port}").as_str());
+    let body: serde_json::Value = serde_json::from_slice(&cross.stdout).unwrap();
+    assert_eq!(body["origin"], format!("http://{FOREIGN_HOST}").as_str());
+    assert!(grants_origin(
+        &String::from_utf8_lossy(&cross.stderr),
+        &format!("http://{FOREIGN_HOST}")
+    ));
 }

@@ -926,6 +926,7 @@ fn a_header_entry_takes_its_other_forwarded_headers_as_siblings() {
         text_wrap: None,
         mcp: None,
         element_body: None,
+        token_forge: None,
     };
     let (part, target) = probe.entry_part().expect("a header entry takes siblings");
     assert_eq!((part, target), ("headers", "backendurl"));
@@ -3979,4 +3980,29 @@ fn nosql_filter_siblings_come_from_the_sink_filter_only() {
         super::nosql_filter_sibling_fields("{ email }", "email").is_empty(),
         "a password used only by bcrypt must remain a scalar"
     );
+}
+
+#[test]
+fn an_xxe_finding_is_driven_where_its_document_enters() {
+    let mut whole = finding(
+        VulnClass::Xxe,
+        Auth::NoneDetected,
+        Some("POST /import"),
+        "req.body",
+    );
+    whole.sink.api = "libxmljs.parseXml".to_owned();
+    let probe = Probe::from_finding(&whole).unwrap();
+    assert_eq!(probe.class, VulnClass::Xxe);
+    assert_eq!(probe.path, "/import");
+    assert_eq!(probe.entry, Entry::Body(None));
+
+    let mut field = finding(
+        VulnClass::Xxe,
+        Auth::NoneDetected,
+        Some("POST /feed"),
+        "req.body.xml",
+    );
+    field.sink.api = "libxmljs.parseXmlString".to_owned();
+    let probe = Probe::from_finding(&field).unwrap();
+    assert_eq!(probe.entry, Entry::Body(Some("xml".to_owned())));
 }

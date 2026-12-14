@@ -61,6 +61,7 @@ def sample(
     limit: int = 4,
     saturated: bool = False,
     mem_pressure: float | None = None,
+    io_pressure: float | None = None,
 ) -> resources.Sample:
     return resources.Sample(
         t=t,
@@ -75,6 +76,7 @@ def sample(
         limit=limit,
         static_active=0,
         saturated=saturated,
+        io_pressure=io_pressure,
     )
 
 
@@ -324,9 +326,37 @@ class GovernorTests(unittest.TestCase):
     def test_memory_pressure_cuts_even_below_the_band(self) -> None:
         state = resources.GovernorState(limit=8, floor=3, ceiling=18)
         limit, reason = resources.govern(
-            state, self.window(30, memory=0.5, mem_pressure=25.0), target=0.8, now=30
+            state, self.window(30, memory=0.75, mem_pressure=25.0), target=0.8, now=30
         )
         self.assertEqual((limit, reason), (6, "memory pressure"))
+
+    def test_io_pressure_alone_keeps_a_quarter_of_the_ceiling(self) -> None:
+        # Seen on a 20-CPU host shared with another scanner: 25-40% I/O pressure with one or two
+        # verifications running, and the governor shed 9 slots to 1 with 60 repositories waiting.
+        busy = self.window(150, memory=0.15, io_pressure=35.0, active=5, saturated=True)
+        above = resources.GovernorState(limit=6, floor=1, ceiling=17)
+        busy_six = self.window(150, memory=0.15, io_pressure=35.0, active=6, saturated=True)
+        self.assertEqual(
+            resources.govern(above, busy_six, target=0.8, now=150), (5, "io pressure 35%")
+        )
+        at_floor = resources.GovernorState(limit=5, floor=1, ceiling=17)
+        self.assertEqual(resources.govern(at_floor, busy, target=0.8, now=150), (5, None))
+        # CPU still cuts below it.
+        hot = self.window(150, cpu=0.95, memory=0.15, io_pressure=35.0, active=5, saturated=True)
+        self.assertEqual(resources.govern(at_floor, hot, target=0.8, now=150), (4, "cpu 95%"))
+
+    def test_memory_stalls_with_ram_to_spare_are_left_to_the_io_set_point(self) -> None:
+        # Seen on a 121 GiB host: 15% used, 100 GiB of page cache, builds saturating storage; the
+        # memory PSI rose with the I/O PSI and the guard cut a pinned 6 slots to 4.
+        state = resources.GovernorState(limit=6, floor=1, ceiling=8)
+        quiet_io = self.window(150, memory=0.15, mem_pressure=13.0, io_pressure=5.0)
+        self.assertEqual(resources.govern(state, quiet_io, target=0.8, now=150), (6, None))
+        busy = self.window(
+            150, memory=0.15, mem_pressure=13.0, io_pressure=40.0, active=6, saturated=True
+        )
+        self.assertEqual(
+            resources.govern(state, busy, target=0.8, now=150), (5, "io pressure 40%")
+        )
 
     def test_sustained_cpu_over_the_band_sheds_one_slot(self) -> None:
         state = resources.GovernorState(limit=12, floor=3, ceiling=18)
@@ -347,6 +377,47 @@ class GovernorTests(unittest.TestCase):
         self.assertEqual(resources.govern(state, busy, target=0.8, now=200)[0], 13)
         state.last_increase = 150
         self.assertEqual(resources.govern(state, busy, target=0.8, now=200)[0], 12)
+
+    def test_storage_stalls_shed_a_slot_and_block_growth(self) -> None:
+        def io_window(
+            io: float, *, active: int = 10, waiting: int = 8, until: int = 200
+        ) -> list[resources.Sample]:
+            return [
+                resources.Sample(
+                    **{
+                        **sample(
+                            float(t),
+                            cpu=0.3,
+                            saturated=active >= 10 and waiting > 0,
+                            active=active,
+                            waiting=waiting,
+                        ).__dict__,
+                        "io_pressure": io,
+                    }
+                )
+                for t in range(0, until + 1, 5)
+            ]
+
+        state = resources.GovernorState(limit=10, floor=3, ceiling=18)
+        # Idle CPUs would otherwise read as headroom; every task stalled on storage is not.
+        limit, reason = resources.govern(state, io_window(40.0), target=0.8, now=200)
+        self.assertEqual((limit, reason), (9, "io pressure 40%"))
+        state.last_decrease = 180
+        self.assertEqual(resources.govern(state, io_window(40.0), target=0.8, now=200)[0], 10)
+        # Another process's I/O while this pass's slots sit idle: shedding them frees nothing.
+        state = resources.GovernorState(limit=10, floor=3, ceiling=18)
+        idle = io_window(40.0, active=0, waiting=0)
+        self.assertEqual(resources.govern(state, idle, target=0.8, now=200), (10, None))
+        partly = io_window(40.0, active=6, waiting=0)
+        self.assertEqual(resources.govern(state, partly, target=0.8, now=200), (10, None))
+        # At or above the set point no slot is added, even with every slot busy and work waiting.
+        self.assertEqual(resources.govern(state, io_window(25.0), target=0.8, now=200), (9, "io pressure 25%"))
+        # Under it, the ordinary headroom rule applies, even while other work keeps it well above 0.
+        self.assertEqual(resources.govern(state, io_window(20.0), target=0.8, now=200)[0], 11)
+        self.assertEqual(resources.govern(state, io_window(2.0), target=0.8, now=200)[0], 11)
+        # Never below the floor.
+        floor = resources.GovernorState(limit=3, floor=3, ceiling=18)
+        self.assertEqual(resources.govern(floor, io_window(90.0), target=0.8, now=200)[0], 3)
 
     def test_headroom_respects_the_links_ceiling(self) -> None:
         def busy_window(network: float) -> list[resources.Sample]:
@@ -781,10 +852,13 @@ class ImprovementMetricTests(unittest.TestCase):
             write(1_000_000, 5_000_000)
             (proc / "stat").write_text("cpu  1 0 1 8 0 0 0 0\n")
             (proc / "meminfo").write_text("MemTotal: 1048576 kB\nMemAvailable: 524288 kB\n")
-            reader = resources.UsageReader(host(), proc=proc, sys_root=sys_root)
-            write(11_000_000, 50_000_000)
-            reader._net_time -= 2.0  # two seconds ago
-            rate = reader.network()
+            # A fixed clock: the previous sample is exactly two seconds old however long this
+            # test takes to run on a loaded host.
+            with mock.patch.object(resources.time, "monotonic", return_value=1000.0):
+                reader = resources.UsageReader(host(), proc=proc, sys_root=sys_root)
+                write(11_000_000, 50_000_000)
+                reader._net_time = 998.0  # two seconds ago
+                rate = reader.network()
         assert rate is not None
         self.assertAlmostEqual(rate, 5.0, places=1)
 

@@ -903,28 +903,72 @@ fn process_env_names(text: &str) -> Vec<String> {
     out
 }
 
-/// `KEY=VALUE` lines of an env file (comments, blank lines and surrounding quotes dropped).
+/// `KEY=VALUE` lines of an env file, read as Compose reads them (see [`env_line`]).
 fn read_env_file(path: &Path) -> Option<BTreeMap<String, String>> {
     let text = std::fs::read_to_string(path).ok()?;
-    let mut out = BTreeMap::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let line = line.strip_prefix("export ").unwrap_or(line);
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        let value = value.trim();
-        let value = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(value);
-        out.insert(key.trim().to_owned(), value.to_owned());
+    Some(
+        text.lines()
+            .filter_map(env_line)
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    )
+}
+
+/// One `KEY=VALUE` line of an env file, as Compose reads it. Blank lines and `#` comment lines
+/// give `None`, and an `export ` prefix is dropped. An unquoted value ends at a `#` that follows
+/// whitespace (`KEY=secret  # change me` is `secret`), so the comment never reaches a container or
+/// a login attempt; a `#` inside a word stays (`KEY=a#b`). A quoted value is what lies between its
+/// quotes, with `\"`, `\\` and `\n` unescaped inside double quotes, and anything after the closing
+/// quote is ignored. A quote that does not close on the line is read as an unquoted value.
+pub(super) fn env_line(line: &str) -> Option<(&str, String)> {
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('#') {
+        return None;
     }
-    Some(out)
+    let line = line.strip_prefix("export ").unwrap_or(line);
+    let (key, value) = line.split_once('=')?;
+    let key = key.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let value = value.trim_start();
+    let quoted = match value.chars().next() {
+        Some('\'') => value[1..]
+            .split_once('\'')
+            .map(|(inner, _)| inner.to_owned()),
+        Some('"') => double_quoted(&value[1..]),
+        _ => None,
+    };
+    let value = quoted.unwrap_or_else(|| {
+        let end = value
+            .char_indices()
+            .find(|&(at, c)| c == '#' && value[..at].ends_with([' ', '\t']))
+            .map_or(value.len(), |(at, _)| at);
+        value[..end].trim_end().to_owned()
+    });
+    Some((key, value))
+}
+
+/// The value of a double-quoted env entry whose opening quote was already consumed: the text up to
+/// the first unescaped `"`, or `None` when the quote does not close on the line.
+fn double_quoted(rest: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                'n' => out.push('\n'),
+                escaped @ ('"' | '\\') => out.push(escaped),
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            },
+            c => out.push(c),
+        }
+    }
+    None
 }
 
 /// Compose variable interpolation: `${VAR}`, `${VAR:-default}`, `${VAR-default}`, `$VAR`, `$$`.
@@ -1013,6 +1057,66 @@ fn set_default(env: &mut Vec<(String, String)>, key: &str, value: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_env_line_drops_an_inline_comment_as_compose_does() {
+        let value = |line: &str| env_line(line).map(|(key, value)| (key.to_owned(), value));
+        let entry = |key: &str, value: &str| Some((key.to_owned(), value.to_owned()));
+        assert_eq!(
+            value("MYSQL_PASSWORD=secret   # change me"),
+            entry("MYSQL_PASSWORD", "secret")
+        );
+        assert_eq!(
+            value("TOKEN=a\t# tab before the comment"),
+            entry("TOKEN", "a")
+        );
+        assert_eq!(value("export KEY = value"), entry("KEY", "value"));
+        // A `#` inside a word, or opening the value, is part of it.
+        assert_eq!(value("PASSWORD=pa#ss"), entry("PASSWORD", "pa#ss"));
+        assert_eq!(value("COLOR=#ff0000"), entry("COLOR", "#ff0000"));
+        // Quotes: their content, whatever follows the closing quote ignored.
+        assert_eq!(value("A=\"x # y\" # comment"), entry("A", "x # y"));
+        assert_eq!(
+            value("B='single # quoted'  # comment"),
+            entry("B", "single # quoted")
+        );
+        assert_eq!(value("C=\"say \\\"hi\\\"\\n\""), entry("C", "say \"hi\"\n"));
+        assert_eq!(value("D=\"open # rest"), entry("D", "\"open"));
+        assert_eq!(value("E="), entry("E", ""));
+        for skipped in ["", "   ", "# KEY=value", "=value", "no equals sign"] {
+            assert_eq!(value(skipped), None, "{skipped:?}");
+        }
+    }
+
+    #[test]
+    fn a_commented_env_file_value_reaches_the_database_without_its_comment() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "docker-compose.yml",
+            "services:\n  app:\n    build: .\n    env_file:\n      - ./vars.env\n  db:\n    image: mysql:8\n    env_file:\n      - ./vars.env\n",
+        );
+        write(
+            root,
+            "vars.env.example",
+            "MYSQL_ROOT_PASSWORD=rootpw   # change before deploying\nMYSQL_DATABASE=\"shop\" # schema\n",
+        );
+        let plan = plan(root, root, false);
+        let db = &plan.sql[0];
+        for (key, expected) in [
+            ("MYSQL_ROOT_PASSWORD", "rootpw"),
+            ("MYSQL_DATABASE", "shop"),
+        ] {
+            assert!(
+                db.container_env
+                    .iter()
+                    .any(|(k, v)| k == key && v == expected),
+                "{key} in {:?}",
+                db.container_env
+            );
+        }
+    }
 
     #[test]
     fn postgres_data_dir_follows_the_image_major() {

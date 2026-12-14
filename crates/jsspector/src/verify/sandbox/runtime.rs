@@ -13,6 +13,16 @@ pub(super) fn stop_local_process(child: &mut Child) {
     // Also kill the direct child for non-Unix hosts and as a backstop if the group signal failed.
     let _ = child.kill();
     let _ = child.wait();
+    // A killed member the launcher had already orphaned is reaped by its new parent, not here, and
+    // stays visible (holding its port) until then. Return only once the whole group is gone, so
+    // the next launch never meets the previous one's server still listening.
+    #[cfg(unix)]
+    for _ in 0..250 {
+        if !local_process_group_running(child.id()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
 }
 
 #[cfg(unix)]
@@ -448,16 +458,11 @@ pub(super) fn template_login_passwords(root: &std::path::Path) -> Vec<String> {
             let Ok(template) = std::fs::read_to_string(path) else {
                 continue;
             };
-            for line in template.lines() {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') {
-                    continue;
-                }
-                let line = line.strip_prefix("export ").unwrap_or(line);
-                let Some((name, value)) = line.split_once('=') else {
-                    continue;
-                };
-                let name = name.trim().to_ascii_uppercase();
+            for (name, value) in template
+                .lines()
+                .filter_map(crate::verify::services::env_line)
+            {
+                let name = name.to_ascii_uppercase();
                 let login_password = name == "PASSWORD"
                     || name.strip_suffix("_PASSWORD").is_some_and(|prefix| {
                         LOGIN_PREFIXES
@@ -471,7 +476,7 @@ pub(super) fn template_login_passwords(root: &std::path::Path) -> Vec<String> {
                 {
                     continue;
                 }
-                let value = value.trim().trim_matches(['\'', '"']);
+                let value = value.as_str();
                 if value.is_empty()
                     || value.len() > 128
                     || value
@@ -3449,7 +3454,13 @@ pub(super) fn required_env(log: &str) -> Vec<RequiredEnv> {
         "is undefined",
         "not set",
     ];
-    const BEFORE: [&str; 3] = ["environment variable", "env var", "missing"];
+    const BEFORE: [&str; 5] = [
+        "environment variable",
+        "env var",
+        "missing",
+        "required env",
+        "missing env",
+    ];
     let variable = |word: &str| {
         word.len() <= 64
             && word.contains('_')
@@ -3524,11 +3535,100 @@ pub(super) fn typed_env_value(name: &str) -> Option<(String, bool)> {
             Some((format!("/jss-env/{}", name.to_ascii_lowercase()), true))
         }
         "URL" | "URI" => Some(("http://jss-filler.test/".to_owned(), false)),
+        // A feature switch keeps the feature its deployment runs with.
+        "ENABLED" | "ENABLE" => Some(("true".to_owned(), false)),
+        "DISABLED" | "DISABLE" => Some(("false".to_owned(), false)),
+        // A duration, rate or bound: a positive integer that parses as any of them and never
+        // throttles a handful of verification requests.
+        "MS" | "MILLIS" | "SEC" | "SECS" | "SECOND" | "SECONDS" | "MINUTE" | "MINUTES" | "HOUR"
+        | "HOURS" | "DAY" | "DAYS" | "TTL" | "TIMEOUT" | "LIMIT" | "MAX" | "MIN" | "COUNT"
+        | "SIZE" | "WINDOW" | "INTERVAL" | "RETRIES" | "ATTEMPTS" | "CONCURRENCY" | "WORKERS"
+        | "THRESHOLD" => Some(("1000".to_owned(), false)),
         "SECRET" | "SECRETS" | "KEY" | "KEYS" | "TOKEN" | "PASSWORD" | "PASS" | "PASSPHRASE"
         | "SALT" | "SEED" | "NONCE" | "PEPPER" | "SIGNATURE" | "CREDENTIAL" | "CREDENTIALS"
         | "PRIVATEKEY" | "SIGNINGKEY" => Some((STRONG_FILLER_SECRET.to_owned(), false)),
         _ => None,
     }
+}
+
+/// Every variable an app's own environment helper reads, once its startup error demanded one of
+/// them: `getBooleanEnv('API_RATE_LIMIT_ENABLED')`, `getIntegerEnv('API_RATE_LIMIT_WINDOW_MS')`. A
+/// config module that validates its variables one by one throws on the first missing one, and
+/// filling only that one costs a restart per variable, more than the retry budget. So when a file
+/// in the crash stack reads variables through a call whose callee says `env` and the error named
+/// one of those literals, all of that file's literals are filled at once, each with the value its
+/// name's kind asks for.
+pub(super) fn helper_env(log: &str, root: &std::path::Path) -> Vec<RequiredEnv> {
+    let demanded = required_env(log);
+    if demanded.is_empty() {
+        return Vec::new();
+    }
+    let mut out: Vec<RequiredEnv> = Vec::new();
+    for rel in stack_app_files(log, root) {
+        let path = root.join(&rel);
+        if !std::fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= 512 * 1024) {
+            continue;
+        }
+        let Ok(src) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let names = env_helper_names(&src);
+        if !demanded.iter().any(|wanted| names.contains(&wanted.name)) {
+            continue;
+        }
+        for name in names {
+            if out.iter().all(|existing| existing.name != name) {
+                let (value, directory) =
+                    typed_env_value(&name).unwrap_or_else(|| ("jsspector".to_owned(), false));
+                out.push(RequiredEnv {
+                    name,
+                    value,
+                    directory,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// The `UPPER_SNAKE` string literals passed first to a call whose callee name contains `env`
+/// (`requireEnv('A_B')`, `getIntegerEnv("X_MS", ..)`, `env('C_D')`), in source order.
+pub(super) fn env_helper_names(src: &str) -> Vec<String> {
+    let bytes = src.as_bytes();
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
+    let mut out: Vec<String> = Vec::new();
+    for (open, _) in src.match_indices('(') {
+        let mut start = open;
+        while start > 0 && bytes.get(start - 1).copied().is_some_and(ident) {
+            start -= 1;
+        }
+        let Some(callee) = src.get(start..open) else {
+            continue;
+        };
+        if !callee.to_ascii_lowercase().contains("env") {
+            continue;
+        }
+        let rest = src[open + 1..].trim_start();
+        let Some(quote @ ('\'' | '"' | '`')) = rest.chars().next() else {
+            continue;
+        };
+        let Some(end) = rest[1..].find(quote) else {
+            continue;
+        };
+        let name = &rest[1..=end];
+        let variable = name.len() <= 64
+            && name.contains('_')
+            && name.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            && !name.starts_with("NODE_")
+            && !name.starts_with("NPM_");
+        if variable && out.iter().all(|existing| existing != name) {
+            out.push(name.to_owned());
+        }
+    }
+    out
 }
 
 /// Credential/resource variables read by the app file at the top of a startup crash stack.
@@ -5836,6 +5936,28 @@ pub(super) fn driver_content_type(stderr: &str) -> Option<String> {
     })
 }
 
+/// A text field of the driver's metadata line (`location`, `allowCredentials`,
+/// `contentDisposition`), when the response carried it.
+pub(super) fn driver_header(stderr: &str, field: &str) -> Option<String> {
+    stderr.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("__JSS_META__")?;
+        let value = serde_json::from_str::<serde_json::Value>(rest).ok()?;
+        value
+            .get(field)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    })
+}
+
+/// How many milliseconds the app took to answer, from the driver's metadata line.
+pub(super) fn driver_elapsed_ms(stderr: &str) -> Option<u64> {
+    stderr.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("__JSS_META__")?;
+        let value = serde_json::from_str::<serde_json::Value>(rest).ok()?;
+        value.get("elapsedMs").and_then(serde_json::Value::as_u64)
+    })
+}
+
 /// Whether a `Content-Type` is one a browser renders as an HTML page.
 pub(super) fn is_html_content_type(kind: &str) -> bool {
     let essence = kind.split(';').next().unwrap_or_default().trim();
@@ -5953,6 +6075,47 @@ pub(super) fn request_spec(attempt: &Attempt, port: u16, forward: bool, tls: boo
         attempt.verb,
         esc(&attempt.target)
     )
+}
+
+/// `spec` (a [`request_spec`]) sent from `vantage`: a remote client reaching a non-loopback address
+/// of this host with a local `Host`, a rebound page's foreign `Host`, or a cross-origin page's
+/// foreign `Origin`. A header the attempt set itself under the same name is replaced.
+pub(super) fn with_vantage(spec: &str, vantage: super::Vantage, port: u16) -> String {
+    let (remote, name, value) = match vantage {
+        super::Vantage::Local => return spec.to_owned(),
+        super::Vantage::Remote => (true, "Host", format!("localhost:{port}")),
+        super::Vantage::Rebinding => (false, "Host", format!("{}:{port}", super::FOREIGN_HOST)),
+        super::Vantage::CrossOrigin => (false, "Origin", format!("http://{}", super::FOREIGN_HOST)),
+    };
+    let Ok(mut value_json) = serde_json::from_str::<serde_json::Value>(spec) else {
+        return spec.to_owned();
+    };
+    if let Some(headers) = value_json
+        .get_mut("headers")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        headers.retain(|key, _| !key.eq_ignore_ascii_case(name));
+        headers.insert(name.to_owned(), serde_json::Value::String(value));
+    }
+    if remote && let Some(object) = value_json.as_object_mut() {
+        object.insert("remote".to_owned(), serde_json::Value::Bool(true));
+    }
+    value_json.to_string()
+}
+
+/// Whether the response the driver reported (its `__JSS_META__` line) lets a page of `origin`
+/// read it: its `Access-Control-Allow-Origin` is `*` or that origin.
+pub(super) fn grants_origin(stderr: &str, origin: &str) -> bool {
+    stderr
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("__JSS_META__"))
+        .filter_map(|rest| serde_json::from_str::<serde_json::Value>(rest).ok())
+        .find_map(|meta| {
+            meta.get("allowOrigin")
+                .and_then(serde_json::Value::as_str)
+                .map(|allowed| allowed.trim() == "*" || allowed.trim() == origin)
+        })
+        .unwrap_or(false)
 }
 
 pub(super) fn binary_request_spec(
@@ -6086,25 +6249,37 @@ pub(super) fn esc(text: &str) -> String {
 /// words, not names a handler echoes.
 pub(super) const MIN_ECHOED_TAIL: usize = 5;
 
-/// Removes a request's own path and raw value from a response body, so the read oracle compares
-/// the *structure* of two responses (a file-found page versus a not-found page) rather than the
-/// requested identifier a not-found page reflects back. The request target and the decoded
-/// traversal value are stripped, since a handler may echo either form — and so is every tail of the
-/// value that starts after a path separator, because a handler that confines the path (a base
-/// name, a join under its own directory) still names the file it failed to open, and that error
-/// message carries the tail of the climb it kept. Left in, the planted file's name would make a
-/// confined handler's three answers differ, which the oracle would read as a file found.
-pub(super) fn strip_request_echo(body: &str, target: &str, value: &str) -> String {
+/// Removes the requests' own paths and raw values from a response body, so the read oracle compares
+/// the *structure* of the responses (a file-found page versus a not-found page) rather than the
+/// requested identifier a not-found page reflects back. Each request's target and decoded traversal
+/// value are stripped, since a handler may echo either form — and so is every tail of a value that
+/// starts after a path separator, because a handler that confines the path (a base name, a join
+/// under its own directory) still names the file it failed to open, and that error message carries
+/// the tail of the climb it kept. Left in, the planted file's name would make a confined handler's
+/// three answers differ, which the oracle would read as a file found.
+///
+/// Every response loses the echoes of all the requests it is compared with, longest first, not
+/// only its own: a tail one request names may be ordinary text of the page every request gets.
+/// `shadow` from `../etc/shadow` is also the CSS of `box-shadow`; stripped from that request's
+/// answer only, it made a confined server's one not-found page differ from itself, which the
+/// oracle took for the file found.
+pub(super) fn strip_request_echoes(body: &str, requests: &[(&str, &str)]) -> String {
+    let mut needles: Vec<&str> = requests
+        .iter()
+        .flat_map(|(target, value)| {
+            let tails = value
+                .match_indices('/')
+                .map(|(at, _)| &value[at + 1..])
+                .filter(|tail| tail.len() >= MIN_ECHOED_TAIL);
+            [*target, *value].into_iter().chain(tails)
+        })
+        .filter(|needle| !needle.is_empty())
+        .collect();
+    needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
+    needles.dedup();
     let mut out = body.to_owned();
-    // The longest tail first, so a shorter one does not leave the rest of a longer one behind.
-    let tails = value
-        .match_indices('/')
-        .map(|(at, _)| &value[at + 1..])
-        .filter(|tail| tail.len() >= MIN_ECHOED_TAIL);
-    for needle in [target, value].into_iter().chain(tails) {
-        if !needle.is_empty() {
-            out = out.replace(needle, "");
-        }
+    for needle in needles {
+        out = out.replace(needle, "");
     }
     out
 }
@@ -6744,7 +6919,12 @@ try {
     if (k !== 'default') consider(mod[k]);
   }
 } catch (e) {
-  console.error('[express-host] load error: ' + (e && e.message));
+  console.error('[express-host] load error: ' + (e && (e.stack || e.message) || e));
+  // A module that does not load serves nothing. Exit, so the launch fails with this error,
+  // rather than listening and answering every request with an error status that a fix proof
+  // would read as a blocked exploit.
+  await new Promise((resolve) => process.stderr.write('', resolve));
+  process.exit(1);
 }
 
 await initializeLocalDatabase(target, 'express-host');
@@ -6989,7 +7169,12 @@ try {
     else if (typeof def.handler === 'function') handler = def.handler;
   }
 } catch (e) {
-  console.error('[route-host] load error: ' + (e && e.message));
+  console.error('[route-host] load error: ' + (e && (e.stack || e.message) || e));
+  // A module that does not load serves nothing. Exit, so the launch fails with this error,
+  // rather than listening and answering every request with an error status that a fix proof
+  // would read as a blocked exploit.
+  await new Promise((resolve) => process.stderr.write('', resolve));
+  process.exit(1);
 }
 if (!handler) console.error('[route-host] no handler export found');
 
@@ -7647,6 +7832,11 @@ try {
   }
 } catch (e) {
   console.error('[worker-host] load error: ' + (e && (e.stack || e.message) || e));
+  // A module that does not load serves nothing. Exit, so the launch fails with this error,
+  // rather than listening and answering every request with an error status that a fix proof
+  // would read as a blocked exploit.
+  await new Promise((resolve) => process.stderr.write('', resolve));
+  process.exit(1);
 }
 
 // An Express-like response surface over a Node `ServerResponse`, so a Vercel Node function's
@@ -7798,7 +7988,13 @@ const spec = JSON.parse(process.argv[2]);
 // tried as a fallback so the request lands whichever the app speaks. For HTTPS the client does not
 // verify the app's self-signed certificate — this is the verifier's own test client reaching the
 // app under test, not a relaxation of any security control the app enforces.
-const hosts = ['127.0.0.1','::1'];
+// A remote-client control (`spec.remote`) reaches the app through this host's own non-loopback
+// addresses instead, as a client on another machine would: an app bound to loopback refuses it,
+// and the app sees a non-loopback peer.
+const remote = [];
+if(spec.remote){for(const list of Object.values(require('os').networkInterfaces())){for(const a of list||[]){if(!a.internal&&(a.family==='IPv4'||a.family===4)){remote.push(a.address);}}}}
+if(spec.remote&&!remote.length){console.error('no non-loopback address reaches the app');process.exit(0);}
+const hosts = spec.remote ? remote : ['127.0.0.1','::1'];
 const mods = spec.tls ? [['https',https],['http',http]] : [['http',http],['https',https]];
 const combos = [];
 for(const m of mods){for(const h of hosts){combos.push([m[0],m[1],h]);}}
@@ -7812,13 +8008,16 @@ function attempt(){
   // behavior instead of racing the driver timeout at the same deadline.
   const options = {host,port:spec.port,method:spec.method,path:spec.path,headers:spec.headers,timeout:15000};
   if(name==='https'){options.rejectUnauthorized=false;}
+  const started = Date.now();
   let sent = false;
   const done = (data)=>{if(sent){return;} sent=true; try{process.stdout.write(data,()=>process.exit(0));}catch(e){process.exit(0);}};
   const req = mod.request(options,(res)=>{
     // Emit the response status and any Set-Cookie on stderr, tagged, so the verifier can detect an
     // authentication challenge and capture a session the app's own login issued. stdout stays the
     // response body, unchanged, so body-based comparisons are unaffected.
-    try{process.stderr.write('__JSS_META__'+JSON.stringify({status:res.statusCode||0,setCookie:res.headers['set-cookie']||null,contentType:res.headers['content-type']||null})+'\n');}catch(e){}
+    // It also carries what a redirect, a cross-origin grant or a download decision reads from the
+    // headers, and how long the app took to answer (a blocked event loop answers late).
+    try{process.stderr.write('__JSS_META__'+JSON.stringify({status:res.statusCode||0,setCookie:res.headers['set-cookie']||null,contentType:res.headers['content-type']||null,allowOrigin:res.headers['access-control-allow-origin']||null,allowCredentials:res.headers['access-control-allow-credentials']||null,location:res.headers['location']||null,contentDisposition:res.headers['content-disposition']||null,elapsedMs:Date.now()-started})+'\n');}catch(e){}
     let data='';
     // Cap how much is kept (a large body is only compared, never parsed), but still emit what was
     // collected: dropping it entirely would make a large success response read as empty and hide,

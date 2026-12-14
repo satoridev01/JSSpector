@@ -1006,9 +1006,26 @@ fn jumps_and_conditional_expressions_join_their_paths() {
 
 #[test]
 fn a_parameter_never_borrows_a_named_regex() {
-    // `re` is the caller's regex, not the file's `const re`; a `let` reassigned is neither.
-    assert_eq!(route("function safe(s) { const re = /^[a-z]+$/; return re.test(s); }\nfunction pick(s, re) { const m = s.match(re); return m && m[0]; }\napp.get('/a', (req, res) => { exec('x ' + pick(req.query.s, new RegExp(req.query.r))); });").len(), 1);
-    assert_eq!(route("app.get('/b', (req, res) => { let re = /^[a-z]+$/; re = new RegExp(req.query.r); const m = req.query.s.match(re); exec('x ' + m[0]); });").len(), 1);
+    // `re` is the caller's regex, not the file's `const re`; a `let` reassigned is neither. (The
+    // request-built `RegExp` is a ReDoS finding of its own.)
+    let commands = |findings: Vec<(VulnClass, Severity)>| {
+        findings
+            .into_iter()
+            .filter(|(class, _)| *class == VulnClass::CommandInjection)
+            .count()
+    };
+    assert_eq!(
+        commands(route(
+            "function safe(s) { const re = /^[a-z]+$/; return re.test(s); }\nfunction pick(s, re) { const m = s.match(re); return m && m[0]; }\napp.get('/a', (req, res) => { exec('x ' + pick(req.query.s, new RegExp(req.query.r))); });"
+        )),
+        1
+    );
+    assert_eq!(
+        commands(route(
+            "app.get('/b', (req, res) => { let re = /^[a-z]+$/; re = new RegExp(req.query.r); const m = req.query.s.match(re); exec('x ' + m[0]); });"
+        )),
+        1
+    );
 }
 
 #[test]
@@ -3170,4 +3187,559 @@ fn deep_nesting_is_capped_not_overflowed() {
             .unwrap();
         assert!(truncated);
     }
+}
+
+/// The XXE findings of `src`: (severity, sink api).
+fn xxe(src: &str) -> Vec<(Severity, String)> {
+    scan(src)
+        .into_iter()
+        .filter(|(class, ..)| *class == VulnClass::Xxe)
+        .map(|(_, severity, api, _)| (severity, api))
+        .collect()
+}
+
+#[test]
+fn xml_parsed_with_entity_substitution_is_xxe() {
+    let found = xxe(r"
+        const libxmljs = require('libxmljs2');
+        app.post('/import', (req, res) => {
+            const doc = libxmljs.parseXml(req.body, { noent: true });
+            res.send(doc.root().text());
+        });
+        app.get('/render', (req, res) => {
+            res.send(libxmljs.parseXmlString(req.query.doc, { noent: true, nonet: true }).toString());
+        });
+    ");
+    assert_eq!(
+        found,
+        vec![
+            (Severity::High, "libxmljs.parseXml".to_owned()),
+            (Severity::High, "libxmljs.parseXmlString".to_owned()),
+        ]
+    );
+    // The original binding, imported as an ES module.
+    let found = xxe(r"
+        import { parseXml } from 'libxmljs';
+        app.post('/x', (req, res) => { parseXml(req.body.xml, { noent: 1 }); res.end(); });
+    ");
+    assert_eq!(
+        found,
+        vec![(Severity::High, "libxmljs.parseXml".to_owned())]
+    );
+}
+
+#[test]
+fn xml_that_cannot_resolve_external_entities_is_no_xxe() {
+    // libxml2 leaves external entities unresolved unless asked to substitute them.
+    assert!(xxe(r"
+        const libxmljs = require('libxmljs2');
+        app.post('/a', (req, res) => { libxmljs.parseXml(req.body); res.end(); });
+        app.post('/b', (req, res) => { libxmljs.parseXml(req.body, { noent: false }); res.end(); });
+        app.post('/c', (req, res) => { libxmljs.parseXmlString(req.body, { nonet: true }); res.end(); });
+    ")
+    .is_empty());
+    // Parsers that never resolve external entities.
+    assert!(
+        xxe(r"
+        const xml2js = require('xml2js');
+        const { XMLParser } = require('fast-xml-parser');
+        const { DOMParser } = require('@xmldom/xmldom');
+        app.post('/d', (req, res) => {
+            xml2js.parseString(req.body, () => {});
+            new XMLParser().parse(req.body);
+            new DOMParser().parseFromString(req.body, 'text/xml');
+            res.end();
+        });
+    ")
+        .is_empty()
+    );
+    // A fixed document is not the attacker's.
+    assert!(
+        xxe(r"
+        const libxmljs = require('libxmljs2');
+        app.get('/e', (req, res) => { libxmljs.parseXml('<a/>', { noent: true }); res.end(); });
+    ")
+        .is_empty()
+    );
+}
+
+#[test]
+fn a_rejected_document_type_declaration_clears_xxe() {
+    assert!(
+        xxe(r"
+        const libxmljs = require('libxmljs2');
+        app.post('/a', (req, res) => {
+            if (/<!DOCTYPE/i.test(req.body)) return res.status(400).end();
+            libxmljs.parseXml(req.body, { noent: true });
+            res.end();
+        });
+        app.post('/b', (req, res) => {
+            if (req.body.includes('<!ENTITY')) return res.status(400).end();
+            libxmljs.parseXml(req.body, { noent: true });
+            res.end();
+        });
+    ")
+        .is_empty()
+    );
+    // A check of the whole body says nothing of a field inside it.
+    assert_eq!(
+        xxe(r"
+        const libxmljs = require('libxmljs2');
+        app.post('/m', (req, res) => {
+            if (/<!DOCTYPE/.test(req.body)) return res.status(400).end();
+            libxmljs.parseXml(req.body.xml, { noent: true });
+            res.end();
+        });
+    ")
+        .len(),
+        1
+    );
+    // A check for something else leaves it.
+    assert_eq!(
+        xxe(r"
+        const libxmljs = require('libxmljs2');
+        app.post('/c', (req, res) => {
+            if (req.body.includes('..')) return res.status(400).end();
+            libxmljs.parseXml(req.body, { noent: true });
+            res.end();
+        });
+    ")
+        .len(),
+        1
+    );
+}
+
+/// The findings of `class` in `src`: (severity, sink api).
+fn of_class(src: &str, class: VulnClass) -> Vec<(Severity, String)> {
+    scan(src)
+        .into_iter()
+        .filter(|(c, ..)| *c == class)
+        .map(|(_, severity, api, _)| (severity, api))
+        .collect()
+}
+
+#[test]
+fn a_redirect_to_a_target_the_request_starts_is_an_open_redirect() {
+    let found = of_class(
+        r"
+        app.get('/login/done', (req, res) => { res.redirect(req.query.next); });
+        app.get('/go', (req, res) => { res.redirect(302, req.query.url); });
+        app.get('/to', (req, res) => { res.setHeader('Location', req.query.to); res.end(); });
+        app.get('/raw', (req, res) => { res.writeHead(302, { Location: req.query.to }); res.end(); });
+        app.get('/local', (req, res) => {
+            const next = req.query.next;
+            if (!next.startsWith('/')) return res.sendStatus(400);
+            res.redirect(next);
+        });
+    ",
+        VulnClass::OpenRedirect,
+    );
+    assert_eq!(
+        found,
+        vec![
+            (Severity::Medium, "res.redirect".to_owned()),
+            (Severity::Medium, "res.redirect".to_owned()),
+            (Severity::Medium, "res.setHeader".to_owned()),
+            (Severity::Medium, "res.writeHead".to_owned()),
+            (Severity::Medium, "res.redirect".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_redirect_that_stays_on_the_app_or_a_fixed_origin_is_not_open() {
+    let found = of_class(
+        r"
+        app.get('/a', (req, res) => { res.redirect('/login?next=' + req.query.next); });
+        app.get('/b', (req, res) => {
+            const next = req.query.next;
+            if (!next.startsWith('https://app.example.com/')) return res.sendStatus(400);
+            res.redirect(next);
+        });
+        app.get('/c', (req, res) => { res.setHeader('Content-Type', req.query.type); res.end(); });
+        app.get('/d', (req, res) => { res.redirect(`/users/${req.params.id}`); });
+    ",
+        VulnClass::OpenRedirect,
+    );
+    assert_eq!(found, vec![]);
+}
+
+#[test]
+fn request_text_compiled_as_a_template_is_template_injection() {
+    let found = of_class(
+        r"
+        const ejs = require('ejs');
+        const pug = require('pug');
+        const nunjucks = require('nunjucks');
+        const _ = require('lodash');
+        const Handlebars = require('handlebars');
+        app.post('/preview', (req, res) => { res.send(ejs.render(req.body.template, { user: 'a' })); });
+        app.post('/pug', (req, res) => { res.send(pug.render(req.body.source)); });
+        app.get('/greet', (req, res) => { res.send(nunjucks.renderString('Hello ' + req.query.name)); });
+        app.post('/mail', (req, res) => { res.send(_.template(req.body.text)({})); });
+        app.post('/hbs', (req, res) => { res.send(Handlebars.compile(req.body.t)({})); });
+    ",
+        VulnClass::TemplateInjection,
+    );
+    assert_eq!(
+        found,
+        vec![
+            (Severity::Critical, "ejs.render".to_owned()),
+            (Severity::Critical, "pug.render".to_owned()),
+            (Severity::Critical, "nunjucks.renderString".to_owned()),
+            (Severity::Critical, "lodash.template".to_owned()),
+            (Severity::High, "handlebars.compile".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn request_data_passed_as_template_values_is_no_template_injection() {
+    let found = of_class(
+        r"
+        const ejs = require('ejs');
+        const nunjucks = require('nunjucks');
+        app.get('/a', (req, res) => { res.send(ejs.render('<p><%= name %></p>', { name: req.query.name })); });
+        app.get('/b', (req, res) => { res.send(nunjucks.renderString('Hello {{ n }}', { n: req.query.n })); });
+        app.get('/c', (req, res) => { res.render('profile', { title: req.query.title }); });
+    ",
+        VulnClass::TemplateInjection,
+    );
+    assert_eq!(found, vec![]);
+}
+
+#[test]
+fn the_whole_query_as_render_locals_lets_the_client_set_ejs_options() {
+    let found = of_class(
+        r"
+        const ejs = require('ejs');
+        app.get('/a', (req, res) => { res.render('index', req.query); });
+        app.get('/b', (req, res) => { const opts = req.query; res.render('index', opts); });
+        app.get('/c', (req, res) => { res.render('index', { ...req.query, user: req.user }); });
+        app.post('/d', (req, res) => { const { body } = req; res.render('index', body); });
+        app.get('/e', (req, res) => { res.render('index', { q: req.query.q }); });
+    ",
+        VulnClass::TemplateInjection,
+    );
+    assert_eq!(
+        found,
+        vec![
+            (Severity::Critical, "res.render".to_owned()),
+            (Severity::Critical, "res.render".to_owned()),
+            (Severity::Critical, "res.render".to_owned()),
+            (Severity::Critical, "res.render".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_pattern_built_from_request_text_is_redos_unless_escaped() {
+    let found = of_class(
+        r"
+        const escapeStringRegexp = require('escape-string-regexp');
+        const _ = require('lodash');
+        app.get('/search', (req, res) => {
+            const re = new RegExp(req.query.q, 'i');
+            res.json(items.filter((i) => re.test(i.name)));
+        });
+        app.get('/filter', (req, res) => { res.json(names.filter((n) => RegExp(req.query.p).test(n))); });
+        app.get('/safe1', (req, res) => { res.json(items.filter((i) => new RegExp(escapeStringRegexp(req.query.q)).test(i))); });
+        app.get('/safe2', (req, res) => { res.json(items.filter((i) => new RegExp(_.escapeRegExp(req.query.q)).test(i))); });
+        app.get('/safe3', (req, res) => {
+            if (!/^[a-z0-9 ]+$/i.test(req.query.q)) return res.sendStatus(400);
+            res.json(items.filter((i) => new RegExp(req.query.q).test(i)));
+        });
+    ",
+        VulnClass::Redos,
+    );
+    assert_eq!(
+        found,
+        vec![
+            (Severity::High, "RegExp".to_owned()),
+            (Severity::High, "RegExp".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_method_the_request_names_is_unsafe_reflection() {
+    let found = of_class(
+        r"
+        const cp = require('child_process');
+        const handlers = { list() { return []; }, create(b) { return b; } };
+        app.post('/rpc', (req, res) => { res.json(handlers[req.body.method](req.body.params)); });
+        app.get('/admin/:op', (req, res) => { cp[req.params.op](req.query.cmd); res.end(); });
+        app.post('/deep', (req, res) => { res.json(api[req.body.a][req.body.b](req.body.c)); });
+    ",
+        VulnClass::UnsafeReflection,
+    );
+    assert_eq!(
+        found,
+        vec![
+            (Severity::Medium, "handlers[key]()".to_owned()),
+            (Severity::Critical, "cp[key]()".to_owned()),
+            (Severity::High, "api[key][key]()".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_method_name_checked_against_the_object_s_own_keys_or_a_list_is_safe() {
+    let found = of_class(
+        r"
+        const handlers = { list() { return []; }, create(b) { return b; } };
+        const ACTIONS = ['list', 'create'];
+        app.post('/a', (req, res) => {
+            if (!Object.hasOwn(handlers, req.body.method)) return res.sendStatus(404);
+            res.json(handlers[req.body.method](req.body.params));
+        });
+        app.post('/b', (req, res) => {
+            const m = req.body.method;
+            if (!handlers.hasOwnProperty(m)) return res.sendStatus(404);
+            res.json(handlers[m]());
+        });
+        app.post('/c', (req, res) => {
+            const m = req.body.method;
+            if (!ACTIONS.includes(m)) return res.sendStatus(404);
+            res.json(handlers[m]());
+        });
+        app.post('/d', (req, res) => { res.json(handlers['list']()); });
+    ",
+        VulnClass::UnsafeReflection,
+    );
+    assert_eq!(found, vec![]);
+}
+
+#[test]
+fn a_method_name_checked_with_in_still_reaches_the_prototype() {
+    let found = of_class(
+        r"
+        const handlers = { list() { return []; } };
+        app.post('/rpc', (req, res) => {
+            const m = req.body.method;
+            if (!(m in handlers)) return res.sendStatus(404);
+            res.json(handlers[m]());
+        });
+    ",
+        VulnClass::UnsafeReflection,
+    );
+    assert_eq!(
+        found,
+        vec![(Severity::Medium, "handlers[key]()".to_owned())]
+    );
+}
+
+#[test]
+fn cors_that_grants_every_origin_with_credentials_is_cross_origin_access() {
+    let found = of_class(
+        r"
+        const cors = require('cors');
+        const koaCors = require('@koa/cors');
+        app.use(cors({ origin: true, credentials: true }));
+        app.use(cors({ origin: (origin, cb) => cb(null, true), credentials: true }));
+        koa.use(koaCors({ credentials: true }));
+        app.use((req, res, next) => {
+            res.setHeader('Access-Control-Allow-Origin', req.headers.origin);
+            res.setHeader('Access-Control-Allow-Credentials', 'true');
+            next();
+        });
+    ",
+        VulnClass::CrossOriginAccess,
+    );
+    assert_eq!(
+        found,
+        vec![
+            (Severity::High, "cors()".to_owned()),
+            (Severity::High, "cors()".to_owned()),
+            (Severity::High, "koa-cors()".to_owned()),
+            (Severity::High, "res.setHeader".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn cors_with_an_allowlist_or_without_credentials_is_not_flagged() {
+    let found = of_class(
+        r"
+        const cors = require('cors');
+        const ALLOWED = ['https://app.example.com'];
+        app.use(cors({ origin: true }));
+        app.use(cors({ origin: 'https://app.example.com', credentials: true }));
+        app.use(cors({ origin: ['https://a.example.com', 'https://b.example.com'], credentials: true }));
+        app.use(cors({ origin: (o, cb) => cb(null, ALLOWED.includes(o)), credentials: true }));
+        app.use(cors({ origin: '*', credentials: true }));
+        app.use((req, res, next) => {
+            const origin = req.headers.origin;
+            if (ALLOWED.includes(origin)) res.setHeader('Access-Control-Allow-Origin', origin);
+            next();
+        });
+    ",
+        VulnClass::CrossOriginAccess,
+    );
+    assert_eq!(found, vec![]);
+}
+
+#[test]
+fn a_whole_request_object_written_into_a_model_is_mass_assignment() {
+    let found = of_class(
+        r"
+        app.post('/users', async (req, res) => { res.json(await User.create(req.body)); });
+        app.put('/users/:id', async (req, res) => { await User.update(req.body, { where: { id: req.params.id } }); res.end(); });
+        app.patch('/me', async (req, res) => { const user = await User.findByPk(req.user.id); await user.update({ ...req.body }); res.json(user); });
+        app.put('/docs/:id', async (req, res) => { res.json(await Doc.findByIdAndUpdate(req.params.id, req.body)); });
+        app.post('/p', async (req, res) => { res.json(await prisma.user.create({ data: req.body })); });
+        app.post('/search', async (req, res) => { res.json(await prisma.user.findMany({ where: req.body })); });
+    ",
+        VulnClass::MassAssignment,
+    );
+    assert_eq!(
+        found,
+        vec![
+            (Severity::High, "User.create".to_owned()),
+            (Severity::High, "User.update".to_owned()),
+            (Severity::High, "user.update".to_owned()),
+            (Severity::High, "Doc.findByIdAndUpdate".to_owned()),
+            (Severity::High, ".create".to_owned()),
+            (Severity::High, ".findMany".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn named_fields_or_a_validated_copy_written_into_a_model_are_not_mass_assignment() {
+    let found = of_class(
+        r"
+        app.post('/a', async (req, res) => { const { name, email } = req.body; res.json(await User.create({ name, email })); });
+        app.post('/b', async (req, res) => { res.json(await User.create({ name: req.body.name })); });
+        app.post('/c', async (req, res) => { const data = schema.parse(req.body); res.json(await User.create(data)); });
+        app.post('/d', async (req, res) => { res.json(await User.create(_.pick(req.body, ['name']))); });
+    ",
+        VulnClass::MassAssignment,
+    );
+    assert_eq!(found, vec![]);
+}
+
+#[test]
+fn an_upload_stored_under_the_client_s_name_is_unrestricted() {
+    let found = of_class(
+        r"
+        const multer = require('multer');
+        const path = require('path');
+        const storage = multer.diskStorage({
+            destination: (req, file, cb) => cb(null, 'public/uploads'),
+            filename: (req, file, cb) => cb(null, Date.now() + '-' + file.originalname),
+        });
+        const safe = multer.diskStorage({
+            destination: 'public/uploads',
+            filename: (req, file, cb) => cb(null, crypto.randomUUID() + '.png'),
+        });
+        app.post('/avatar', (req, res) => {
+            const file = req.files.avatar;
+            file.mv(path.join(__dirname, 'public/uploads', file.name), () => res.send('ok'));
+        });
+    ",
+        VulnClass::UnrestrictedUpload,
+    );
+    assert_eq!(
+        found,
+        vec![
+            (Severity::High, "multer.diskStorage".to_owned()),
+            (Severity::High, "file.mv".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_token_secret_written_in_the_code_or_the_none_algorithm_is_jwt_forgery() {
+    let found = of_class(
+        r"
+        const jwt = require('jsonwebtoken');
+        const { expressjwt } = require('express-jwt');
+        const SECRET = 'supersecret';
+        function auth(req, res, next) {
+            try { req.user = jwt.verify(req.headers.authorization.split(' ')[1], SECRET); next(); }
+            catch (e) { res.sendStatus(401); }
+        }
+        function auth2(req, res, next) {
+            req.user = jwt.verify(req.cookies.token, process.env.JWT_SECRET || 'dev-secret');
+            next();
+        }
+        function auth3(req, res, next) {
+            req.user = jwt.verify(req.cookies.token, key, { algorithms: ['HS256', 'none'] });
+            next();
+        }
+        app.use(expressjwt({ secret: 'shhhh', algorithms: ['HS256'] }));
+        function safe(req, res, next) {
+            req.user = jwt.verify(req.cookies.token, process.env.JWT_SECRET, { algorithms: ['HS256'] });
+            next();
+        }
+    ",
+        VulnClass::JwtForgery,
+    );
+    assert_eq!(
+        found,
+        vec![
+            (Severity::Critical, "jsonwebtoken.verify".to_owned()),
+            (Severity::High, "jsonwebtoken.verify".to_owned()),
+            (Severity::Critical, "jsonwebtoken.verify".to_owned()),
+            (Severity::Critical, "express-jwt.expressjwt".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn dispatching_on_a_component_s_props_or_a_proxy_s_headers_is_not_flagged() {
+    let reflection = of_class(
+        r"
+        const resolver = { Program(n) { return n; }, Table(n) { return n; } };
+        function Program(node) { return resolver[node.type](node); }
+    ",
+        VulnClass::UnsafeReflection,
+    );
+    assert_eq!(reflection, vec![]);
+    let redirect = of_class(
+        r"
+        app.get('/proxy', (req, res) => { res.writeHead(200, req.headers); res.end(); });
+    ",
+        VulnClass::OpenRedirect,
+    );
+    assert_eq!(redirect, vec![]);
+}
+
+#[test]
+fn a_redirect_checked_to_be_a_local_path_is_not_open() {
+    let found = of_class(
+        r"
+        function safeNext(next) {
+            return typeof next === 'string' && /^\/(?![/\\])/.test(next) ? next : '/';
+        }
+        app.post('/vote', (req, res) => { res.redirect(303, safeNext(req.body.next)); });
+        app.post('/b', (req, res) => {
+            const next = req.body.next;
+            if (!/^\/[^/\\]/.test(next)) return res.redirect('/');
+            res.redirect(next);
+        });
+        app.post('/c', (req, res) => {
+            const next = req.body.next;
+            if (!/^\//.test(next)) return res.redirect('/');
+            res.redirect(next);
+        });
+    ",
+        VulnClass::OpenRedirect,
+    );
+    assert_eq!(found, vec![(Severity::Medium, "res.redirect".to_owned())]);
+}
+
+#[test]
+fn a_helper_that_dispatches_on_a_component_s_props_is_not_flagged() {
+    let found = of_class(
+        r"
+        const resolver = { Program(n) { return n; }, Table(n) { return n; } };
+        function resolve(node) { return resolver[node.type](node); }
+        function Program(node) { return resolve(node); }
+        function NextLayout({ kind }) { return layouts[kind](); }
+    ",
+        VulnClass::UnsafeReflection,
+    );
+    assert_eq!(found, vec![]);
 }

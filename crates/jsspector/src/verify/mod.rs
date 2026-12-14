@@ -61,6 +61,121 @@ struct ExploitEntryHint {
 const VERIFY_PROGRESS_PREFIX: &str = "@@JSSPECTOR_VERIFY@@";
 static VERIFY_PROGRESS_EPOCH: OnceLock<Instant> = OnceLock::new();
 
+/// Seconds a candidate may keep probing once its app is ready, without a sink signal (a sink hit
+/// or part of the canary), before the verifier stops sending its payloads and moves on to the next
+/// candidate. The online controller sets it a little under its own per-candidate watchdog: that
+/// watchdog can only kill the whole verification, which loses every candidate still queued behind
+/// the slow one. Unset, probing is unbounded.
+const PROBE_BUDGET_ENV: &str = "JSS_VERIFY_PROBE_BUDGET_S";
+
+/// How many budgets a candidate gets from its first sink signal. Of 230 timed verified exploits
+/// in the online runs, 95% reproduced within 10s of the first signal and the slowest within 241s;
+/// a sink the app executes on every request, whatever the payload, signals on every request too,
+/// and once let one candidate probe until the whole repository's time ran out, twice.
+const PROBE_SIGNAL_BUDGETS: u32 = 2;
+
+/// The running candidate's probing deadline, and whether a request was refused because it passed.
+#[derive(Clone, Copy)]
+struct ProbeClock {
+    deadline: Option<Instant>,
+    budget: Duration,
+    spent: bool,
+    signaled: bool,
+}
+
+thread_local! {
+    // Candidates are verified one at a time on one thread, and the clock follows the same progress
+    // events the controller's watchdog follows, so the two agree on when a candidate's time is up.
+    static PROBE_CLOCK: std::cell::Cell<ProbeClock> = const {
+        std::cell::Cell::new(ProbeClock {
+            deadline: None,
+            budget: Duration::ZERO,
+            spent: false,
+            signaled: false,
+        })
+    };
+}
+
+fn probe_budget() -> Option<Duration> {
+    std::env::var(PROBE_BUDGET_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|seconds| *seconds > 0)
+        .map(Duration::from_secs)
+}
+
+fn track_probe_clock(event: &str, evidence: Option<&str>, budget: Option<Duration>) {
+    PROBE_CLOCK.with(|clock| {
+        let mut state = clock.get();
+        match event {
+            "candidate_started" => {
+                state = ProbeClock {
+                    deadline: None,
+                    budget: Duration::ZERO,
+                    spent: false,
+                    signaled: false,
+                };
+            }
+            "app_ready" => {
+                state.deadline = budget.map(|budget| Instant::now() + budget);
+                state.budget = budget.unwrap_or(Duration::ZERO);
+            }
+            // The first sink signal restarts the clock with PROBE_SIGNAL_BUDGETS budgets, once;
+            // an answered request alone (`route_reachable`) earns nothing.
+            "positive_evidence" if evidence != Some("route_reachable") => {
+                if state.signaled {
+                    return;
+                }
+                state.signaled = true;
+                state.deadline = state.deadline.map(|deadline| {
+                    deadline.max(Instant::now() + state.budget * PROBE_SIGNAL_BUDGETS)
+                });
+            }
+            "fix_started" => state.deadline = None,
+            _ => return,
+        }
+        clock.set(state);
+    });
+}
+
+/// Whether the running candidate's probing time is up. Each refusal is remembered, so its verdict
+/// can say the payloads were not all sent.
+fn probe_budget_refuses() -> bool {
+    PROBE_CLOCK.with(|clock| {
+        let mut state = clock.get();
+        let refused = state
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline);
+        if refused {
+            state.spent = true;
+            clock.set(state);
+        }
+        refused
+    })
+}
+
+/// A candidate whose probing ran out of time did not send every payload, so a negative result is
+/// not evidence: it is reported as skipped, with the reason, never as not reproduced.
+fn qualify_probe_budget(outcome: Outcome) -> Outcome {
+    let state = PROBE_CLOCK.with(std::cell::Cell::get);
+    match outcome {
+        Outcome::Verified { .. } => outcome,
+        _ if state.spent && state.signaled => Outcome::Skipped {
+            reason: format!(
+                "probing stopped {}s after the first sink signal without reproducing it; the remaining payloads were not sent",
+                (state.budget * PROBE_SIGNAL_BUDGETS).as_secs()
+            ),
+        },
+        _ if state.spent => Outcome::Skipped {
+            reason: format!(
+                "probing stopped at its {}s time budget with no sink signal; the remaining payloads were not sent",
+                state.budget.as_secs()
+            ),
+        },
+        other => other,
+    }
+}
+
 fn emit_verify_progress(event: &str, finding: Option<&Finding>, evidence: Option<&str>) {
     emit_verify_progress_timed(event, finding, evidence, None);
 }
@@ -81,6 +196,7 @@ fn emit_verify_progress_detailed(
     duration: Option<Duration>,
     attributes: &[(&str, serde_json::Value)],
 ) {
+    track_probe_clock(event, evidence, probe_budget());
     if std::env::var_os("JSS_VERIFY_PROGRESS").is_none() {
         return;
     }
@@ -2031,6 +2147,7 @@ fn run_with_policy(
                     }
                 }
             };
+            let outcome = qualify_probe_budget(outcome);
             let result = Verdict {
                 fix,
                 exploit_strategy,
@@ -2651,6 +2768,84 @@ mod tests {
         resolve_module_source,
     };
     use jss_core::{Auth, Finding, Severity, SinkLoc, SourceLoc, TraceStep, VulnClass};
+
+    #[test]
+    fn a_candidate_past_its_probe_budget_stops_probing_and_is_skipped() {
+        use super::{
+            Outcome, PROBE_CLOCK, probe_budget_refuses, qualify_probe_budget, track_probe_clock,
+        };
+        use std::time::Duration;
+        let spent = Some(Duration::ZERO);
+        let not_reproduced = || Outcome::NotReproduced { tried: 40 };
+
+        // No deadline runs before the app is ready, nor without a budget.
+        track_probe_clock("candidate_started", None, spent);
+        assert!(!probe_budget_refuses());
+        track_probe_clock("app_ready", None, None);
+        assert!(!probe_budget_refuses());
+        assert!(matches!(
+            qualify_probe_budget(not_reproduced()),
+            Outcome::NotReproduced { tried: 40 }
+        ));
+
+        // Past the deadline every request is refused and the negative verdict is withheld.
+        track_probe_clock("candidate_started", None, spent);
+        track_probe_clock("app_ready", None, spent);
+        assert!(probe_budget_refuses());
+        match qualify_probe_budget(not_reproduced()) {
+            Outcome::Skipped { reason } => {
+                assert!(reason.contains("0s time budget"), "{reason}");
+                assert!(reason.contains("not sent"), "{reason}");
+            }
+            other => panic!("expected skipped, got {}", super::outcome_name(&other)),
+        }
+
+        // The next candidate starts with a clean clock.
+        track_probe_clock("candidate_started", None, spent);
+        assert!(!probe_budget_refuses());
+        assert!(matches!(
+            qualify_probe_budget(not_reproduced()),
+            Outcome::NotReproduced { .. }
+        ));
+
+        // An answered request keeps the deadline; starting a fix lifts it.
+        track_probe_clock("app_ready", None, spent);
+        track_probe_clock("positive_evidence", Some("route_reachable"), spent);
+        assert!(probe_budget_refuses());
+        track_probe_clock("candidate_started", None, spent);
+        track_probe_clock("app_ready", None, spent);
+        track_probe_clock("fix_started", None, spent);
+        assert!(!probe_budget_refuses());
+
+        // The first sink signal restarts the clock with two budgets, once: a sink that fires on
+        // every request cannot keep a candidate probing for good.
+        let deadline = || PROBE_CLOCK.with(std::cell::Cell::get).deadline;
+        let minute = Some(Duration::from_secs(60));
+        track_probe_clock("candidate_started", None, minute);
+        track_probe_clock("app_ready", None, minute);
+        let ready = deadline().expect("a deadline once the app is ready");
+        track_probe_clock("positive_evidence", Some("sink_hit"), minute);
+        let signaled = deadline().expect("a sink signal extends the deadline, it does not lift it");
+        assert!(
+            signaled >= ready + Duration::from_secs(59),
+            "{signaled:?} vs {ready:?}"
+        );
+        assert!(signaled <= std::time::Instant::now() + Duration::from_secs(120));
+        track_probe_clock("positive_evidence", Some("canary_partial"), minute);
+        assert_eq!(deadline(), Some(signaled), "only the first signal extends");
+        assert!(!probe_budget_refuses());
+
+        track_probe_clock("candidate_started", None, spent);
+        track_probe_clock("app_ready", None, spent);
+        track_probe_clock("positive_evidence", Some("sink_hit"), spent);
+        assert!(probe_budget_refuses());
+        match qualify_probe_budget(not_reproduced()) {
+            Outcome::Skipped { reason } => {
+                assert!(reason.contains("after the first sink signal"), "{reason}");
+            }
+            other => panic!("expected skipped, got {}", super::outcome_name(&other)),
+        }
+    }
 
     #[test]
     fn ai_exploit_advice_is_limited_to_request_shape() {

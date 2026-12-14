@@ -4,16 +4,7 @@
 use jss_core::{Auth, Finding, Severity, VulnClass};
 
 /// Every class, in rule-index order (the SARIF `ruleIndex`).
-pub const CLASSES: [VulnClass; 8] = [
-    VulnClass::CommandInjection,
-    VulnClass::CodeInjection,
-    VulnClass::SqlInjection,
-    VulnClass::NosqlInjection,
-    VulnClass::PathTraversal,
-    VulnClass::Ssrf,
-    VulnClass::Xss,
-    VulnClass::PrototypePollution,
-];
+pub const CLASSES: [VulnClass; 17] = VulnClass::ALL;
 
 /// The documentation of one rule.
 pub struct Rule {
@@ -44,6 +35,15 @@ pub fn rule(class: VulnClass) -> &'static Rule {
         VulnClass::Ssrf => &SSRF,
         VulnClass::Xss => &XSS,
         VulnClass::PrototypePollution => &PROTOTYPE_POLLUTION,
+        VulnClass::Xxe => &XXE,
+        VulnClass::MassAssignment => &MASS_ASSIGNMENT,
+        VulnClass::TemplateInjection => &TEMPLATE_INJECTION,
+        VulnClass::JwtForgery => &JWT_FORGERY,
+        VulnClass::CrossOriginAccess => &CROSS_ORIGIN_ACCESS,
+        VulnClass::UnrestrictedUpload => &UNRESTRICTED_UPLOAD,
+        VulnClass::OpenRedirect => &OPEN_REDIRECT,
+        VulnClass::UnsafeReflection => &UNSAFE_REFLECTION,
+        VulnClass::Redos => &REDOS,
     }
 }
 
@@ -183,6 +183,17 @@ pub fn describe(class: VulnClass) -> &'static str {
         VulnClass::Ssrf => "controls the URL of a server-side request",
         VulnClass::Xss => "is written into the page as HTML",
         VulnClass::PrototypePollution => "chooses both keys of a nested object write",
+        VulnClass::Xxe => "is parsed as XML with external entities resolved",
+        VulnClass::MassAssignment => "is written into a model or query as a whole object",
+        VulnClass::TemplateInjection => "is compiled as a template",
+        VulnClass::JwtForgery => "is trusted as a token without a signature check",
+        VulnClass::CrossOriginAccess => "lets another site read the user's responses",
+        VulnClass::UnrestrictedUpload => {
+            "is stored with the name and type its sender chose where the app serves it"
+        }
+        VulnClass::OpenRedirect => "chooses where the response redirects",
+        VulnClass::UnsafeReflection => "chooses the method that is called",
+        VulnClass::Redos => "is compiled as a regular expression",
     }
 }
 
@@ -349,6 +360,185 @@ static PROTOTYPE_POLLUTION: Rule = Rule {
            constant, or keys that are not attacker-controlled",
 };
 
+static XXE: Rule = Rule {
+    class: VulnClass::Xxe,
+    name: "Xxe",
+    title: "XML external entity injection",
+    cwe: 611,
+    security_severity: "7.5",
+    summary: "Attacker-controlled XML is parsed with external entities resolved (libxmljs \
+              `parseXml(xml, { noent: true })`), so a `<!DOCTYPE>` the attacker writes can pull any \
+              file the server can read (`file:///etc/passwd`, keys, `.env`) into the parsed \
+              document, and make the server request internal URLs.",
+    fix: &[
+        "Do not enable entity substitution (`noent`) or external DTD loading (`dtdload`) for \
+         untrusted XML; libxml2's defaults leave external entities unresolved.",
+        "Reject documents that carry a `<!DOCTYPE>` when the format does not need one, or use a \
+         parser that never resolves external entities (`fast-xml-parser`, `@xmldom/xmldom`).",
+    ],
+    safe: "parsing without `noent`, a check that rejects `<` or `<!DOCTYPE` before the call, or \
+           an allowlist check",
+};
+
+static MASS_ASSIGNMENT: Rule = Rule {
+    class: VulnClass::MassAssignment,
+    name: "MassAssignment",
+    title: "Mass assignment",
+    cwe: 915,
+    security_severity: "8.1",
+    summary: "The whole request object is written into a model (`User.create(req.body)`, \
+              `user.update(req.body)`, `prisma.user.update({ data: req.body })`) or used as its \
+              query (`findAll({ where: req.query })`), so the attacker sets fields the route never \
+              meant to expose (`isAdmin`, `role`, `ownerId`, `balance`) or filters on any column \
+              (CWE-943).",
+    fix: &[
+        "Copy only the fields the route accepts (`const { name, email } = req.body`, \
+         `_.pick(req.body, ['name', 'email'])`) or validate the body with a schema that drops or \
+         rejects unknown keys (zod, joi, class-validator with `whitelist`).",
+        "Build query filters from named fields with fixed operators instead of passing the \
+         request object through.",
+    ],
+    safe: "a destructuring or pick of named fields, or a schema validation that strips or \
+           rejects unknown keys",
+};
+
+static TEMPLATE_INJECTION: Rule = Rule {
+    class: VulnClass::TemplateInjection,
+    name: "TemplateInjection",
+    title: "Server-side template injection",
+    cwe: 1336,
+    security_severity: "9.8",
+    summary: "Request data is compiled as a template (`ejs.render(req.body.tpl)`, \
+              `pug.compile(text)`, `handlebars.compile(text)`, `_.template(text)`) or chooses the \
+              engine's options, so the attacker's template code runs on the server with the \
+              app's privileges.",
+    fix: &[
+        "Never compile request data as a template: keep templates as files or constants and \
+         pass the request data in as the template's values.",
+        "When users must write templates, use a logic-less engine (Mustache) and keep the \
+         values passed to it free of functions.",
+    ],
+    safe: "a template that is a constant or a file, with request data passed only as values",
+};
+
+static JWT_FORGERY: Rule = Rule {
+    class: VulnClass::JwtForgery,
+    name: "JwtForgery",
+    title: "Forgeable authentication token",
+    cwe: 347,
+    security_severity: "9.1",
+    summary: "The server trusts a token without checking its signature: `jwt.decode` read as \
+              if it verified, the `none` algorithm accepted, or a signing secret written in the \
+              code (or used when the environment does not set one). Anyone can then forge a \
+              token for any user, administrators included.",
+    fix: &[
+        "Verify every token with `jwt.verify(token, key, { algorithms: ['HS256'] })` (or the \
+         one algorithm the app issues) before trusting its claims; never authorize on \
+         `jwt.decode`.",
+        "Load the signing key from the environment or a secret store and refuse to start \
+         without it, instead of falling back to a value in the code.",
+    ],
+    safe: "a `jwt.verify` call with a pinned algorithm list and a key that is not in the code",
+};
+
+static CROSS_ORIGIN_ACCESS: Rule = Rule {
+    class: VulnClass::CrossOriginAccess,
+    name: "CrossOriginAccess",
+    title: "Cross-origin access to authenticated data",
+    cwe: 942,
+    security_severity: "7.1",
+    summary: "Another site's page can read this app's responses with the user's cookies: CORS \
+              that echoes any `Origin` together with `Access-Control-Allow-Credentials: true`, \
+              or a WebSocket that never checks `Origin` (cross-site WebSocket hijacking, \
+              CWE-1385). A page the user visits reads their data or acts as them.",
+    fix: &[
+        "Allow credentials only for a fixed list of trusted origins, compared exactly, and \
+         never echo the request's `Origin` back.",
+        "Check `Origin` against the same list when a WebSocket connects, and mark session \
+         cookies `SameSite=Lax` or `Strict`.",
+    ],
+    safe: "an exact comparison of the origin with a fixed list, or no credentials",
+};
+
+static UNRESTRICTED_UPLOAD: Rule = Rule {
+    class: VulnClass::UnrestrictedUpload,
+    name: "UnrestrictedUpload",
+    title: "Unrestricted file upload",
+    cwe: 434,
+    security_severity: "7.3",
+    summary: "An upload is stored with the file name or type its sender chose in a directory \
+              the app serves, so an `.html` or `.svg` file comes back as a page of the app's own \
+              origin: stored cross-site scripting that runs with the user's session, and code \
+              execution when the directory holds templates or modules the server loads.",
+    fix: &[
+        "Store uploads under a name the server makes (a random id) with an extension from an \
+         allowlist, outside any directory served as static files or loaded as code.",
+        "Serve them with `Content-Disposition: attachment` and a fixed safe content type, or \
+         from a separate domain.",
+    ],
+    safe: "a stored name the server makes, an extension allowlist, or a directory that is not \
+           served",
+};
+
+static OPEN_REDIRECT: Rule = Rule {
+    class: VulnClass::OpenRedirect,
+    name: "OpenRedirect",
+    title: "Open redirect",
+    cwe: 601,
+    security_severity: "6.1",
+    summary: "The request chooses where the response redirects (`res.redirect(req.query.next)`), \
+              so a link on the app's own domain takes the user to the attacker's site: phishing \
+              that borrows the app's name, and stolen OAuth codes or tokens when the redirect \
+              follows a login.",
+    fix: &[
+        "Redirect only to a path on this app (a value that starts with a single `/` and not \
+         `//` or `/\\`), or map a short name to a fixed list of destinations.",
+        "When another host is needed, parse the URL and compare its origin exactly with an \
+         allowlist.",
+    ],
+    safe: "a check that the target is a local path, or an exact origin comparison with an \
+           allowlist",
+};
+
+static UNSAFE_REFLECTION: Rule = Rule {
+    class: VulnClass::UnsafeReflection,
+    name: "UnsafeReflection",
+    title: "Unsafe reflection",
+    cwe: 470,
+    security_severity: "8.1",
+    summary: "The request names the method that is called (`handlers[req.body.action](args)`), \
+              so it reaches any method of the object and its prototype chain, not just the ones \
+              the route offers: internal or privileged functions, and through `constructor` the \
+              `Function` constructor, which runs the attacker's code.",
+    fix: &[
+        "Look the name up in a `Map` or an object made with `Object.create(null)` that holds \
+         only the allowed handlers, or check `Object.hasOwn(handlers, name)` against an \
+         explicit allowlist before calling.",
+    ],
+    safe: "an allowlist check of the name, a `Map` of handlers, or `Object.hasOwn` on an \
+           object without a prototype",
+};
+
+static REDOS: Rule = Rule {
+    class: VulnClass::Redos,
+    name: "Redos",
+    title: "Regular expression denial of service",
+    cwe: 1333,
+    security_severity: "7.5",
+    summary: "Request data is compiled as a regular expression (`new RegExp(req.query.q)`), so \
+              the attacker writes one whose backtracking takes seconds or hours on the server's \
+              single JavaScript thread, which stops answering every other request meanwhile.",
+    fix: &[
+        "Escape the text before building the pattern (`_.escapeRegExp`, \
+         `escape-string-regexp`), or search with `includes`/`indexOf` when no pattern is \
+         needed.",
+        "When users must write patterns, run them with a linear-time engine (`re2`) and a \
+         length limit.",
+    ],
+    safe: "an escaping call, a check that allows only letters, digits and spaces, or a \
+           linear-time engine",
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -363,6 +553,9 @@ mod tests {
         }
         assert_eq!(by_name("jsspector.sql-injection").map(|r| r.cwe), Some(89));
         assert_eq!(by_name("XSS").map(|r| r.cwe), Some(79));
+        assert_eq!(by_name("jsspector.xxe").map(|r| r.cwe), Some(611));
+        assert_eq!(by_name("jsspector.open-redirect").map(|r| r.cwe), Some(601));
+        assert_eq!(by_name("redos").map(|r| r.cwe), Some(1333));
         assert!(by_name("lint").is_none());
     }
 }

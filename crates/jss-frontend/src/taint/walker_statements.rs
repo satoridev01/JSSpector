@@ -958,6 +958,14 @@ impl Walker<'_> {
                 env.vars.remove(name);
                 continue;
             }
+            // `const data = req.body`: every field the client sends.
+            if let Some(name) = &name_hint {
+                if self.whole_request(init, env) {
+                    env.whole.insert(name.clone());
+                } else {
+                    env.whole.remove(name);
+                }
+            }
             if let Some(name) = &name_hint {
                 match self.tuple_positions(init, env) {
                     Some(positions) => {
@@ -1667,6 +1675,13 @@ impl Walker<'_> {
                         (Some(_), _) => None,
                         (None, _) => taint.clone(),
                     };
+                    // `const { body } = req`: the whole parsed body, every field the client sends.
+                    if request.is_some()
+                        && key.as_deref().is_some_and(|k| has(&m().object_props, k))
+                        && let BindingPattern::BindingIdentifier(id) = &property.value
+                    {
+                        env.whole.insert(id.name.as_str().to_owned());
+                    }
                     // `const { files } = request`: an upload object, whose `path` is the server's.
                     if request.is_some()
                         && key.as_deref().is_some_and(|k| has(&m().upload_objects, k))

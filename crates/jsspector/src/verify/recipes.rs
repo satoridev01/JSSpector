@@ -1479,6 +1479,10 @@ fn anonymous_guidance_profile(recipe: &Recipe) -> (&'static str, &'static str) {
             "public-network-request",
             "For a generic public URL feature, bind public-address validation to the HTTP client's socket lookup, reject non-global literal and resolved addresses, and repeat validation across every redirect.",
         ),
+        "xxe" => (
+            "xml-entity-resolution",
+            "Parse untrusted XML without entity substitution or external DTD loading, or reject documents that declare a document type. Preserve the legitimate document contract and prove that external entities stay unresolved.",
+        ),
         "xss" => (
             "contextual-output",
             "Use encoding for the exact output context or a text-only DOM API. Preserve the legitimate rendered value while proving that attacker-controlled markup cannot execute.",

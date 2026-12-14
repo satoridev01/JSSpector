@@ -306,7 +306,7 @@ fn sarif_carries_rules_flows_and_fingerprints() {
     let run = &log["runs"][0];
     assert_eq!(run["columnKind"], "utf16CodeUnits");
     let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 8);
+    assert_eq!(rules.len(), 17);
     for rule in rules {
         let severity: f64 = rule["properties"]["security-severity"]
             .as_str()

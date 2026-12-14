@@ -18,6 +18,32 @@ pub enum VulnClass {
     Ssrf,
     Xss,
     PrototypePollution,
+    /// XML external entities: an XML parser that resolves them reads the files (or URLs) the
+    /// attacker's document names.
+    Xxe,
+    /// A whole request object written into a model (`User.create(req.body)`) or used as its
+    /// query: the attacker sets fields the route never meant to expose (`isAdmin`, `role`).
+    MassAssignment,
+    /// Request data compiled as a template (`ejs.render(req.body.tpl)`): template code runs on
+    /// the server.
+    TemplateInjection,
+    /// A token the server accepts without checking its signature (`jwt.decode`, the `none`
+    /// algorithm, a secret written in the code): anyone can forge one.
+    JwtForgery,
+    /// A response or socket another site's page can read with the user's cookies: CORS that
+    /// echoes any `Origin` with credentials, a WebSocket that never checks `Origin`.
+    CrossOriginAccess,
+    /// An upload stored with the name or type its sender chose where the app serves it, so it
+    /// comes back as a page of the app's own origin.
+    UnrestrictedUpload,
+    /// A redirect to a location the request chooses, outside the app.
+    OpenRedirect,
+    /// A method the request names called on an object (`handlers[req.body.action]()`), so it
+    /// reaches methods the route never meant to offer.
+    UnsafeReflection,
+    /// A regular expression built from request data, whose backtracking the attacker makes take
+    /// as long as they want.
+    Redos,
 }
 
 impl VulnClass {
@@ -31,8 +57,38 @@ impl VulnClass {
             Self::Ssrf => "ssrf",
             Self::Xss => "xss",
             Self::PrototypePollution => "prototype-pollution",
+            Self::Xxe => "xxe",
+            Self::MassAssignment => "mass-assignment",
+            Self::TemplateInjection => "template-injection",
+            Self::JwtForgery => "jwt-forgery",
+            Self::CrossOriginAccess => "cross-origin-access",
+            Self::UnrestrictedUpload => "unrestricted-upload",
+            Self::OpenRedirect => "open-redirect",
+            Self::UnsafeReflection => "unsafe-reflection",
+            Self::Redos => "redos",
         }
     }
+
+    /// Every class, in declaration order.
+    pub const ALL: [VulnClass; 17] = [
+        Self::CommandInjection,
+        Self::CodeInjection,
+        Self::SqlInjection,
+        Self::NosqlInjection,
+        Self::PathTraversal,
+        Self::Ssrf,
+        Self::Xss,
+        Self::PrototypePollution,
+        Self::Xxe,
+        Self::MassAssignment,
+        Self::TemplateInjection,
+        Self::JwtForgery,
+        Self::CrossOriginAccess,
+        Self::UnrestrictedUpload,
+        Self::OpenRedirect,
+        Self::UnsafeReflection,
+        Self::Redos,
+    ];
 }
 
 /// Severity, highest first in sort order.

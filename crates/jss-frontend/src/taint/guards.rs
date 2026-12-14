@@ -14,22 +14,22 @@ use oxc_ast::ast::{
     Argument, BinaryOperator, Expression, LogicalOperator, Statement, UnaryOperator,
 };
 
-use super::class_bit;
 use super::models::{has, model};
+use super::{ClassMask, class_bit};
 
 /// Every class.
-pub const ALL: u8 = u8::MAX;
+pub const ALL: ClassMask = ClassMask::MAX;
 
 /// What a guard established about a value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fact {
     /// Validated: no longer attacker-controlled in a useful way for these classes
     /// (bits of [`class_bit`]; [`ALL`] for every class).
-    Clean(u8),
+    Clean(ClassMask),
     /// Inside a base (`p.startsWith(base + sep)`): clean for these classes, unless one of
     /// these access paths of the base holds attacker data (a base the attacker chose
     /// confines nothing).
-    Contained(u8, Vec<String>),
+    Contained(ClassMask, Vec<String>),
     /// Known to be a string (or number/boolean), never an object.
     Scalar,
     /// Known not to start with `-` (`if (p.startsWith('-')) throw`): no argument injection.
@@ -286,7 +286,7 @@ fn callee_names(call: &oxc_ast::ast::CallExpression<'_>) -> Option<(String, Opti
 /// The classes of the pack's `sanitizers.scoped` lists that `matches` selects, if any:
 /// `isPathInside` is a path check, `isPrivateIp` an SSRF one, `isURL` (under `none`) a format
 /// check that covers no class.
-fn scoped_mask(matches: impl Fn(&[String]) -> bool) -> Option<u8> {
+fn scoped_mask(matches: impl Fn(&[String]) -> bool) -> Option<ClassMask> {
     let mut found = None;
     for (class, names) in &model().scoped_sanitizers {
         if matches(names) {
@@ -298,28 +298,19 @@ fn scoped_mask(matches: impl Fn(&[String]) -> bool) -> Option<u8> {
 }
 
 fn class_from_name(name: &str) -> Option<VulnClass> {
-    [
-        VulnClass::CommandInjection,
-        VulnClass::CodeInjection,
-        VulnClass::SqlInjection,
-        VulnClass::NosqlInjection,
-        VulnClass::PathTraversal,
-        VulnClass::Ssrf,
-        VulnClass::Xss,
-        VulnClass::PrototypePollution,
-    ]
-    .into_iter()
-    .find(|class| class.name() == name)
+    VulnClass::ALL
+        .into_iter()
+        .find(|class| class.name() == name)
 }
 
 /// The classes a listed check or clearing call covers: its scoped lists, else every class.
-pub fn named_mask(name: &str, qualified: Option<&str>) -> u8 {
+pub fn named_mask(name: &str, qualified: Option<&str>) -> ClassMask {
     scoped_mask(|list| has(list, name) || qualified.is_some_and(|q| has(list, q))).unwrap_or(ALL)
 }
 
 /// The classes a name-word check covers: the scoped lists of the words in its name
 /// (`isWithinRoot` -> paths), else every class.
-fn word_mask(lower: &str) -> u8 {
+fn word_mask(lower: &str) -> ClassMask {
     scoped_mask(|list| list.iter().any(|w| lower.contains(w.as_str()))).unwrap_or(ALL)
 }
 
@@ -348,6 +339,7 @@ fn validator_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String
         let classes = match anchored_allowlist(pattern, &regex.regex.flags.to_string()) {
             Some(set) => mask(&set),
             None if fixed_origin_regex(pattern) => class_bit(VulnClass::Ssrf),
+            None if local_path_regex(pattern) => class_bit(VulnClass::OpenRedirect),
             None => 0,
         };
         if classes != 0
@@ -427,7 +419,7 @@ fn validator_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String
                 .value
                 .as_str()
                 .filter(|text| fixed_origin(text))
-                .map(|_| class_bit(VulnClass::Ssrf)),
+                .map(|_| class_bit(VulnClass::Ssrf) | class_bit(VulnClass::OpenRedirect)),
             // `resolved.startsWith(base + path.sep)`: contained in a base directory, if the base
             // is not the attacker's (checked where the fact is learned). Without a separator a
             // sibling sharing the base's name passes too (`/srv/data` is a prefix of
@@ -437,7 +429,7 @@ fn validator_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String
             Some(base) => {
                 let mut classes = class_bit(VulnClass::PathTraversal);
                 if separator_end(base) == Some('/') {
-                    classes |= class_bit(VulnClass::Ssrf);
+                    classes |= class_bit(VulnClass::Ssrf) | class_bit(VulnClass::OpenRedirect);
                 }
                 out.push((key, Fact::Contained(classes, base_keys(base))));
                 return;
@@ -530,6 +522,30 @@ pub fn fixed_origin(text: &str) -> bool {
 
 /// A regex anchored at the start with a literal scheme and host, then a path:
 /// `^https?:\/\/(?:www\.)?(?:twitter|x)\.com\/`. A value it matches goes to those hosts only.
+/// A pattern that admits only a path on this site: a leading `/` the next character of which can be
+/// neither `/` nor `\` (`/^\/(?![/\\])/`, `/^\/[^/\\]/`), so the value can never start another
+/// host's address (`//host`, `/\host`).
+fn local_path_regex(pattern: &str) -> bool {
+    let Some(rest) = pattern
+        .strip_prefix("^\\/")
+        .or_else(|| pattern.strip_prefix("^/"))
+    else {
+        return false;
+    };
+    let excluded = if let Some(look) = rest.strip_prefix("(?!") {
+        look.split_once(')').map(|(inside, _)| inside)
+    } else if let Some(class) = rest.strip_prefix("[^") {
+        class.split_once(']').map(|(inside, _)| inside)
+    } else {
+        None
+    };
+    excluded.is_some_and(|inside| {
+        let slash = inside.contains('/');
+        let backslash = inside.contains("\\\\");
+        slash && backslash
+    })
+}
+
 fn fixed_origin_regex(pattern: &str) -> bool {
     let Some(rest) = pattern.strip_prefix('^') else {
         return false;
@@ -691,6 +707,16 @@ fn rejecter_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String,
         && let Some(key) = path_key(member.object())
     {
         out.push((key, Fact::Clean(class_bit(VulnClass::PathTraversal))));
+        return;
+    }
+    // `xml.includes('<!DOCTYPE')` was false: no document type declaration, so no external entity.
+    if has(&model().receiver_rejecters, &name)
+        && let Some(Argument::StringLiteral(marker)) = call.arguments.first()
+        && marker.value.as_str().is_some_and(xml_declaration_marker)
+        && let Some(member) = callee.as_member_expression()
+        && let Some(key) = path_key(member.object())
+    {
+        out.push((key, Fact::Clean(class_bit(VulnClass::Xxe))));
     }
 }
 
@@ -1106,7 +1132,7 @@ fn class_body(inner: &str) -> Option<CharSet> {
 }
 
 /// The classes a value made only of `set`'s characters is safe for.
-pub fn mask(set: &CharSet) -> u8 {
+pub fn mask(set: &CharSet) -> ClassMask {
     let mut classes = ALL;
     if set.other || set.letters || set.any(";|&$`(){}<>\\\n\r\t \"'!*?~#") {
         classes &= !(class_bit(VulnClass::CommandInjection) | class_bit(VulnClass::CodeInjection));
@@ -1129,12 +1155,41 @@ pub fn mask(set: &CharSet) -> u8 {
     if set.has_letters() {
         classes &= !class_bit(VulnClass::PrototypePollution);
     }
+    // An external entity needs a document type declaration: `<!DOCTYPE`.
+    if set.other || set.any("<") {
+        classes &= !class_bit(VulnClass::Xxe);
+    }
+    // Another site's address needs a host: letters or dots, or a `//` or `scheme:` start.
+    if set.has_letters() || set.letters || set.other || set.any(".:/@\\") {
+        classes &= !(class_bit(VulnClass::OpenRedirect) | class_bit(VulnClass::CrossOriginAccess));
+    }
+    // Template code needs its delimiters (`<%`, `{{`, `#{`, `${`) or, in Pug, a code line
+    // (`- x`, `p= x`).
+    if set.other || set.any("<>%{}#$=-()`'\".\n") {
+        classes &= !class_bit(VulnClass::TemplateInjection);
+    }
+    // A method name, `constructor` or `__proto__` is made of letters.
+    if set.has_letters() || set.letters || set.other {
+        classes &= !class_bit(VulnClass::UnsafeReflection);
+    }
+    // Backtracking needs a quantifier, a group or an alternation.
+    if set.other || set.any("()*+?{}[]|\\.^$") {
+        classes &= !class_bit(VulnClass::Redos);
+    }
+    // A token is letters, digits and `.`, `-`, `_`.
+    if set.has_letters() || set.letters || set.other || set.any(".") {
+        classes &= !class_bit(VulnClass::JwtForgery);
+    }
+    // A file type is chosen by its extension, after a `.`.
+    if set.other || set.any(".") {
+        classes &= !class_bit(VulnClass::UnrestrictedUpload);
+    }
     classes
 }
 
 /// The classes a denylist regex protects when it did not match: `/\.\./` for paths, a class of
 /// shell metacharacters for commands.
-fn denylist_mask(pattern: &str) -> u8 {
+fn denylist_mask(pattern: &str) -> ClassMask {
     let mut classes = 0;
     if pattern.contains("\\.\\.") {
         classes |= class_bit(VulnClass::PathTraversal);
@@ -1147,14 +1202,24 @@ fn denylist_mask(pattern: &str) -> u8 {
     {
         classes |= class_bit(VulnClass::CommandInjection);
     }
+    // `/<!DOCTYPE/.test(xml)` was false: no document type declaration, so no external entity.
+    if xml_declaration_marker(&pattern.replace('\\', "")) {
+        classes |= class_bit(VulnClass::Xxe);
+    }
     classes
+}
+
+/// Text only a document type declaration contains: an external entity needs one.
+fn xml_declaration_marker(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    upper.contains("<!DOCTYPE") || upper.contains("<!ENTITY")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn classes(pattern: &str) -> Option<u8> {
+    fn classes(pattern: &str) -> Option<ClassMask> {
         anchored_allowlist(pattern, "").map(|set| mask(&set))
     }
 

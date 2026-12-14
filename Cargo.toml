@@ -32,8 +32,9 @@ fs2 = "0.4"
 globset = "0.4.21"
 # File discovery: .gitignore-aware directory walking (same engine as ripgrep).
 ignore = "0.4.34"
-# Peak RSS for --stats (getrusage through a safe wrapper; unix only).
-nix = { version = "0.31.3", default-features = false, features = ["resource"] }
+# Peak RSS for --stats (getrusage) and the online dashboard's terminal hang-up check (poll), through
+# safe wrappers; unix only.
+nix = { version = "0.31.3", default-features = false, features = ["poll", "resource"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 # Per-file parallelism on a dedicated pool with large worker stacks.
 rayon = "1.12.0"

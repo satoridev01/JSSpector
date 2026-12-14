@@ -85,6 +85,58 @@ impl Binding {
             .ok_or_else(|| self.failure("the selected sink could not be instrumented"))
     }
 
+    /// Instruments a fix candidate `changed` derived from `original`. The sink is searched for where
+    /// it is now, not where it was: a candidate that adds a helper above the sink shifts it by more
+    /// than the local search radius, and in a file with several calls to the same API the
+    /// whole-file fallback is then ambiguous. The candidate's own line diff tells exactly where the
+    /// original sink line went, so the same fail-closed search runs around that line instead.
+    /// When the line moved, the stale coordinate is not even a fallback worth trusting first: its
+    /// nearest compatible call can be a sibling call to the same API.
+    pub fn instrument_changed(&self, original: &str, changed: &str) -> Result<String, String> {
+        match self.shifted(original, changed) {
+            Some(moved) => moved
+                .instrument(changed)
+                .or_else(|_| self.instrument(changed)),
+            None => self.instrument(changed),
+        }
+    }
+
+    /// Whether the sink can still be located in a candidate, searching around where the candidate's
+    /// diff moved the original sink line (see [`Self::instrument_changed`]).
+    pub fn is_present_changed(&self, original: &str, changed: &str) -> bool {
+        self.shifted(original, changed)
+            .is_some_and(|moved| moved.is_present(changed))
+            || self.is_present(changed)
+    }
+
+    /// The source text of the sink expression in the candidate `changed`, when a call to the
+    /// sink API still starts on the line the candidate's diff moved the original sink line to.
+    /// `None` when the sink there was replaced or removed: a call to the same API elsewhere in
+    /// the file is a different call, never the sink.
+    pub fn changed_expression(&self, original: &str, changed: &str) -> Option<String> {
+        let (first, last) = mapped_lines(original, changed, self.line)?;
+        let moved = Self {
+            line: first,
+            ..self.clone()
+        };
+        let (start, end) = moved.locate(changed).ok()?;
+        let at = offset_line_col(changed, start)?.0;
+        if !(first..=last).contains(&at) {
+            return None;
+        }
+        changed.get(start..end).map(str::to_owned)
+    }
+
+    /// This binding with its line moved to where the candidate's line diff puts the original sink
+    /// line; `None` when the line did not move.
+    fn shifted(&self, original: &str, changed: &str) -> Option<Self> {
+        let line = mapped_line(original, changed, self.line)?;
+        (line != self.line).then(|| Self {
+            line,
+            ..self.clone()
+        })
+    }
+
     /// Whether the exact statically selected sink can still be located after a source change.
     /// Fix proof uses this only after a strong functional control authorizes replacing the sink;
     /// an ambiguous or merely shifted sink therefore remains instrumented or fails closed.
@@ -145,6 +197,72 @@ impl Binding {
             self.file, self.line, self.col, self.api
         )
     }
+}
+
+/// The 1-based line of `changed` that original `line` became: the same line when the candidate kept
+/// it, or the first line written in its place when the candidate rewrote it.
+fn mapped_line(original: &str, changed: &str, line: u32) -> Option<u32> {
+    use super::fix::Op;
+    let wanted = usize::try_from(line).ok()?;
+    let (mut old, mut new) = (0usize, 0usize);
+    for (op, _) in super::fix::line_ops(original, changed) {
+        match op {
+            Op::Same => {
+                old += 1;
+                new += 1;
+                if old == wanted {
+                    return u32::try_from(new).ok();
+                }
+            }
+            Op::Removed => {
+                old += 1;
+                if old == wanted {
+                    return u32::try_from(new + 1).ok();
+                }
+            }
+            Op::Added => new += 1,
+        }
+    }
+    None
+}
+
+/// The 1-based lines of `changed` that original `line` became: itself when the candidate kept it,
+/// or the lines the candidate wrote in its place when it rewrote it. `None` when the line was
+/// deleted with nothing in its place, or is past the end.
+fn mapped_lines(original: &str, changed: &str, line: u32) -> Option<(u32, u32)> {
+    use super::fix::Op;
+    let wanted = usize::try_from(line).ok()?;
+    let (mut old, mut new) = (0usize, 0usize);
+    let mut replaced: Option<(usize, usize)> = None;
+    for (op, _) in super::fix::line_ops(original, changed) {
+        match op {
+            Op::Same => {
+                if replaced.is_some() {
+                    break;
+                }
+                old += 1;
+                new += 1;
+                if old == wanted {
+                    let new = u32::try_from(new).ok()?;
+                    return Some((new, new));
+                }
+            }
+            Op::Removed => {
+                old += 1;
+                if old == wanted {
+                    replaced = Some((new + 1, new));
+                }
+            }
+            Op::Added => {
+                new += 1;
+                if let Some((_, last)) = replaced.as_mut() {
+                    *last = new;
+                }
+            }
+        }
+    }
+    let (first, last) = replaced?;
+    (last >= first).then_some((u32::try_from(first).ok()?, u32::try_from(last).ok()?))
 }
 
 fn uniquely_nearest(
@@ -231,6 +349,9 @@ fn line_window(source: &str, line: u32, radius: usize) -> (usize, usize) {
 
 fn api_leaf(api: &str) -> String {
     let trimmed = api.trim().trim_end_matches('=').trim();
+    // A call whose method the request names (`handlers[key]()`): the receiver is the name
+    // written in the source.
+    let trimmed = trimmed.split('[').next().unwrap_or(trimmed);
     trimmed
         .rsplit('.')
         .next()
@@ -627,6 +748,8 @@ fn find_call_open(source: &str, start: usize) -> Option<usize> {
     while i < limit {
         match *bytes.get(i)? {
             b'(' => return Some(i),
+            // `handlers[pick(req)](args)`: a computed member's key is no call of its own.
+            b'[' => i = matching_delimiter(source, i, b'[', b']')? + 1,
             b';' | b'{' | b'}' | b'\n' => return None,
             b'\'' | b'"' | b'`' => i = skip_quoted(bytes, i)?,
             b'/' if bytes.get(i + 1) == Some(&b'/') => return None,
@@ -906,6 +1029,69 @@ mod tests {
         assert!(out.contains("await ((function()"), "{out}");
         assert!(out.contains(",fetch(safeTarget))"), "{out}");
         assert_eq!(out.matches("__jsspectorRecordSink").count(), 1);
+    }
+
+    #[test]
+    fn a_candidate_that_moves_the_sink_far_is_bound_where_its_diff_put_it() {
+        // Four `fetch(targetUrl…)` calls: the whole-file fallback is ambiguous, and the fix adds a
+        // helper above the sink that pushes it far past the local search radius.
+        let call = |name: &str| {
+            format!("async function {name}(targetUrl) {{\n  return fetch(targetUrl, {{}});\n}}\n")
+        };
+        let original = [call("a"), call("b"), call("c"), call("d")].concat();
+        let helper = (0..40)
+            .map(|line| format!("  // public-address guard line {line}\n"))
+            .collect::<String>();
+        let changed = original.replacen(
+            "async function c(targetUrl) {\n  return fetch(targetUrl, {});",
+            &format!(
+                "function guard(url) {{\n{helper}  return url;\n}}\nasync function c(targetUrl) {{\n  return fetch(guard(targetUrl), {{}});"
+            ),
+            1,
+        );
+        let mut sink = binding("fetch", 8, 10);
+        sink.arg = "targetUrl".to_owned();
+        // The stale coordinate alone lands inside the new helper, and its nearest compatible call
+        // is the untouched sibling in `b`: the wrong sink.
+        let stale = sink.instrument(&changed).unwrap();
+        assert!(stale.contains(",fetch(targetUrl, {}))"), "{stale}");
+        let out = sink.instrument_changed(&original, &changed).unwrap();
+        assert_eq!(out.matches("__jsspectorRecordSink").count(), 1);
+        assert!(out.contains(",fetch(guard(targetUrl), {}))"), "{out}");
+        assert!(sink.is_present_changed(&original, &changed));
+        // An unchanged sibling call is left alone.
+        assert!(out.starts_with("async function a(targetUrl) {\n  return fetch(targetUrl, {});"));
+        assert!(out.contains("async function b(targetUrl) {\n  return fetch(targetUrl, {});"));
+        // A candidate that does not move the sink binds exactly as before.
+        let unmoved = original.replacen("async function d(", "async function dd(", 1);
+        assert_eq!(
+            sink.instrument_changed(&original, &unmoved).unwrap(),
+            sink.instrument(&unmoved).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_rewritten_line_maps_to_every_line_written_in_its_place() {
+        let original = "a\nb\nsink\nc\n";
+        assert_eq!(mapped_lines(original, "a\nb\nsink\nc\n", 3), Some((3, 3)));
+        assert_eq!(
+            mapped_lines(original, "x\na\nb\nsink\nc\n", 3),
+            Some((4, 4))
+        );
+        assert_eq!(
+            mapped_lines(original, "a\nb\ncheck\nguarded sink\nc\n", 3),
+            Some((3, 4))
+        );
+        assert_eq!(mapped_lines(original, "a\nb\nc\n", 3), None);
+    }
+
+    #[test]
+    fn mapped_lines_follow_insertions_and_rewrites() {
+        let original = "a\nb\nsink\nc\n";
+        assert_eq!(mapped_line(original, "x\ny\na\nb\nsink\nc\n", 3), Some(5));
+        assert_eq!(mapped_line(original, "a\nb\nguarded sink\nc\n", 3), Some(3));
+        assert_eq!(mapped_line(original, original, 3), Some(3));
+        assert_eq!(mapped_line(original, original, 9), None);
     }
 
     #[test]

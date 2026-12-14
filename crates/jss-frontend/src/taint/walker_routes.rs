@@ -1549,6 +1549,27 @@ impl Walker<'_> {
 
     /// Text an expression stands for: a literal path, a field of the current table row, or a
     /// constant (an enum member or `const` string, here or in an imported module).
+    /// Whether `expr` is a whole request object that carries every field the client sends: a
+    /// parsed body or query (`req.body`, `ctx.request.body`), a local bound to one, or an object
+    /// literal that spreads one (`{ ...req.body, owner: id }`).
+    pub(super) fn whole_request(&self, expr: &Expression<'_>, env: &Env) -> bool {
+        match expr.get_inner_expression() {
+            Expression::Identifier(id) => env.whole.contains(id.name.as_str()),
+            Expression::ObjectExpression(object) => object.properties.iter().any(|property| {
+                matches!(property, ObjectPropertyKind::SpreadProperty(spread)
+                    if self.whole_request(&spread.argument, env))
+            }),
+            Expression::AwaitExpression(inner) => self.whole_request(&inner.argument, env),
+            other => guards::path_key(other).is_some_and(|key| {
+                key.rsplit('.')
+                    .next()
+                    .is_some_and(|last| has(&m().object_props, last))
+                    && key.contains('.')
+                    && env.is_request_object(&key)
+            }),
+        }
+    }
+
     pub(super) fn resolve_text(&self, expr: &Expression<'_>, env: &Env) -> Option<String> {
         // A template literal with interpolations (`` `${prefix}/*name` ``): resolve each `${..}`
         // part and interleave it with the literal quasis, so a configurable prefix with a resolvable
@@ -1801,7 +1822,7 @@ impl Walker<'_> {
     /// The classes a regular expression's captures are safe for: a literal, a local
     /// `const re = /.../`, or a property of a local or imported object of them
     /// (`regexes.profile` from `lib/utils/location.js`).
-    pub(super) fn regex_mask(&self, expr: &Expression<'_>, env: &Env) -> Option<u8> {
+    pub(super) fn regex_mask(&self, expr: &Expression<'_>, env: &Env) -> Option<ClassMask> {
         if is_regex(expr) {
             return Some(capture_mask(expr));
         }
@@ -2011,6 +2032,15 @@ impl Walker<'_> {
             if sink_for_api(&summary.api).is_some_and(|s| has(&s.ignore_kinds, origin.kind)) {
                 continue;
             }
+            // A method a page's own data names (a component's props, the DOM, a frame message)
+            // reaches nothing an attacker chose: the same rule the engine applies where it first
+            // sees the call.
+            if summary.class == VulnClass::UnsafeReflection
+                && (has(&m().page_kinds, origin.kind)
+                    || m().props_kind.as_deref() == Some(origin.kind))
+            {
+                continue;
+            }
             // Preserve the sink-side shape while this finding is turned into another summary.
             // Without this, a first helper can establish that text is built HTML/SQL, but a
             // second helper loses that fact: the current call is accepted, then its transitive
@@ -2184,6 +2214,56 @@ impl Walker<'_> {
         if confined {
             return;
         }
+        // An option that makes the call a sink at all: `parseXml(xml, { noent: true })`.
+        if !sink.enabled_by.is_empty()
+            && !arguments
+                .iter()
+                .skip(1)
+                .filter_map(Argument::as_expression)
+                .any(|e| {
+                    sink.enabled_by.iter().any(|key| {
+                        object_prop(e, &[key.as_str()]).is_some_and(|v| {
+                            !matches!(v.get_inner_expression(), Expression::BooleanLiteral(b) if !b.value)
+                        })
+                    })
+                })
+        {
+            return;
+        }
+        // A call that is a sink only for some names: `res.setHeader('Location', url)`.
+        if !sink.named.is_empty() {
+            let name = arguments
+                .first()
+                .and_then(Argument::as_expression)
+                .and_then(|first| match first.get_inner_expression() {
+                    Expression::StringLiteral(literal) => literal.value.as_str().map(str::to_owned),
+                    other => self.resolve_text(other, env),
+                });
+            if !name.is_some_and(|name| {
+                sink.named
+                    .iter()
+                    .any(|named| named.eq_ignore_ascii_case(name.trim()))
+            }) {
+                return;
+            }
+        }
+        // An argument that is exactly a request object checked for this class
+        // (`/<!DOCTYPE/.test(req.body)` before `parseXml(req.body)`); see [`exact_key`].
+        let bit = class_bit(sink.class);
+        let exact_clean: Vec<Option<Origin>> = taints
+            .iter()
+            .enumerate()
+            .map(|(index, taint)| {
+                let checked = arguments
+                    .get(index)
+                    .and_then(Argument::as_expression)
+                    .and_then(guards::path_key)
+                    .and_then(|key| env.partial.get(&exact_key(&key)))
+                    .is_some_and(|classes| classes & bit != 0);
+                if checked { None } else { taint.clone() }
+            })
+            .collect();
+        let taints = exact_clean.as_slice();
         let mut severity = sink.severity;
         let mut rules: Vec<ArgRule> = sink.args.clone();
         // An option that escalates: `spawn(cmd, args, { shell: true })`.
@@ -2272,6 +2352,38 @@ impl Walker<'_> {
                 ArgRule::Object(index) => (index, self.object_query(index, arguments, taints, env)),
                 // `knex('t').orderByRaw('"t"."' + field + '"')`: text that is SQL by contract.
                 ArgRule::Fragment(index) => (index, taints.get(index).cloned().flatten()),
+                // `User.create(req.body)`: every field the client sends; with option keys, the
+                // object under one of them (`create({ data: req.body })`).
+                ArgRule::Whole(index) => {
+                    let argument = arguments.get(index).and_then(Argument::as_expression);
+                    let nested = argument
+                        .filter(|e| {
+                            !sink.option_keys.is_empty()
+                                && matches!(
+                                    e.get_inner_expression(),
+                                    Expression::ObjectExpression(_)
+                                )
+                        })
+                        .and_then(|e| {
+                            let keys: Vec<&str> =
+                                sink.option_keys.iter().map(String::as_str).collect();
+                            object_prop(e, &keys)
+                        });
+                    let origin = match (nested, argument) {
+                        (Some(value), _) => self
+                            .whole_request(value, env)
+                            .then(|| {
+                                let mut probe = env.clone();
+                                self.expr(value, &mut probe)
+                            })
+                            .flatten(),
+                        (None, Some(value)) if self.whole_request(value, env) => {
+                            taints.get(index).cloned().flatten()
+                        }
+                        _ => None,
+                    };
+                    (index, origin.filter(|o| o.object))
+                }
                 // `database.find('_User', { token })`: a data-access wrapper that takes the
                 // collection's name first.
                 ArgRule::ObjectAfterName(index) => {
@@ -2304,17 +2416,23 @@ impl Walker<'_> {
                         .is_some_and(|e| {
                             matches!(e.get_inner_expression(), Expression::ObjectExpression(_))
                         });
+                    // A sink that names its URL's keys (`res.writeHead(302, { Location: url })`) takes
+                    // the URL only under them: a whole object there (`res.writeHead(200, headers)`)
+                    // is the response's headers.
                     let direct = taints
                         .get(index)
                         .cloned()
                         .flatten()
-                        .filter(|o| o.prefix && !is_object);
+                        .filter(|o| o.prefix && !is_object && sink.option_keys.is_empty());
                     let from_options = arguments
                         .get(index)
                         .and_then(Argument::as_expression)
                         .and_then(|e| {
-                            let keys: Vec<&str> =
-                                m().url_option_keys.iter().map(String::as_str).collect();
+                            let keys: Vec<&str> = if sink.option_keys.is_empty() {
+                                m().url_option_keys.iter().map(String::as_str).collect()
+                            } else {
+                                sink.option_keys.iter().map(String::as_str).collect()
+                            };
                             object_prop(e, &keys)
                         })
                         .and_then(|value| {

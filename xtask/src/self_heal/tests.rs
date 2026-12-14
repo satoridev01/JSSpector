@@ -1085,3 +1085,32 @@ fn agent_transcripts_are_bounded_but_the_pipe_is_fully_drained() -> Result<()> {
     assert!(output.ends_with(b"[jsspector: transcript truncated]\n"));
     Ok(())
 }
+
+#[test]
+fn repair_patches_may_not_name_the_benchmark_project() {
+    let diff = "+++ b/crates/jss-frontend/src/taint/tests.rs\n\
+                +    // Widget-Hub: regex allowlist before path.join\n\
+                +    let owner = \"acmelabs\";\n\
+                 context line mentioning widget-hub is not added\n";
+    let never = |_: &str| false;
+    assert_eq!(
+        leaked_project_names(diff, "acmelabs/widget-hub", never),
+        ["acmelabs", "widget-hub"]
+    );
+    assert_eq!(
+        leaked_project_names(diff, "https://github.com/acmelabs/widget-hub.git", never),
+        ["acmelabs", "widget-hub"]
+    );
+    // A name JSSpector already uses is vocabulary (a modeled framework), not an identity leak.
+    let known = |name: &str| name == "widget-hub";
+    assert_eq!(
+        leaked_project_names(diff, "acmelabs/widget-hub", known),
+        ["acmelabs"]
+    );
+    // Tokens must stand alone, and very short names are not judged.
+    let neutral = "+    // A repository handler in my-repo-tools, then an api call\n";
+    assert!(leaked_project_names(neutral, "someone/repo", never).is_empty());
+    assert!(leaked_project_names(neutral, "someone/api", never).is_empty());
+    assert!(names_token("see Widget-Hub.", "widget-hub"));
+    assert!(!names_token("widget-hub-fork", "widget-hub"));
+}

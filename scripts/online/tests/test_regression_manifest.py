@@ -100,6 +100,18 @@ class VerifiedResearchImportTests(unittest.TestCase):
         self.assertEqual(first[2:6], ["reports", "search", "--tag", "campaign:verified_research"])
         self.assertGreater(first.index("--page"), first.index("search"))
 
+    def test_text_only_empty_issue_listing_is_an_empty_page(self) -> None:
+        completed = mock.Mock(stdout="No issues found\n")
+        with mock.patch.object(manifest.subprocess, "run", return_value=completed):
+            items = manifest.paged_items(["issues", "report-without-issues"], env={})
+        self.assertEqual(items, [])
+
+    def test_other_non_json_output_still_fails_loudly(self) -> None:
+        completed = mock.Mock(stdout="Unexpected banner\n")
+        with mock.patch.object(manifest.subprocess, "run", return_value=completed):
+            with self.assertRaisesRegex(RuntimeError, "non-JSON output"):
+                manifest.paged_items(["issues", "report"], env={})
+
     def test_only_peer_reviewed_current_dynamic_proofs_become_private_cases(self) -> None:
         report = {
             "id": "report-1",

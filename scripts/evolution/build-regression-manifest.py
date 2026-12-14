@@ -83,6 +83,9 @@ def external_negative_cases(path: Path | None) -> list[dict[str, Any]]:
     return accepted
 
 
+EMPTY_ISSUE_LISTING = "No issues found"
+
+
 def command_json(argv: list[str], *, env: dict[str, str] | None = None) -> Any:
     completed = subprocess.run(
         argv,
@@ -92,7 +95,16 @@ def command_json(argv: list[str], *, env: dict[str, str] | None = None) -> Any:
         text=True,
         env=env,
     )
-    return json.loads(completed.stdout)
+    if completed.stdout.strip() == EMPTY_ISSUE_LISTING:
+        # Satori CLIs older than the --json listing fix print this text for an execution without
+        # issues even under --json. It is an empty page, not a failure.
+        return {"total": 0, "items": []}
+    try:
+        return json.loads(completed.stdout)
+    except json.JSONDecodeError as error:
+        raise RuntimeError(
+            f"{' '.join(argv[:4])} printed non-JSON output: {completed.stdout[:200]!r}"
+        ) from error
 
 
 def paged_items(

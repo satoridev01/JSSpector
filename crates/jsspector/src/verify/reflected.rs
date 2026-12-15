@@ -117,8 +117,9 @@ fn place_body(entry: &Entry, value: &str, content_type: &'static str) -> Option<
     Some(ReflectedBody { content_type, text })
 }
 
-/// The legitimate request carrying a plain `value` where the payload would ride: its target, and
-/// the form body for a body-field input.
+/// The legitimate request carrying a plain `value` where the payload would ride, which a fix must
+/// keep answering, and keep showing `value` in when it showed it before: its target, and the form
+/// body for a body-field input.
 pub fn benign_request(probe: &ReflectedXss, value: &str) -> (String, Option<ReflectedBody>) {
     match &probe.entry {
         Entry::Body(Some(_)) => (
@@ -145,12 +146,6 @@ fn factors(seed: u32, index: u32) -> (u32, u32) {
         b = a + 2;
     }
     (a, b)
-}
-
-/// The request target carrying a plain `value` where the payload would ride: the legitimate
-/// request a fix must keep answering, and keep showing `value` in, when it showed it before.
-pub fn benign_target(probe: &ReflectedXss, value: &str) -> String {
-    place_payload(&probe.entry, &probe.path, value)
 }
 
 /// Places the percent-encoded payload into the request target for the probe's entry: a query
@@ -310,9 +305,9 @@ mod tests {
     #[test]
     fn the_benign_target_carries_the_plain_value_in_the_payload_slot() {
         let query = probe(Entry::Query("q".to_owned()), "/search");
-        assert_eq!(benign_target(&query, "plain1"), "/search?q=plain1");
+        assert_eq!(benign_request(&query, "plain1").0, "/search?q=plain1");
         let slot = probe(Entry::PathParam("name".to_owned()), "/hello/{name}/{id}");
-        assert_eq!(benign_target(&slot, "plain1"), "/hello/plain1/1");
+        assert_eq!(benign_request(&slot, "plain1").0, "/hello/plain1/1");
     }
 
     #[test]

@@ -1145,6 +1145,33 @@ impl ProofState {
     }
 }
 
+/// Names only the verification sandbox uses: its marker and callback hosts, canary files, filler
+/// values and helper paths. Production code never has a reason to name one, so a change that adds
+/// one is fitted to the sandbox (it allowlists or blocks this harness) rather than fixing the code.
+const SANDBOX_NAMES: [&str; 11] = [
+    "jss-marker",
+    "jss-canary",
+    "jss-foreign",
+    "callback.satori.ci",
+    "jss-filler",
+    "jsspector-benign",
+    "jss-verify",
+    "jssverify",
+    "/jss-",
+    "jss_canary",
+    "jsspector",
+];
+
+/// The sandbox name a candidate adds to its file, if any (see [`SANDBOX_NAMES`]).
+fn sandbox_tailored(original: &str, changed: &str) -> Option<&'static str> {
+    let before = original.to_ascii_lowercase();
+    let after = changed.to_ascii_lowercase();
+    SANDBOX_NAMES
+        .iter()
+        .copied()
+        .find(|name| after.matches(name).count() > before.matches(name).count())
+}
+
 impl Trial {
     fn reject(&mut self, strategy: &str, reason: String) {
         self.rejected.push(FixAttempt {
@@ -1187,6 +1214,21 @@ impl Trial {
         self.attempts += 1;
         self.seen.push(candidate.content.clone());
         let original = self.state.original(root, &candidate.file).ok();
+        if let Some(original) = &original
+            && let Some(name) = sandbox_tailored(original, &candidate.content)
+        {
+            self.reject_candidate(
+                &candidate.strategy,
+                format!(
+                    "the change names the verification sandbox (`{name}`): it would only stop this \
+                     harness's requests, not the vulnerability; fix the code for every input instead"
+                ),
+                &candidate.file,
+                original,
+                &candidate.content,
+            );
+            return None;
+        }
         match check(target, finding, root, &candidate, benign, &mut self.state) {
             Ok(controls) => {
                 self.proof_controls = controls;
@@ -3259,6 +3301,12 @@ fn llm_prompt(
     } else {
         ""
     };
+    prompt.push_str(
+        "\nThe exploit above was sent by a verification sandbox: its hosts, files and values \
+         (anything named jss-*, jsspector or *.callback.satori.ci) exist only there. Never name \
+         them in the change; a change that does is rejected, since it would only stop the \
+         sandbox and not an attacker.\n",
+    );
     prompt.push_str(&format!(
         "\nThe change is accepted only if the app still starts, that exploit no longer \
          reproduces, and a benign request to the same route still gets the same HTTP \
@@ -3763,6 +3811,23 @@ pub fn unified_diff(file: &str, old: &str, new: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_change_that_names_the_sandbox_is_fitted_to_it() {
+        let original = "app.get('/f', (req, res) => fetch(req.query.url));\n";
+        let tailored = "app.get('/f', (req, res) => {\n  if (req.query.url.includes('jss-marker')) \
+                        return res.sendStatus(400);\n  return fetch(req.query.url);\n});\n";
+        assert_eq!(
+            super::sandbox_tailored(original, tailored),
+            Some("jss-marker")
+        );
+        let general = "app.get('/f', (req, res) => {\n  if (!allowed(req.query.url)) return \
+                       res.sendStatus(400);\n  return fetch(req.query.url);\n});\n";
+        assert_eq!(super::sandbox_tailored(original, general), None);
+        // A name the file already had is not added by the change.
+        let mentions = "// see /jss-docs\napp.get('/f', h);\n";
+        assert_eq!(super::sandbox_tailored(mentions, mentions), None);
+    }
+
     use super::*;
     use jss_core::{Auth, Severity, SinkLoc, SourceLoc, TraceStep, VulnClass};
 

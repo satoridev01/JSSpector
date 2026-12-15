@@ -305,6 +305,56 @@ class PeerReviewTests(unittest.TestCase):
         self.assertEqual(bundles[0].artifact_sha256, bundles[1].artifact_sha256)
         self.assertNotIn("root", evidence["report"])
 
+    def test_precedents_and_prior_errors_reach_the_prompt_but_not_the_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subject = root / "subject"
+            subject.mkdir()
+            selected = finding()
+            plain = peer_review.prepare_review_bundle(
+                root / "plain",
+                subject=subject,
+                repository="owner/repo",
+                revision="abc123",
+                report={"findings": [selected]},
+                finding=selected,
+            )
+            informed = peer_review.prepare_review_bundle(
+                root / "informed",
+                subject=subject,
+                repository="owner/repo",
+                revision="abc123",
+                report={"findings": [selected]},
+                finding=selected,
+                precedents=[
+                    {
+                        "revision": "old",
+                        "reviewed_at": "2026-12-01T00:00:00+00:00",
+                        "verdict": {
+                            "decision": "publish_unfixed",
+                            "exploit": {"verdict": "real"},
+                            "agents": [{"conclusion": "x" * 5_000}],
+                            "dissent": ["a local tool, but the input crosses HTTP"],
+                        },
+                    }
+                ],
+                prior_errors=["delete_false_positive needs a concrete exploit refutation"],
+            )
+            plain_prompt = plain.prompt.read_text()
+            prompt = informed.prompt.read_text()
+        self.assertEqual(plain.artifact_sha256, informed.artifact_sha256)
+        self.assertNotIn("<BEGIN_UNTRUSTED_PRECEDENTS_JSON>", plain_prompt)
+        self.assertNotIn("rejected your earlier verdict", plain_prompt)
+        self.assertIn("<BEGIN_UNTRUSTED_PRECEDENTS_JSON>", prompt)
+        self.assertIn('"decision": "publish_unfixed"', prompt)
+        self.assertIn("a local tool, but the input crosses HTTP", prompt)
+        self.assertNotIn("x" * (peer_review.MAX_PRECEDENT_CHARS + 1), prompt)
+        self.assertIn("rejected your earlier verdict", prompt)
+        self.assertIn("needs a concrete exploit refutation", prompt)
+        # Intended use is dissent, never a refutation.
+        self.assertIn("never a refutation", plain_prompt)
+        self.assertIn("Record such an\n  argument in `dissent`", plain_prompt)
+
     def test_command_pins_opus_effort_schema_and_disables_tools_and_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             bundle = self.prepare(Path(temporary))

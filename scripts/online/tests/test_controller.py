@@ -760,8 +760,9 @@ class ControllerTests(unittest.TestCase):
                 collaboration_receipt=self.peer_receipt(bundle),
             )
 
-        def retry_fix(selected, feedback):
+        def retry_fix(selected, feedback, attempt=1):
             self.assertEqual(selected["fingerprint"], "verified")
+            self.assertEqual(attempt, 1)
             feedback_seen.append(feedback)
             return controller.ResearchResult(
                 repository="owner/repo",
@@ -793,6 +794,8 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(len(feedback_seen), 1)
         self.assertIn("unrelated prompt string", feedback_seen[0])
         self.assertIn("Rejected fix status: rejected", feedback_seen[0])
+        # The rejected change itself goes back, so the next candidate does not repeat it.
+        self.assertIn("Rejected change:\n--- a/a.js", feedback_seen[0])
         self.assertEqual(len(reviewed.runs), 2)
         self.assertEqual(len(reviewed.approved), 1)
         self.assertTrue(reviewed.result.fix_proven)
@@ -868,7 +871,7 @@ class ControllerTests(unittest.TestCase):
                     state=state,
                     state_path=root / "state.json",
                     state_lock=threading.Lock(),
-                    retry_fix=lambda selected, feedback: retries.append(feedback) or controller.ResearchResult(
+                    retry_fix=lambda selected, feedback, attempt=1: retries.append(feedback) or controller.ResearchResult(
                         repository="owner/repo",
                         revision="abc123",
                         report={"findings": [finding]},
@@ -876,10 +879,187 @@ class ControllerTests(unittest.TestCase):
                     ),
                 )
 
-        self.assertEqual(len(retries), 1)
-        self.assertEqual(len(reviewed.runs), 2)
+        # Every round's objections reach the next retry, up to the retry limit.
+        self.assertEqual(len(retries), controller.MAX_PEER_FIX_RETRIES)
+        self.assertEqual(len(reviewed.runs), controller.MAX_PEER_FIX_RETRIES + 1)
+        self.assertIn("Review round 1:", retries[-1])
+        self.assertIn(f"Review round {controller.MAX_PEER_FIX_RETRIES}:", retries[-1])
         self.assertEqual(reviewed.result.findings[0]["fix"]["outcome"], "unproven")
         self.assertFalse(reviewed.result.fix_proven)
+
+    def review_verdict(self, bundle, decision, *, fix_status="rejected", raw=None):
+        raw = raw or {"finding_fingerprint": "verified", "decision": decision}
+        verdict = controller.peer_review.PeerReviewVerdict(
+            decision=decision,
+            fingerprint="verified",
+            reviewed_commit="abc123",
+            artifact_sha256=bundle.artifact_sha256,
+            exploit_verdict="real",
+            exploit_reproduced=True,
+            cia=("confidentiality",),
+            sink_observed=True,
+            fix_status=fix_status,
+            diff_sha256=None,
+            exploit_blocked=False,
+            legitimate_behavior_preserved=True,
+            recipe_action="none",
+            recipe_stage_sha256=None,
+            recipe_anonymous=True,
+            recipe_safe_to_publish=False,
+            dissent=(),
+            operational_errors=(),
+            raw=raw,
+        )
+        return controller.peer_review.PeerReviewRun(
+            bundle=bundle,
+            elapsed_s=1.0,
+            returncode=0,
+            verdict=verdict,
+            collaboration_receipt=self.peer_receipt(bundle),
+        )
+
+    def review_args(self):
+        return Namespace(
+            claude_cli="claude",
+            peer_review_model="claude-opus-5-5",
+            peer_review_reasoning="medium",
+            peer_review_timeout=600,
+        )
+
+    def test_an_invalid_verdict_is_reviewed_once_more_with_the_reason(self) -> None:
+        finding = {"fingerprint": "verified", "exploitation": {"outcome": "verified"}}
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            report={"findings": [finding]},
+            findings=(finding,),
+        )
+        prompts: list[str] = []
+
+        def review(bundle, _config, **_kwargs):
+            prompts.append(bundle.prompt.read_text(encoding="utf-8"))
+            if len(prompts) == 1:
+                return controller.peer_review.PeerReviewRun(
+                    bundle=bundle,
+                    elapsed_s=1.0,
+                    returncode=65,
+                    error="peer-review-invalid-verdict: delete_false_positive needs a "
+                    "concrete exploit refutation",
+                )
+            return self.review_verdict(bundle, "publish_unfixed", fix_status="absent")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            state = {"schema_version": 2, "processed": {}, "synced": {}, "reviews": {}}
+            with mock.patch.object(controller.peer_review, "run_peer_review", side_effect=review):
+                reviewed = controller.review_repository(
+                    result,
+                    checkout=checkout,
+                    args=self.review_args(),
+                    run_dir=root,
+                    lane="no-ai",
+                    state=state,
+                    state_path=root / "state.json",
+                    state_lock=threading.Lock(),
+                )
+
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("rejected your earlier verdict", prompts[0])
+        self.assertIn("rejected your earlier verdict", prompts[1])
+        self.assertIn("needs a concrete exploit refutation", prompts[1])
+        self.assertEqual(reviewed.failed, 0)
+        self.assertEqual(len(reviewed.approved), 1)
+
+    def test_a_fix_still_wanted_after_the_retries_is_published_without_one(self) -> None:
+        finding = {
+            "fingerprint": "verified",
+            "exploitation": {"outcome": "verified"},
+            "fix": {"outcome": "unproven", "attempts": 3},
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            report={"findings": [finding]},
+            findings=(finding,),
+        )
+
+        def review(bundle, _config, **_kwargs):
+            return self.review_verdict(
+                bundle,
+                "retry_fix",
+                raw={
+                    "finding_fingerprint": "verified",
+                    "decision": "retry_fix",
+                    "agents": [{"conclusion": "the exploit is real; the fix is missing"}],
+                },
+            )
+
+        attempts: list[int] = []
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            checkout.mkdir()
+            state = {"schema_version": 2, "processed": {}, "synced": {}, "reviews": {}}
+            with mock.patch.object(controller.peer_review, "run_peer_review", side_effect=review):
+                reviewed = controller.review_repository(
+                    result,
+                    checkout=checkout,
+                    args=self.review_args(),
+                    run_dir=root,
+                    lane="no-ai",
+                    state=state,
+                    state_path=root / "state.json",
+                    state_lock=threading.Lock(),
+                    # The verifier finds no new fix: no further round can help.
+                    retry_fix=lambda selected, feedback, attempt=1: attempts.append(attempt),
+                )
+
+        self.assertEqual(attempts, [1])
+        self.assertEqual(reviewed.inconclusive, 0)
+        self.assertEqual(len(reviewed.approved), 1)
+        published = reviewed.result.findings[0]
+        self.assertEqual(published["peer_review"]["decision"], "publish_unfixed")
+        self.assertEqual(
+            published["peer_review"]["controller_decision"]["reviewer_decision"], "retry_fix"
+        )
+        self.assertEqual(published["fix"]["outcome"], "unproven")
+
+    def test_earlier_verdicts_on_the_same_finding_reach_the_review(self) -> None:
+        state = {
+            "reviews": {
+                "a" * 64: {
+                    "repository": "owner/repo",
+                    "fingerprint": "verified",
+                    "revision": "old",
+                    "reviewed_at": "2026-12-01T00:00:00+00:00",
+                    "verdict": {"decision": "publish_unfixed"},
+                },
+                "b" * 64: {
+                    "repository": "owner/repo",
+                    "fingerprint": "other",
+                    "verdict": {"decision": "delete_false_positive"},
+                },
+                "c" * 64: {
+                    "repository": "owner/repo",
+                    "fingerprint": "verified",
+                    "revision": "newer",
+                    "reviewed_at": "2026-12-10T00:00:00+00:00",
+                    "verdict": {"decision": "publish_fixed"},
+                },
+            }
+        }
+        found = controller.precedents_for(state, "owner/repo", "verified")
+        self.assertEqual([item["revision"] for item in found], ["newer", "old"])
+        self.assertEqual(controller.precedents_for(state, "other/repo", "verified"), [])
+
+    def test_accumulated_feedback_keeps_every_round_within_the_limit(self) -> None:
+        rounds = ["Review round 1:\n" + "a" * 50, "Review round 2:\n" + "b" * 50]
+        text = controller.accumulated_fix_feedback(rounds, limit=60)
+        self.assertLessEqual(len(text), 60)
+        self.assertIn("Review round 1", text)
+        self.assertIn("Review round 2", text)
 
     def test_peer_review_binds_an_anonymous_fix_stage_before_promotion(self) -> None:
         finding = {
@@ -1773,6 +1953,11 @@ class ControllerTests(unittest.TestCase):
                     kwargs["environment"]["JSS_VERIFY_PROBE_BUDGET_S"],
                     str(budgets.candidate_hard_s - 30),
                 )
+                # The verifier stops a launch before the watchdog's startup deadline fires.
+                self.assertEqual(
+                    kwargs["environment"]["JSS_VERIFY_STARTUP_BUDGET_S"],
+                    str(budgets.startup_s - 30),
+                )
                 output = Path(command[command.index("--output") + 1])
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_text(
@@ -2022,6 +2207,11 @@ class ControllerTests(unittest.TestCase):
         args = controller.parse_args(["--learn-fixes", "--satori-sync"])
         self.assertTrue(args.learn_fixes)
         self.assertTrue(args.satori_sync)
+
+    def test_startup_budget_stays_under_the_watchdog(self) -> None:
+        self.assertEqual(controller.startup_budget_s(300), 270)
+        self.assertEqual(controller.startup_budget_s(180), 150)
+        self.assertEqual(controller.startup_budget_s(40), 30)
 
     def test_adaptive_budget_only_extends_on_positive_evidence(self) -> None:
         budget = controller.VerificationBudgetState(

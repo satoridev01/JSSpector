@@ -292,6 +292,13 @@ class VerificationBudgetState:
         return None
 
 
+def startup_budget_s(startup_s: int) -> int:
+    """Seconds the verifier lets one candidate's app take to answer: under the watchdog's startup
+    deadline by enough margin for the launch to stop and its candidate to report the skip before the
+    watchdog fires and takes every candidate still queued with it."""
+    return max(30, startup_s - 30)
+
+
 def probe_budget_s(candidate_hard_s: int) -> int:
     """Seconds the verifier lets one candidate probe without a sink signal: under the watchdog's
     hard deadline by enough margin for the candidate to wind down before the watchdog fires. The
@@ -2823,6 +2830,11 @@ def verify_repository(
                     # stops two budgets after the first one, so a sink the app runs on every
                     # request cannot spend the repository's whole budget on one candidate.
                     "JSS_VERIFY_PROBE_BUDGET_S": str(probe_budget_s(candidate_hard_timeout)),
+                    # The same for a launch: the verifier bounds the image build, every wait for
+                    # the app to listen and every relaunch by what is left of this, and reports the
+                    # candidate skipped when it runs out, instead of the watchdog killing the whole
+                    # verification. A launch that failed is not tried again for later candidates.
+                    "JSS_VERIFY_STARTUP_BUDGET_S": str(startup_budget_s(startup_timeout)),
                     **(
                         {"JSS_EXPLOIT_PLAN": str(exploit_plan)}
                         if exploit_plan is not None and exploit_plan.is_file()
@@ -3009,8 +3021,47 @@ def peer_review_config(args: argparse.Namespace) -> peer_review.PeerReviewConfig
     )
 
 
-def peer_fix_feedback(verdict: Mapping[str, Any], limit: int = 24_000) -> str | None:
-    """The reviewers' objections to a rejected fix, as fix-retry feedback for the verifier."""
+# How many times reviewers' objections send a rejected fix back to the verifier before the confirmed
+# exploit is published without a fix. Each round costs one verification of one finding.
+MAX_PEER_FIX_RETRIES = 3
+PEER_FIX_FEEDBACK_LIMIT = 24_000
+REJECTED_DIFF_LIMIT = 6_000
+
+
+def accumulated_fix_feedback(rounds: list[str], limit: int = PEER_FIX_FEEDBACK_LIMIT) -> str:
+    """Every review round's objections, oldest first, so a retry addresses all of them at once
+    instead of only the latest. Each round keeps an equal share of the limit."""
+
+    share = max(1, limit // max(1, len(rounds)))
+    return "\n\n".join(round_text[:share] for round_text in rounds)[:limit]
+
+
+def precedents_for(
+    state: Mapping[str, Any], repository: str, fingerprint: str, *, limit: int = 3
+) -> list[dict[str, Any]]:
+    """Earlier stored verdicts on the same finding of the same repository, newest first."""
+
+    reviews = state.get("reviews")
+    found = [
+        review
+        for review in (reviews.values() if isinstance(reviews, dict) else ())
+        if isinstance(review, dict)
+        and review.get("repository") == repository
+        and review.get("fingerprint") == fingerprint
+        and isinstance(review.get("verdict"), dict)
+    ]
+    found.sort(key=lambda review: str(review.get("reviewed_at") or ""), reverse=True)
+    return found[:limit]
+
+
+def peer_fix_feedback(
+    verdict: Mapping[str, Any],
+    limit: int = PEER_FIX_FEEDBACK_LIMIT,
+    *,
+    rejected_diff: str | None = None,
+) -> str | None:
+    """The reviewers' objections to a rejected fix, as fix-retry feedback for the verifier, with
+    the rejected change itself so the next candidate does not propose it again."""
 
     parts: list[str] = []
     agents = verdict.get("agents")
@@ -3025,6 +3076,10 @@ def peer_fix_feedback(verdict: Mapping[str, Any], limit: int = 24_000) -> str | 
     fix = verdict.get("fix")
     if isinstance(fix, dict) and isinstance(fix.get("status"), str):
         parts.append(f"Rejected fix status: {fix['status']}")
+    if not any(part.strip() for part in parts):
+        return None
+    if isinstance(rejected_diff, str) and rejected_diff.strip():
+        parts.append(f"Rejected change:\n{rejected_diff[:REJECTED_DIFF_LIMIT]}")
     feedback = "\n".join(parts)[:limit]
     return feedback if feedback.strip() else None
 
@@ -3039,13 +3094,16 @@ def review_repository(
     state: dict[str, Any],
     state_path: Path,
     state_lock: threading.Lock,
-    retry_fix: Callable[[dict[str, Any], str], ResearchResult | None] | None = None,
+    retry_fix: Callable[[dict[str, Any], str, int], ResearchResult | None] | None = None,
 ) -> ReviewedResult:
     """Run or resume one independent, schema-bound review per verified finding.
 
-    When the reviewers confirm the exploit but reject a fix the verifier had proven, `retry_fix`
-    (if given) verifies that finding once more with their objections as fix feedback, and the new
-    fix replaces the rejected one only if a fresh review publishes it as fixed.
+    Each review sees the earlier verdicts on the same finding, and a verdict the controller rejects
+    as invalid is reviewed once more with the reason. When the reviewers confirm the exploit but
+    reject its fix, `retry_fix` (if given) verifies that finding again with every round's objections
+    as fix feedback, up to `MAX_PEER_FIX_RETRIES` times; a new fix replaces the rejected one only if
+    a fresh review publishes it as fixed. A confirmed exploit whose fix the reviewers still want
+    redone after that is published without a fix.
     """
 
     if result.report is None or result.revision is None or not result.findings:
@@ -3083,6 +3141,8 @@ def review_repository(
             / "peer-reviews"
             / f"{slug}.{lane}.{index + 1}-{fingerprint[:16]}"
         )
+        with state_lock:
+            precedents = precedents_for(state, result.repository, fingerprint)
         bundle = peer_review.prepare_review_bundle(
             review_root,
             subject=checkout,
@@ -3095,6 +3155,7 @@ def review_repository(
             exploit_recipe_stage=exploit_stage_value,
             exploit_recipe_stage_sha256=exploit_stage_sha256,
             config=config,
+            precedents=precedents,
         )
         emit_event(
             "peer_review_started",
@@ -3156,6 +3217,46 @@ def review_repository(
                     verdict=None,
                     error=f"peer-review-invalid-collaboration-receipt: {error}",
                 )
+        if (
+            review_run.verdict is None
+            and not SHUTDOWN.is_set()
+            and (review_run.error or "").startswith("peer-review-invalid-verdict:")
+        ):
+            # A verdict that breaks the rules (a deletion without a refutation, a publication
+            # without its proof) is not the reviewer's last word: ask once more, with the reason.
+            runs.append(review_run)
+            log(
+                f"PEER_REVIEW_REREVIEW {result.repository}@{result.revision} "
+                f"fingerprint={fingerprint} reason={review_run.error}"
+            )
+            bundle = peer_review.prepare_review_bundle(
+                review_root.with_name(f"{review_root.name}-rereview"),
+                subject=checkout,
+                repository=result.repository,
+                revision=result.revision,
+                report=result.report,
+                finding=finding,
+                recipe_stage=fix_stage_value,
+                recipe_stage_sha256=fix_stage_sha256,
+                exploit_recipe_stage=exploit_stage_value,
+                exploit_recipe_stage_sha256=exploit_stage_sha256,
+                config=config,
+                precedents=precedents,
+                prior_errors=(review_run.error or "",),
+            )
+            review_run = peer_review.run_peer_review(bundle, config, cancel_event=SHUTDOWN)
+            if review_run.verdict is not None:
+                try:
+                    peer_review.validate_collaboration_receipt(
+                        review_run.collaboration_receipt, config, bundle
+                    )
+                except ValueError as error:
+                    review_run = replace(
+                        review_run,
+                        returncode=65,
+                        verdict=None,
+                        error=f"peer-review-invalid-collaboration-receipt: {error}",
+                    )
         runs.append(review_run)
         if review_run.verdict is None:
             if SHUTDOWN.is_set():
@@ -3224,18 +3325,27 @@ def review_repository(
             ),
         )
 
-        if (
+        objections: list[str] = []
+        fix_retries = 0
+        while (
             retry_fix is not None
             and not SHUTDOWN.is_set()
+            and fix_retries < MAX_PEER_FIX_RETRIES
             and verdict.decision in {"publish_unfixed", "hold_inconclusive", "retry_fix"}
             and verdict.exploit_reproduced
             and isinstance(finding.get("fix"), dict)
-            and finding["fix"].get("outcome") == "proven"
-            and (feedback := peer_fix_feedback(verdict.raw))
+            and (finding["fix"].get("outcome") == "proven" or verdict.decision == "retry_fix")
+            and (
+                feedback := peer_fix_feedback(
+                    verdict.raw, rejected_diff=finding["fix"].get("diff")
+                )
+            )
         ):
+            fix_retries += 1
+            objections.append(f"Review round {fix_retries}:\n{feedback}")
             log(
                 f"PEER_REVIEW_FIX_RETRY {result.repository}@{result.revision} "
-                f"fingerprint={fingerprint} decision={verdict.decision}"
+                f"fingerprint={fingerprint} decision={verdict.decision} round={fix_retries}"
             )
             emit_event(
                 "peer_review_fix_retry",
@@ -3243,8 +3353,9 @@ def review_repository(
                 fingerprint=fingerprint,
                 lane=lane,
                 decision=verdict.decision,
+                round=fix_retries,
             )
-            retried = retry_fix(finding, feedback)
+            retried = retry_fix(finding, accumulated_fix_feedback(objections), fix_retries)
             retry_finding = next(
                 (
                     candidate
@@ -3253,75 +3364,86 @@ def review_repository(
                 ),
                 None,
             )
-            if (
+            if not (
                 retried is not None
                 and retried.report is not None
                 and retry_finding is not None
                 and isinstance(retry_finding.get("fix"), dict)
                 and retry_finding["fix"].get("outcome") == "proven"
             ):
-                retry_stages, retry_held = reviewable_stages_by_fingerprint(
-                    retried.fix_stages, kind="fix"
-                )
-                retry_stage = retry_stages.get(fingerprint)
-                retry_stage_sha256 = (
-                    file_sha256(retry_stage) if retry_stage is not None else None
-                )
-                retry_stage_value = (
-                    read_json(retry_stage) if retry_stage is not None else None
-                )
-                retry_bundle = peer_review.prepare_review_bundle(
-                    review_root.with_name(f"{review_root.name}-retry"),
-                    subject=checkout,
-                    repository=result.repository,
-                    revision=result.revision,
-                    report=retried.report,
-                    finding=retry_finding,
-                    recipe_stage=retry_stage_value,
-                    recipe_stage_sha256=retry_stage_sha256,
-                    exploit_recipe_stage=exploit_stage_value,
-                    exploit_recipe_stage_sha256=exploit_stage_sha256,
-                    config=config,
-                )
-                retry_run = peer_review.run_peer_review(
-                    retry_bundle, config, cancel_event=SHUTDOWN
-                )
-                runs.append(retry_run)
-                retry_verdict = retry_run.verdict
-                emit_event(
-                    "peer_review_finished",
-                    repository=result.repository,
-                    fingerprint=fingerprint,
-                    lane=f"{lane}-review-retry",
-                    outcome=(
-                        retry_verdict.decision if retry_verdict is not None else "failed"
-                    ),
-                    elapsed_s=retry_run.elapsed_s,
-                    fix=retry_verdict.fix_status if retry_verdict is not None else None,
-                )
-                if retry_verdict is not None and retry_verdict.decision == "publish_fixed":
-                    if not retry_bundle.verdict.exists():
-                        write_json(retry_bundle.verdict, retry_verdict.raw)
-                    with state_lock:
-                        state["reviews"][retry_bundle.artifact_sha256] = {
-                            "repository": result.repository,
-                            "revision": result.revision,
-                            "fingerprint": fingerprint,
-                            "policy": peer_review.POLICY,
-                            "reviewed_at": datetime.now(UTC).isoformat(),
-                            "elapsed_s": retry_run.elapsed_s,
-                            "verdict": retry_verdict.raw,
-                            "collaboration_receipt": retry_run.collaboration_receipt,
-                            "retry_of": bundle.artifact_sha256,
-                        }
-                        write_json(state_path, state)
-                    finding = retry_finding
-                    verdict = retry_verdict
-                    bundle = retry_bundle
-                    fix_stage = retry_stage
-                    fix_stage_sha256 = retry_stage_sha256
-                    fix_stage_value = retry_stage_value
-                    held_fix_stages = {**held_fix_stages, **retry_held}
+                # No new fix to review: the next round would send the same objections again.
+                break
+            retry_stages, retry_held = reviewable_stages_by_fingerprint(
+                retried.fix_stages, kind="fix"
+            )
+            retry_stage = retry_stages.get(fingerprint)
+            retry_stage_sha256 = (
+                file_sha256(retry_stage) if retry_stage is not None else None
+            )
+            retry_stage_value = read_json(retry_stage) if retry_stage is not None else None
+            suffix = "-retry" if fix_retries == 1 else f"-retry{fix_retries}"
+            retry_bundle = peer_review.prepare_review_bundle(
+                review_root.with_name(f"{review_root.name}{suffix}"),
+                subject=checkout,
+                repository=result.repository,
+                revision=result.revision,
+                report=retried.report,
+                finding=retry_finding,
+                recipe_stage=retry_stage_value,
+                recipe_stage_sha256=retry_stage_sha256,
+                exploit_recipe_stage=exploit_stage_value,
+                exploit_recipe_stage_sha256=exploit_stage_sha256,
+                config=config,
+                precedents=precedents_for(state, result.repository, fingerprint),
+            )
+            retry_run = peer_review.run_peer_review(
+                retry_bundle, config, cancel_event=SHUTDOWN
+            )
+            runs.append(retry_run)
+            retry_verdict = retry_run.verdict
+            emit_event(
+                "peer_review_finished",
+                repository=result.repository,
+                fingerprint=fingerprint,
+                lane=f"{lane}-review-retry",
+                outcome=(
+                    retry_verdict.decision if retry_verdict is not None else "failed"
+                ),
+                elapsed_s=retry_run.elapsed_s,
+                fix=retry_verdict.fix_status if retry_verdict is not None else None,
+            )
+            # Only a review that still confirms the exploit replaces the one before it; a
+            # different view of the exploit itself is no answer to a fix retry.
+            if retry_verdict is None or retry_verdict.decision not in {
+                "publish_fixed",
+                "publish_unfixed",
+                "retry_fix",
+            }:
+                break
+            if not retry_bundle.verdict.exists():
+                write_json(retry_bundle.verdict, retry_verdict.raw)
+            with state_lock:
+                state["reviews"][retry_bundle.artifact_sha256] = {
+                    "repository": result.repository,
+                    "revision": result.revision,
+                    "fingerprint": fingerprint,
+                    "policy": peer_review.POLICY,
+                    "reviewed_at": datetime.now(UTC).isoformat(),
+                    "elapsed_s": retry_run.elapsed_s,
+                    "verdict": retry_verdict.raw,
+                    "collaboration_receipt": retry_run.collaboration_receipt,
+                    "retry_of": bundle.artifact_sha256,
+                }
+                write_json(state_path, state)
+            finding = retry_finding
+            verdict = retry_verdict
+            bundle = retry_bundle
+            fix_stage = retry_stage
+            fix_stage_sha256 = retry_stage_sha256
+            fix_stage_value = retry_stage_value
+            held_fix_stages = {**held_fix_stages, **retry_held}
+            if verdict.decision == "publish_fixed":
+                break
 
         if verdict.decision == "delete_false_positive":
             false_positive += 1
@@ -3329,22 +3451,34 @@ def review_repository(
         if verdict.decision == "hold_inconclusive":
             inconclusive += 1
             continue
-        if verdict.decision == "retry_fix":
-            # The reviewers found a real exploit but explicitly asked for another fix attempt.
-            # Treat that as held work: publishing it as unfixed would erase the distinction and
-            # make a retry request indistinguishable from a final publish_unfixed decision.
-            inconclusive += 1
-            continue
-        if verdict.decision in {"publish_fixed", "publish_unfixed"}:
+        # The reviewers confirmed the exploit and asked for another fix, and the retries are spent
+        # (or none could run): the exploit is published on its own, saying why it has no fix.
+        fix_exhausted = verdict.decision == "retry_fix"
+        if verdict.decision in {"publish_fixed", "publish_unfixed"} or fix_exhausted:
             reviewed_finding = dict(finding)
             reviewed_finding["peer_review"] = verdict.raw
+            if fix_exhausted:
+                reviewed_finding["peer_review"] = {
+                    **verdict.raw,
+                    "decision": "publish_unfixed",
+                    "controller_decision": {
+                        "reviewer_decision": "retry_fix",
+                        "fix_retries": fix_retries,
+                        "reason": "fix retries exhausted; the confirmed exploit is published "
+                        "without a fix",
+                    },
+                }
             if verdict.decision != "publish_fixed":
                 # Never send a rejected diff to Satori.  Preserve only the reason that the issue
                 # is intentionally being published without a fix.
                 reviewed_finding["fix"] = {
                     "outcome": "unproven",
                     "reason": (
-                        "peer review rejected or could not verify the proposed fix; "
+                        f"peer review asked for another fix; {fix_retries} more attempt(s) "
+                        "produced none it accepted, so the independently confirmed exploit is "
+                        "reported without one"
+                        if fix_exhausted
+                        else "peer review rejected or could not verify the proposed fix; "
                         "the independently confirmed exploit remains reportable"
                     ),
                     "attempts": finding.get("fix", {}).get("attempts", 0)
@@ -5712,13 +5846,15 @@ def main(argv: list[str] | None = None) -> int:
 
     def review_fix_retry(
         result: ResearchResult, checkout: Path, lane: str
-    ) -> Callable[[dict[str, Any], str], ResearchResult | None] | None:
-        """One more verification of a finding whose proven fix the reviewers rejected."""
+    ) -> Callable[[dict[str, Any], str, int], ResearchResult | None] | None:
+        """One more verification of a finding whose fix the reviewers rejected."""
 
         if not getattr(args, "peer_review_fix_retry", True) or getattr(args, "fix_attempts", 0) <= 0:
             return None
 
-        def retry(finding: dict[str, Any], feedback: str) -> ResearchResult | None:
+        def retry(
+            finding: dict[str, Any], feedback: str, attempt: int = 1
+        ) -> ResearchResult | None:
             if SHUTDOWN.is_set() or not checkout.is_dir():
                 return None
             static = StaticResult(
@@ -5738,7 +5874,8 @@ def main(argv: list[str] | None = None) -> int:
                 args=retry_args,
                 scanner=scanner,
                 run_dir=run_dir,
-                lane=f"{lane}-review-retry",
+                # Each round stages its fixes and writes its report apart from the rounds before.
+                lane=f"{lane}-review-retry" + ("" if attempt == 1 else str(attempt)),
                 docker_slots=docker_slots,
                 run_label=run_label,
                 emit_started=False,

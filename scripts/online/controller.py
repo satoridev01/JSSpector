@@ -4379,6 +4379,46 @@ def mark_recipe_promotions_recorded(
         write_json(state_path, state)
 
 
+# The recipe corpora a promotion writes into the source checkout.
+RECIPE_CORPORA = (
+    "corpus/detection-recipes",
+    "corpus/exploit-recipes",
+    "corpus/fix-recipes",
+)
+
+
+def restore_recipe_corpus(root_value: str | None) -> bool:
+    """Put the source checkout's recipe corpora back as committed, leaving everything else.
+
+    Only unreleased promotions change these directories between passes, and each one is recovered
+    from its retained stage by the next pass, so nothing is lost."""
+
+    if not root_value:
+        return False
+    root = Path(root_value)
+    if not (root / ".git").exists():
+        return False
+    # A pathspec git does not know fails the whole command, so only the corpora present are named.
+    corpora = [corpus for corpus in RECIPE_CORPORA if (root / corpus).exists()]
+    if not corpora:
+        return False
+    changed = subprocess.run(
+        ["git", "-C", str(root), "status", "--porcelain", "--", *corpora],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if changed.returncode or not changed.stdout.strip():
+        return False
+    for command in (
+        ["git", "-C", str(root), "checkout", "--", *corpora],
+        ["git", "-C", str(root), "clean", "-fdq", "--", *corpora],
+    ):
+        subprocess.run(command, capture_output=True, text=True, check=False)
+    log(f"RECIPE_CORPUS_RESTORED root={root} reason=stopped-before-release")
+    return True
+
+
 def pending_recipe_promotions(state: dict[str, Any]) -> tuple[RecipePromotion, ...]:
     """Recover bounded, still-present stages from earlier interrupted releases."""
 
@@ -7419,6 +7459,15 @@ def main(argv: list[str] | None = None) -> int:
         # Verification callbacks are the only review producers, so closing reviews after both
         # verification lanes guarantees no late submission can race this shutdown.
         peer_review_executor.shutdown(wait=True, cancel_futures=SHUTDOWN.is_set())
+        if (
+            args.learn_fixes
+            and SHUTDOWN.is_set()
+            and pending_recipe_promotions(state)
+        ):
+            # A stopped pass releases nothing, but its recorded recipes already sit, uncommitted,
+            # in the source checkout, and the next pass's preflight refuses a dirty checkout.
+            # Their stages are kept, so the next pass recovers and promotes them again from those.
+            restore_recipe_corpus(os.environ.get("JSSPECTOR_EVOLVE_ROOT"))
         if (
             args.learn_fixes
             and args.peer_review_mode == "enforce"

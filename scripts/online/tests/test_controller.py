@@ -2395,6 +2395,31 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(controller.ran_out_of_startup_budget(other, candidates))
         self.assertIn("verify-startup-timeout", controller.RETRYABLE_STATUSES)
 
+    def test_a_stopped_pass_leaves_the_recipe_corpus_as_committed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            corpus = root / "corpus/fix-recipes/recipes/ssrf"
+            corpus.mkdir(parents=True)
+            (corpus / "a.json").write_text("{}\n")
+            (root / "README.md").write_text("x\n")
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            subprocess.run(
+                ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t",
+                 "commit", "-qm", "base"],
+                check=True,
+            )
+            (corpus / "a.json").write_text('{"changed": true}\n')
+            (corpus / "new.json").write_text("{}\n")
+            (root / "README.md").write_text("edited\n")
+            self.assertTrue(controller.restore_recipe_corpus(str(root)))
+            self.assertEqual((corpus / "a.json").read_text(), "{}\n")
+            self.assertFalse((corpus / "new.json").exists())
+            # Anything outside the recipe corpora is left alone.
+            self.assertEqual((root / "README.md").read_text(), "edited\n")
+            self.assertFalse(controller.restore_recipe_corpus(str(root)))
+        self.assertFalse(controller.restore_recipe_corpus(None))
+
     def test_startup_budget_stays_under_the_watchdog(self) -> None:
         self.assertEqual(controller.startup_budget_s(300), 270)
         self.assertEqual(controller.startup_budget_s(180), 150)

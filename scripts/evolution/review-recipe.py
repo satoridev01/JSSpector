@@ -129,7 +129,9 @@ Approve only when ALL four checks pass:
 - privacy: the public recipe has no repository identity, revision, file/route, payload, response,
   credential, canary or exact patch evidence;
 - abstraction: it expresses reusable semantic capability through an allowlisted compiled operator,
-  not a repository-specific replacement;
+  or, for a fix strategy, through a remediation strategy and "do not apply when" conditions from
+  closed lists that the model is shown and that never execute; never a repository-specific
+  replacement;
 - applicability: structural preconditions and fail-closed negative cases prevent ambiguous or
   meaning-changing materialization. A successful positive alone is insufficient;
 - proof_gates: every materialized fix remains subject to original exploit reproduction, exact

@@ -3060,6 +3060,8 @@ mod tests {
             introduces: Vec::new(),
             note: None,
             operator: Some(FixOperator::ReplaceEvalWithExistingFallback),
+            strategy: None,
+            avoid_when: Vec::new(),
             maturity,
             gates: super::super::recipes::FixPromotionGates {
                 peer_reviewed: true,
@@ -3139,6 +3141,8 @@ try {\n\
             introduces: vec!["String".to_owned()],
             note: None,
             operator: Some(FixOperator::CoerceNosqlFilterLeafToString),
+            strategy: None,
+            avoid_when: Vec::new(),
             maturity,
             gates: super::super::recipes::FixPromotionGates {
                 peer_reviewed: true,
@@ -3179,6 +3183,8 @@ try {\n\
             introduces: Vec::new(),
             note: None,
             operator: Some(operator),
+            strategy: None,
+            avoid_when: Vec::new(),
             maturity: RecipeMaturity::Candidate,
             gates: super::super::recipes::FixPromotionGates {
                 peer_reviewed: true,

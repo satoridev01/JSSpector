@@ -216,6 +216,76 @@ class RecipeGovernanceTests(unittest.TestCase):
         guidance = governance.evaluate_promotion(recipe, evidence, None)
         self.assertEqual(guidance["maturity"], "guidance")
 
+    def test_the_scanners_strategy_recipe_is_valid_guidance(self) -> None:
+        recipe = json.loads(
+            (Path(__file__).parent / "fixtures" / "fix-strategy-recipe.json").read_text()
+        )
+        self.assertEqual(governance.validate_recipe(recipe), [])
+        self.assertEqual(recipe["id"], governance.canonical_id(recipe))
+        both = dict(recipe, operator="pin-ssrf-socket-lookup")
+        both["id"] = governance.canonical_id(both)
+        self.assertIn(
+            "a fix recipe names an operator or a strategy, not both",
+            governance.validate_recipe(both),
+        )
+        unknown = dict(recipe, strategy="rewrite-everything")
+        unknown["id"] = governance.canonical_id(unknown)
+        self.assertTrue(governance.validate_recipe(unknown))
+        loose = dict(recipe, avoid_when=["whenever"])
+        loose["id"] = governance.canonical_id(loose)
+        self.assertIn(
+            "fix strategy avoid_when must use the closed condition list",
+            governance.validate_recipe(loose),
+        )
+
+    def test_a_strategy_is_promoted_only_by_beating_the_model_alone(self) -> None:
+        recipe = json.loads(
+            (Path(__file__).parent / "fixtures" / "fix-strategy-recipe.json").read_text()
+        )
+        review = approved_review(recipe)
+
+        def arm(recipe_id, configuration, finding, repository, partition, proven):
+            return {
+                "recipe_id": recipe_id,
+                "recipe_kind": "fix",
+                "recipe_event": "guided_fix_proven" if proven else "guided_offered",
+                "configuration": configuration,
+                "finding_id": finding,
+                "repository": repository,
+                "partition": partition,
+                "label": "positive",
+            }
+
+        def evidence(holdout_control_proven):
+            return [
+                # Train: the strategy proves a fix the model alone also proves.
+                arm(recipe["id"], "fix", "f1", "a/one", "train", True),
+                arm("__fix_baseline__", "no-recipes", "f1", "a/one", "train", True),
+                # The baseline in a recipe arm is not the control.
+                arm("__fix_baseline__", "fix", "f1", "a/one", "train", True),
+                # Holdout: the strategy proves a fix on two repositories.
+                arm(recipe["id"], "fix", "f2", "b/two", "holdout", True),
+                arm("__fix_baseline__", "no-recipes", "f2", "b/two", "holdout", holdout_control_proven),
+                arm(recipe["id"], "fix", "f3", "c/three", "holdout", True),
+                arm("__fix_baseline__", "no-recipes", "f3", "c/three", "holdout", True),
+            ]
+
+        helped = governance.evaluate_promotion(recipe, evidence(False), review)
+        self.assertEqual(helped["maturity"], "stable")
+        tied = governance.evaluate_promotion(recipe, evidence(True), review)
+        self.assertEqual(tied["maturity"], "candidate")
+        self.assertIn("needs_holdout_lift", tied["reasons"])
+        worse = [
+            arm(recipe["id"], "fix", "f1", "a/one", "train", False),
+            arm("__fix_baseline__", "no-recipes", "f1", "a/one", "train", True),
+        ]
+        result = governance.evaluate_promotion(recipe, worse, review)
+        self.assertEqual(result["maturity"], "guidance")
+        self.assertIn("no_positive_train_proof", result["reasons"])
+        self.assertEqual(governance.strategy_lift(
+            governance.collapse_evidence(worse), governance.collapse_evidence(worse), "train"
+        )[0], 0)
+
     def stable_evidence(self, recipe):
         return [
             {

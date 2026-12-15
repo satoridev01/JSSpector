@@ -143,7 +143,18 @@ def environment_for(configuration: str) -> dict[str, str]:
             environment.pop(key, None)
         else:
             environment[key] = "1"
+    # A fix strategy is guidance for the model, so its A/B needs the model: the arm that offers fix
+    # recipes and the arm that offers none both let it write fixes, on the same findings. The other
+    # arms keep fixes deterministic, so they cost no model calls.
+    if configuration in STRATEGY_ARMS:
+        environment["JSSPECTOR_EVALUATE_FIX_STRATEGIES"] = "1"
+    else:
+        environment.pop("JSSPECTOR_EVALUATE_FIX_STRATEGIES", None)
     return environment
+
+
+# The arms in which the model writes fixes: the strategy A/B's treatment and control.
+STRATEGY_ARMS = frozenset({"fix", "no-recipes"})
 
 
 def isolated_environment(configuration: str, directory: Path) -> dict[str, str]:

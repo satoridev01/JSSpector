@@ -3200,7 +3200,11 @@ fn evaluate(
         if scanner_capabilities.fix_orchestrated_timeout {
             dynamic_flags.extend(["--fix-orchestrated-timeout".to_owned(), "600".to_owned()]);
         }
-        if std::env::var_os("JSSPECTOR_BACKTEST_DETERMINISTIC").is_some() {
+        // A deterministic backtest keeps the model out of fixes, except in the arms that measure
+        // fix strategies: guidance for the model, which only the model can put to use.
+        if std::env::var_os("JSSPECTOR_BACKTEST_DETERMINISTIC").is_some()
+            && std::env::var_os("JSSPECTOR_EVALUATE_FIX_STRATEGIES").is_none()
+        {
             dynamic_flags.push("--no-fix-llm".to_owned());
         }
         if options.learn_fixes {

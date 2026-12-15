@@ -99,6 +99,42 @@ FIX_OPERATORS = frozenset(
         "enable-cloudflare-strict-public-fetch",
     }
 )
+# Remediation strategies a guidance fix recipe may name, and when not to apply one. A strategy is
+# shown to the model and never executed; the same closed lists as the scanner's `STRATEGIES` and
+# `AVOID_WHEN`.
+FIX_STRATEGIES = frozenset(
+    {
+        "code-evaluation",
+        "process-argument-vector",
+        "process-execution",
+        "database-filter-sanitization",
+        "database-scalar-contract",
+        "leaf-path",
+        "url-path-below-root",
+        "file-path-below-root",
+        "object-property-write",
+        "sql-query",
+        "platform-public-request",
+        "object-storage-request",
+        "finite-upstream-request",
+        "public-network-request",
+        "xml-entity-resolution",
+        "contextual-output",
+        "security-sink",
+    }
+)
+FIX_AVOID_WHEN = frozenset(
+    {
+        "nested-paths-are-legitimate",
+        "generic-public-url-contract",
+        "fixed-upstream-contract",
+        "no-platform-guarantee",
+        "object-filters-are-legitimate",
+        "identifier-from-request",
+        "markup-is-the-contract",
+        "executable-choice-is-legitimate",
+    }
+)
 DETECTION_OPERATORS = frozenset(
     {
         "add-source",
@@ -233,6 +269,8 @@ def canonical_semantics(recipe: Mapping[str, Any]) -> dict[str, Any]:
             "kind",
             "applicability",
             "operator",
+            "strategy",
+            "avoid_when",
             "preconditions",
             "proof",
         ),
@@ -323,7 +361,7 @@ def validate_recipe(recipe: Mapping[str, Any]) -> list[str]:
             "schema_version", "id", "kind", "applicability", "operators", "payload_family", "oracle_family", "controls", "maturity", "gates", "stats"
         },
         "fix": {
-            "schema_version", "id", "kind", "class", "sink", "introduces", "note", "operator", "maturity", "gates", "stats", "applicability", "preconditions", "proof", "before", "after", "proven", "offered", "first_try"
+            "schema_version", "id", "kind", "class", "sink", "introduces", "note", "operator", "strategy", "avoid_when", "maturity", "gates", "stats", "applicability", "preconditions", "proof", "before", "after", "proven", "offered", "first_try"
         },
     }.get(str(kind), set())
     unknown_fields = sorted(set(recipe) - allowed_fields)
@@ -395,9 +433,24 @@ def validate_recipe(recipe: Mapping[str, Any]) -> list[str]:
     operators: list[str] = []
     allowlist: frozenset[str] = frozenset()
     if kind == "fix":
+        if isinstance(recipe.get("operator"), str) and "strategy" in recipe:
+            errors.append("a fix recipe names an operator or a strategy, not both")
         if isinstance(recipe.get("operator"), str):
             operators = [str(recipe["operator"])]
-        allowlist = FIX_OPERATORS
+            allowlist = FIX_OPERATORS
+        elif isinstance(recipe.get("strategy"), str):
+            # Guidance the model is shown, never code: it names a closed strategy instead.
+            operators = [str(recipe["strategy"])]
+            allowlist = FIX_STRATEGIES
+            avoid_when = recipe.get("avoid_when", [])
+            if not isinstance(avoid_when, list) or any(
+                condition not in FIX_AVOID_WHEN for condition in avoid_when
+            ):
+                errors.append("fix strategy avoid_when must use the closed condition list")
+            if recipe.get("before") or recipe.get("after"):
+                errors.append("a fix strategy carries no source snippets")
+        else:
+            allowlist = FIX_OPERATORS
         if not _strings(recipe.get("preconditions")):
             errors.append("fix recipes require typed preconditions")
         note = recipe.get("note")
@@ -517,8 +570,12 @@ def validate_recipe(recipe: Mapping[str, Any]) -> list[str]:
     ):
         errors.append("exploit outcome counters are inconsistent")
     elif kind == "fix" and not (
-        stats.get("fix_proven", 0) <= stats.get("materialized", 0)
-        <= stats.get("attempted", 0)
+        (
+            stats.get("fix_proven", 0) <= stats.get("attempted", 0)
+            if "strategy" in recipe
+            else stats.get("fix_proven", 0) <= stats.get("materialized", 0)
+        )
+        and stats.get("materialized", 0) <= stats.get("attempted", 0)
         and stats.get("timed_out", 0) <= stats.get("attempted", 0)
     ):
         errors.append("fix outcome counters are inconsistent")
@@ -643,6 +700,8 @@ def collapse_evidence(
         "incorrect_fix": "incorrect_fix",
         "benign_regression": "benign_regression",
         "peer_rejected": "peer_rejected",
+        "guided_offered": "guided_offered",
+        "guided_fix_proven": "guided_fix_proven",
     }
     correlation_fields = ("run_id", "case_id", "finding_id", "fingerprint")
     boolean_fields = {
@@ -664,6 +723,8 @@ def collapse_evidence(
         "benign_regression",
         "published",
         "peer_rejected",
+        "guided_offered",
+        "guided_fix_proven",
     }
     grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
     uncorrelated: list[dict[str, Any]] = []
@@ -698,6 +759,9 @@ def collapse_evidence(
             event.get("partition"),
             event.get("label"),
             correlation,
+            # The model's own baseline is reported in every arm; only the arm that offers no
+            # recipe is the A/B's control, so its arms are kept apart.
+            event.get("configuration") if event.get("recipe_id") == GUIDED_BASELINE else None,
         )
         target = grouped.setdefault(key, event)
         if target is not event:
@@ -752,6 +816,45 @@ def peer_review_errors(review: Mapping[str, Any] | None, recipe_sha: str) -> lis
     return errors
 
 
+# The recipe id under which the scanner reports the model's fix search itself, in every arm. In the
+# arm that offers no recipe it is the control a strategy recipe's A/B compares against.
+GUIDED_BASELINE = "__fix_baseline__"
+GUIDED_CONTROL_CONFIGURATION = "no-recipes"
+
+
+def strategy_lift(
+    relevant: Sequence[Mapping[str, Any]],
+    collapsed: Sequence[Mapping[str, Any]],
+    partition: str,
+) -> tuple[int, int]:
+    """(fixes proven with the strategy offered minus fixes proven by the model alone, findings
+    compared) on `partition`: only findings both arms reached count."""
+
+    def key(event: Mapping[str, Any]) -> str | None:
+        value = event.get("finding_id") or event.get("fingerprint")
+        return str(value) if value else None
+
+    control: dict[str, bool] = {}
+    for event in collapsed:
+        if (
+            event.get("recipe_id") == GUIDED_BASELINE
+            and event.get("configuration") == GUIDED_CONTROL_CONFIGURATION
+            and (name := key(event))
+        ):
+            control[name] = control.get(name, False) or event.get("guided_fix_proven") is True
+    treated: dict[str, bool] = {}
+    for event in relevant:
+        if (
+            event.get("partition") == partition
+            and (event.get("guided_offered") or event.get("guided_fix_proven"))
+            and (name := key(event))
+            and name in control
+        ):
+            treated[name] = treated.get(name, False) or event.get("guided_fix_proven") is True
+    lift = sum(treated.values()) - sum(control[name] for name in treated)
+    return lift, len(treated)
+
+
 # Fixes the model wrote while a guidance recipe was offered, that an independent reviewer then
 # rejected, on this many distinct repositories: the recipe leads the model astray, and is
 # quarantined like a regression.
@@ -800,10 +903,11 @@ def evaluate_promotion(
     positive = [event for event in relevant if event.get("label") == "positive"]
     negative = [event for event in relevant if event.get("label") == "negative"]
     origin_set = {str(origin).casefold() for origin in origins}
+    strategy = kind == "fix" and isinstance(recipe.get("strategy"), str)
     positive_passes = [
         event
         for event in positive
-        if _positive_pass(kind, event)
+        if (event.get("guided_fix_proven") is True if strategy else _positive_pass(kind, event))
         and str(event.get("repository") or "").casefold() not in origin_set
     ]
     peer_rejected_repositories = {
@@ -857,6 +961,39 @@ def evaluate_promotion(
     elif _quarantined(recipe) and not recipe.get("quarantine_release"):
         maturity = "quarantined"
         reasons.append("quarantine_is_sticky")
+    elif strategy:
+        # Guidance the model is shown earns its maturity by an A/B against the model alone on the
+        # same findings, not by negative fixtures, which a model fix never runs on.
+        train_lift, train_compared = strategy_lift(relevant, collapsed, "train")
+        holdout_lift, holdout_compared = strategy_lift(relevant, collapsed, "holdout")
+        if (
+            review_bound
+            and train_passes
+            and holdout_passes
+            and holdout_compared
+            and holdout_lift > 0
+            and len(repositories) >= 2
+        ):
+            maturity = "stable"
+        elif (
+            review_bound
+            and train_passes
+            and train_compared
+            and train_lift >= 0
+            and (not holdout_compared or holdout_lift >= 0)
+        ):
+            maturity = "candidate"
+            reasons.append("needs_holdout_lift")
+        else:
+            maturity = "guidance"
+            if not review_bound:
+                reasons.append("peer_review_missing_or_not_bound")
+            if not train_passes:
+                reasons.append("no_positive_train_proof")
+            if not train_compared:
+                reasons.append("no_ab_control")
+            elif train_lift < 0 or (holdout_compared and holdout_lift < 0):
+                reasons.append("worse_than_the_model_alone")
     elif (
         review_bound
         and train_passes

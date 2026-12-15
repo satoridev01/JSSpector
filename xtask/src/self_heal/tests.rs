@@ -798,7 +798,62 @@ fn case() -> Case {
         scanner_fingerprint: None,
         scanner_identity: None,
         expected_fix: None,
+        apply_patch: None,
+        fixed_twin_of: None,
     }
+}
+
+#[test]
+fn a_fixed_twin_applies_its_patch_and_restores_the_checkout() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let git = |args: &[&str]| -> Result<()> {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .status()?;
+        anyhow::ensure!(status.success(), "git {args:?} failed");
+        Ok(())
+    };
+    git(&["init", "-q"])?;
+    std::fs::write(root.join("app.js"), "fetch(url);\n")?;
+    git(&["add", "app.js"])?;
+    git(&[
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "base",
+    ])?;
+    let patch = "--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-fetch(url);\n+fetch(allowed(url));\n\
+                 --- /dev/null\n+++ b/allow.js\n@@ -0,0 +1 @@\n+module.exports = 1;\n";
+    {
+        let patched = PatchedCheckout::apply(root, Some(patch))?;
+        assert!(patched.is_some());
+        assert_eq!(
+            std::fs::read_to_string(root.join("app.js"))?,
+            "fetch(allowed(url));\n"
+        );
+        assert!(root.join("allow.js").is_file());
+    }
+    // Dropped: the next case of the same repository starts from the pinned tree.
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.js"))?,
+        "fetch(url);\n"
+    );
+    assert!(!root.join("allow.js").exists());
+    assert!(PatchedCheckout::apply(root, None)?.is_none());
+    // A patch that no longer applies is an error, and leaves the tree as it was.
+    let stale = "--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-gone();\n+other();\n";
+    assert!(PatchedCheckout::apply(root, Some(stale)).is_err());
+    assert_eq!(
+        std::fs::read_to_string(root.join("app.js"))?,
+        "fetch(url);\n"
+    );
+    Ok(())
 }
 
 #[test]

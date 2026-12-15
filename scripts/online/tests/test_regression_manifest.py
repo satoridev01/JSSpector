@@ -207,6 +207,50 @@ class VerifiedResearchImportTests(unittest.TestCase):
         self.assertEqual(cases[0]["source_report_id"], "new-report")
         self.assertEqual(cases[0]["revision"], "a" * 40)
 
+    def test_a_proven_fix_adds_its_fixed_twin_as_a_negative(self) -> None:
+        report = {
+            "id": "report-1",
+            "repository": "owner/repo",
+            "job": {
+                "tags": {
+                    "revision": "a" * 40,
+                    "peer_review_policy": "jsspector-peer-review",
+                }
+            },
+        }
+        diff = "--- a/server.js\n+++ b/server.js\n@@ -1 +1 @@\n-fetch(url)\n+fetch(allowed(url))\n"
+        issue = {
+            "id": "finding-1",
+            "status": "TP",
+            "exploitability": "EXPLOITABLE",
+            "title": "Server-side request forgery",
+            "snapshot": {
+                "ruleId": "ssrf",
+                "filePath": "server.js",
+                "verification": {
+                    "outcome": "verified",
+                    "verifier": "jsspector",
+                    "poc": {"command": "curl http://TARGET/callback"},
+                },
+                "fix": {"outcome": "proven", "diff": diff},
+            },
+        }
+
+        def pages(command, **_kwargs):
+            return [report] if command[0] == "reports" else [issue]
+
+        with mock.patch.object(manifest, "paged_items", side_effect=pages):
+            cases = manifest.verified_research_cases(env={})
+
+        self.assertEqual([case["finding_id"] for case in cases], ["finding-1", "finding-1:fixed"])
+        positive, twin = cases
+        self.assertTrue(positive["expected_fix"])
+        self.assertNotIn("apply_patch", positive)
+        self.assertEqual(twin["apply_patch"], diff)
+        self.assertEqual(twin["fixed_twin_of"], "finding-1")
+        self.assertEqual(twin["revision"], positive["revision"])
+        self.assertEqual(manifest.labelled_case(twin, "seed", 20)["label"], "negative")
+
 
 if __name__ == "__main__":
     unittest.main()

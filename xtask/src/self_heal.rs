@@ -89,6 +89,66 @@ struct Case {
     /// Whether the source Satori snapshot already carried a dynamically proven fix.
     #[serde(default)]
     expected_fix: Option<bool>,
+    /// A negative "fixed twin": the proven fix (a unified diff) applied to the pinned checkout
+    /// before the finding is verified again, which must then no longer verify.
+    #[serde(default)]
+    apply_patch: Option<String>,
+    /// The case a fixed twin was made from, whose Satori issue identifies the finding.
+    #[serde(default)]
+    fixed_twin_of: Option<String>,
+}
+
+/// A checkout with a case's fix applied, restored to its pinned revision when dropped, so the
+/// next case of the same repository starts from the unpatched tree.
+struct PatchedCheckout<'a> {
+    root: &'a Path,
+}
+
+impl<'a> PatchedCheckout<'a> {
+    fn apply(root: &'a Path, patch: Option<&str>) -> Result<Option<Self>> {
+        let Some(patch) = patch.filter(|patch| !patch.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let mut child = Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(["apply", "--whitespace=nowarn", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("run git apply for a fixed twin")?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(patch.as_bytes())
+                .context("write the fixed twin's patch")?;
+        }
+        let output = child.wait_with_output().context("wait for git apply")?;
+        let patched = Self { root };
+        if !output.status.success() {
+            drop(patched);
+            bail!(
+                "the proven fix no longer applies to the pinned checkout: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+        Ok(Some(patched))
+    }
+}
+
+impl Drop for PatchedCheckout<'_> {
+    fn drop(&mut self) {
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(self.root)
+            .args(["checkout", "-q", "--force", "HEAD"])
+            .status();
+        let _ = Command::new("git")
+            .arg("-C")
+            .arg(self.root)
+            .args(["clean", "-fdq", "-e", "node_modules"])
+            .status();
+    }
 }
 
 fn case_is_negative(case: &Case) -> bool {
@@ -1924,6 +1984,8 @@ fn run_diagnostic_audit(options: &Options, cases: Vec<Case>) -> Result<()> {
                     let evaluated = (|| -> Result<Evaluation> {
                         let snapshot = issue_snapshot(options, &case)?;
                         let target = checkout_target(options, &case)?;
+                        let _patched =
+                            PatchedCheckout::apply(&target, case.apply_patch.as_deref())?;
                         evaluate(
                             options,
                             &options.root,
@@ -2775,19 +2837,21 @@ fn known_case_ids(path: &Path) -> Result<BTreeSet<String>> {
 fn issue_snapshot(options: &Options, case: &Case) -> Result<Value> {
     let directory = hydration_cache(options).join("issues");
     ensure_private_directory(&directory)?;
-    let path = directory.join(format!("{}.json", case.finding_id));
+    // A fixed twin is the same finding: it is identified by the issue it was made from.
+    let finding_id = case.fixed_twin_of.as_deref().unwrap_or(&case.finding_id);
+    let path = directory.join(format!("{finding_id}.json"));
     if path.is_file() {
         return read_json(&path);
     }
-    eprintln!("self-heal: hydrating historical issue {}", case.finding_id);
+    eprintln!("self-heal: hydrating historical issue {finding_id}");
     let output = Command::new("satori-v2")
-        .args(["--json", "issue", &case.finding_id])
+        .args(["--json", "issue", finding_id])
         .output()
         .context("run satori-v2 to hydrate benchmark identity")?;
     if !output.status.success() {
         bail!(
             "satori-v2 issue {} failed: {}",
-            case.finding_id,
+            finding_id,
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
@@ -2796,10 +2860,10 @@ fn issue_snapshot(options: &Options, case: &Case) -> Result<Value> {
     let issue: Value = serde_json::from_str(&text[start..]).context("parse Satori issue JSON")?;
     let snapshot = at(&issue, &["snapshot"]);
     if !snapshot.is_object() {
-        bail!("Satori issue {} has no scanner snapshot", case.finding_id);
+        bail!("Satori issue {} has no scanner snapshot", finding_id);
     }
     let identity = json!({
-        "finding_id": case.finding_id,
+        "finding_id": finding_id,
         "snapshot": snapshot,
         "identity": at(&issue, &["identity"]),
         "title": at(&issue, &["title"]),

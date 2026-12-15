@@ -266,6 +266,26 @@ def has_proven_fix(snapshot: Any) -> bool:
     )
 
 
+def fixed_twin(case: dict[str, Any], snapshot: Any) -> dict[str, Any] | None:
+    """The negative twin of a verified case whose fix was dynamically proven: the same pinned
+    revision with that exact fix applied, which must no longer verify. It catches exploit and
+    detection knowledge that "verifies" an app already fixed. The diff stays in this private
+    manifest; nothing derived from it is ever published."""
+
+    if not has_proven_fix(snapshot):
+        return None
+    return {
+        **case,
+        "finding_id": f"{case['finding_id']}:fixed",
+        "revision_source": f"{case['revision_source']}+proven-fix",
+        "expected_exploitability": "not-exploitable",
+        "expected_outcome": "not-reproduced",
+        "expected_fix": False,
+        "apply_patch": snapshot["fix"]["diff"],
+        "fixed_twin_of": case["finding_id"],
+    }
+
+
 def verified_research_cases(*, env: dict[str, str]) -> list[dict[str, Any]]:
     """Import only current, peer-reviewed, dynamically verified online findings.
 
@@ -318,7 +338,9 @@ def verified_research_cases(*, env: dict[str, str]) -> list[dict[str, Any]]:
             # A finding can remain present in more than one retained report. Satori finding IDs
             # are globally stable, so replay it once and retain the newest report instead of
             # inflating the corpus and verification cost.
-            cases_by_finding.setdefault(
+            if finding_id in cases_by_finding:
+                continue
+            case = cases_by_finding.setdefault(
                 finding_id,
                 {
                     "repository": repository,
@@ -342,6 +364,9 @@ def verified_research_cases(*, env: dict[str, str]) -> list[dict[str, Any]]:
                     "identity": identity if isinstance(identity, dict) else None,
                 },
             )
+            twin = fixed_twin(case, snapshot)
+            if twin is not None:
+                cases_by_finding.setdefault(twin["finding_id"], twin)
     return list(cases_by_finding.values())
 
 

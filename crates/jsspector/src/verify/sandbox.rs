@@ -562,6 +562,10 @@ pub struct Session {
     /// [`init_steps`]), as the launch wrapper runs them; `None` when it has none, and always for
     /// the local runtime, which runs in the user's own checkout.
     init: Option<String>,
+    /// The project's own test command, run inside the app container to gate a fix (see
+    /// [`Session::run_project_tests`]); `None` without a real `test` script, and for the local
+    /// runtime.
+    test_command: Option<String>,
     /// Whether the app serves TLS: set when startup needed a self-signed key/cert pair provisioned
     /// so its `https`/`tls` server could bind. The driver then speaks HTTPS to it (see
     /// [`request_spec`]); it also falls back across protocols, so this is an ordering hint, not a
@@ -1049,6 +1053,7 @@ impl Session {
                 &init_steps::init_steps(&app_root, package_manager(&install_root)),
                 &install_workdir,
             ),
+            test_command: project_test_command(&app_root, package_manager(&install_root)),
             tls: false,
             rebuild,
             typescript: typescript_build(&app_root).map(|no_emit_on_error| TypescriptBuild {
@@ -1360,6 +1365,7 @@ impl Session {
             guarded_modules,
             start_command: start_command.clone(),
             init: None,
+            test_command: None,
             tls: false,
             rebuild: local_rebuild,
             typescript: local_typescript,
@@ -2920,6 +2926,34 @@ impl Session {
     /// Whether the app can be relaunched with a changed file: always in Docker (its container is
     /// restarted), and in the local runtime once a launch has succeeded (the process is relaunched
     /// with the same settings).
+    /// Runs the project's own test suite inside the app container, as the app currently is, for at
+    /// most `limit`. `None` when the project has no test script or the runtime cannot run one.
+    pub fn run_project_tests(&self, limit: std::time::Duration) -> Option<ProjectTests> {
+        let command = self.test_command.as_deref()?;
+        if !matches!(self.runtime, Runtime::Docker) {
+            return None;
+        }
+        let mut docker_exec = Command::new("docker");
+        docker_exec.args(["exec", "-e", "CI=true", &self.app, "sh", "-c", command]);
+        match run_within(docker_exec, Some(limit)) {
+            Ok(output) => {
+                let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
+                log.push_str(&String::from_utf8_lossy(&output.stderr));
+                Some(ProjectTests {
+                    passed: output.status.success(),
+                    timed_out: false,
+                    tail: tail(&log, 15),
+                })
+            }
+            Err(BuildStop::TimedOut(log)) => Some(ProjectTests {
+                passed: false,
+                timed_out: true,
+                tail: tail(&log, 15),
+            }),
+            Err(BuildStop::NotRun(_)) => None,
+        }
+    }
+
     pub fn can_relaunch(&self) -> bool {
         matches!(self.runtime, Runtime::Docker) || self.local_launch.is_some()
     }

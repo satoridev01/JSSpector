@@ -2282,6 +2282,43 @@ pub(super) const NPM_DOCKER_INSTALL: &str = concat!(
     "npm install --omit=dev --ignore-scripts --legacy-peer-deps --no-audit --no-fund || true"
 );
 
+/// One run of a project's own test suite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectTests {
+    pub passed: bool,
+    pub timed_out: bool,
+    /// The last lines it printed.
+    pub tail: String,
+}
+
+/// The command that runs the app's own `test` script once, non-interactively, when it has a real
+/// one: npm's placeholder (`echo "Error: no test specified" && exit 1`) and watch modes are not.
+pub(super) fn project_test_command(
+    app_root: &std::path::Path,
+    pm: PackageManager,
+) -> Option<String> {
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(app_root.join("package.json")).ok()?).ok()?;
+    let script = manifest.get("scripts")?.get("test")?.as_str()?.trim();
+    let lower = script.to_ascii_lowercase();
+    if script.is_empty()
+        || lower.contains("no test specified")
+        || lower.contains("--watch")
+        || lower == "exit 0"
+        || lower.starts_with("echo ")
+    {
+        return None;
+    }
+    Some(
+        match pm {
+            PackageManager::Npm => "npm test --silent",
+            PackageManager::Yarn => "yarn test",
+            PackageManager::Pnpm => "pnpm test",
+        }
+        .to_owned(),
+    )
+}
+
 /// The build command for a package manager, run when the app declares a `build` script. A
 /// production server (`next start`, `vite preview`, a compiled `dist/`) serves the build output and
 /// will not start without it. Tolerated failure keeps a sub-step that needs the network (asset

@@ -2878,6 +2878,39 @@ fn only_a_supported_pin_other_than_the_default_changes_the_runtime() {
 }
 
 #[test]
+fn only_a_real_test_script_gates_a_fix() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let with = |script: &str| {
+        write(
+            root,
+            "package.json",
+            &format!(
+                r#"{{"scripts":{{"test":{}}}}}"#,
+                serde_json::to_string(script).unwrap()
+            ),
+        );
+        project_test_command(root, PackageManager::Npm)
+    };
+    assert_eq!(with("jest --ci").as_deref(), Some("npm test --silent"));
+    assert_eq!(with("node --test"), Some("npm test --silent".to_owned()));
+    assert_eq!(with("echo \"Error: no test specified\" && exit 1"), None);
+    assert_eq!(with("vitest --watch"), None);
+    assert_eq!(with(""), None);
+    write(
+        root,
+        "package.json",
+        r#"{"scripts":{"start":"node index.js"}}"#,
+    );
+    assert_eq!(project_test_command(root, PackageManager::Npm), None);
+    write(root, "package.json", r#"{"scripts":{"test":"mocha"}}"#);
+    assert_eq!(
+        project_test_command(root, PackageManager::Pnpm).as_deref(),
+        Some("pnpm test")
+    );
+}
+
+#[test]
 fn tool_versions_name_node_by_either_plugin_name() {
     assert_eq!(
         tool_versions_node("nodejs 20.11.0\n").as_deref(),
@@ -6080,9 +6113,16 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
     write(
         dir.path(),
         "package.json",
-        r#"{"name":"fix-fixture","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+        r#"{"name":"fix-fixture","version":"1.0.0","scripts":{"start":"node server.js","test":"node check.js"}}"#,
     );
     write(dir.path(), "server.js", FIX_FIXTURE);
+    // The project's own test: it holds the unknown-path answer the route gives today.
+    write(
+        dir.path(),
+        "check.js",
+        "const src = require('fs').readFileSync('server.js', 'utf8');\n\
+         process.exit(src.includes(\"res.end('x')\") ? 0 : 1);\n",
+    );
     let step = |line: u32, col: u32, note: &str| TraceStep {
         file: None,
         line,
@@ -6219,6 +6259,7 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
         strategy,
         diff,
         benign_status,
+        proof_controls,
         ..
     } = &proven
     else {
@@ -6227,6 +6268,12 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
     };
     assert_eq!(strategy, "replay");
     assert_eq!(*benign_status, 200);
+    assert!(
+        proof_controls
+            .iter()
+            .any(|control| control == "project tests still pass"),
+        "{proof_controls:?}"
+    );
     assert!(
         diff.contains("+    const filepath = path.join(FILES, path.basename(name));"),
         "{diff}"
@@ -6274,7 +6321,33 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
         &benign,
         &mut state,
     );
+    // A change that confines the read but also changes what the project's own test holds is not
+    // a fix either: the suite passed before it and fails with it.
+    let mut tested = fix::ProofState::default();
+    let mut target = fix::Target::Http {
+        session: &mut session,
+        probe: &probe,
+    };
+    tested.measure_tests(&target);
+    let regressing = Candidate {
+        strategy: "test:breaks-the-suite".to_owned(),
+        file: "server.js".to_owned(),
+        content: confined.replace("res.end('x')", "res.end('y')"),
+    };
+    let regressed = fix::check(
+        &mut target,
+        &finding,
+        dir.path(),
+        &regressing,
+        &benign,
+        &mut tested,
+    );
     session.teardown();
+    let regressed = regressed.expect_err("a change that fails the project's tests is not a fix");
+    assert!(
+        regressed.contains("project's own tests passed before"),
+        "{regressed}"
+    );
     let crashed = crashed.expect_err("a crashing change is not a fix");
     assert!(crashed.contains("does not start"), "{crashed}");
     let dropped = dropped.expect_err("a change that drops the route is not a fix");

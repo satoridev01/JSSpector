@@ -45,7 +45,7 @@ use serde::Serialize;
 use super::plan::{BrowserProbe, BrowserSink, Probe, ReflectedXss};
 use super::recipe_runtime;
 use super::recipes::{Book, FixOperator, Learned, Recipe, sink_callee};
-use super::sandbox::{BrowserSession, Session, Vantage};
+use super::sandbox::{BrowserSession, ProjectTests, Session, Vantage};
 use super::sink_binding;
 use super::{Outcome, Reproduction};
 
@@ -284,6 +284,16 @@ impl Target<'_> {
                 session.original_file(file)
             }
             Self::Browser { session, .. } => session.original_file(file),
+        }
+    }
+
+    /// Runs the project's own tests against the app as it is now.
+    fn run_project_tests(&self) -> Option<ProjectTests> {
+        match self {
+            Self::Http { session, .. } | Self::ReflectedXss { session, .. } => {
+                session.run_project_tests(PROJECT_TESTS_LIMIT)
+            }
+            Self::Browser { .. } => None,
         }
     }
 
@@ -693,6 +703,9 @@ impl Search {
             Ok(original) => original,
             Err(reason) => return FixOutcome::Unsupported { reason },
         };
+        // The project's own tests on the unchanged app: only a suite that passes here can reject a
+        // candidate, and only by failing with it.
+        self.trial.state.measure_tests(target);
         let mut path_value = recipe_runtime::canonical_path_benign_value(finding, &original, root);
         if path_value.is_none() && finding.class == VulnClass::PathTraversal {
             // Without a statically known root, find an existing in-root file the route really
@@ -1149,9 +1162,21 @@ struct Trial {
 pub(crate) struct ProofState {
     originals: Vec<(String, String)>,
     applied: Option<String>,
+    /// The project's own tests on the unchanged app, when it has some: a candidate may not make a
+    /// passing suite fail. A suite that already failed, or could not run, gates nothing.
+    tests_baseline: Option<ProjectTests>,
 }
 
+/// How long the project's own tests may run, once on the unchanged app and once per candidate.
+const PROJECT_TESTS_LIMIT: Duration = Duration::from_secs(150);
+
 impl ProofState {
+    /// Runs the project's own tests on the app as it is now, unchanged, as the baseline a
+    /// candidate is held to.
+    pub(crate) fn measure_tests(&mut self, target: &Target<'_>) {
+        self.tests_baseline = target.run_project_tests().filter(|run| run.passed);
+    }
+
     fn remember(&mut self, file: &str, content: &str) {
         if self.originals.iter().all(|(name, _)| name != file) {
             self.originals.push((file.to_owned(), content.to_owned()));
@@ -2201,7 +2226,25 @@ pub(crate) fn check(
     } else {
         target.keeps(benign)
     }?;
-    Ok(proof_controls(exposure, absolute, siblings))
+    let mut controls = proof_controls(exposure, absolute, siblings);
+    if state.tests_baseline.is_some() {
+        match target.run_project_tests() {
+            Some(run) if run.passed => controls.push("project tests still pass".to_owned()),
+            Some(run) => {
+                let how = if run.timed_out {
+                    "no longer finish in time"
+                } else {
+                    "fail"
+                };
+                return Err(format!(
+                    "the project's own tests passed before the change and {how} with it:\n{}",
+                    run.tail
+                ));
+            }
+            None => {}
+        }
+    }
+    Ok(controls)
 }
 
 /// Whether a candidate that still serves the exploit to a local client shuts out every other

@@ -230,8 +230,18 @@ class VerificationBudgetState:
             "fix_started",
             "fix_finished",
             "candidate_finished",
+            "build_queued",
+            "build_admitted",
         }:
             self._account(now)
+        if event == "build_queued" and self.phase == "startup":
+            # Waiting for a build slot is not the launch's time: the startup deadline restarts
+            # once the build is admitted (the repository budget still runs).
+            self.phase = "build-queue"
+            self.phase_started = now
+        elif event == "build_admitted" and self.phase == "build-queue":
+            self.phase = "startup"
+            self.phase_started = now
         if event == "candidate_started":
             self.phase = "startup"
             self.phase_started = now
@@ -292,6 +302,12 @@ class VerificationBudgetState:
         if now >= self.started + repository_budget:
             return "verify-repository-timeout"
         return None
+
+
+def build_slots() -> int:
+    """Image builds a run lets run at once across its verifications: half the CPUs, between 2 and
+    16. More only slow each other past their startup budgets."""
+    return max(2, min(16, (os.cpu_count() or 4) // 2))
 
 
 def startup_budget_s(startup_s: int) -> int:
@@ -3013,6 +3029,9 @@ def verify_repository(
                     # candidate skipped when it runs out, instead of the watchdog killing the whole
                     # verification. A launch that failed is not tried again for later candidates.
                     "JSS_VERIFY_STARTUP_BUDGET_S": str(startup_budget_s(startup_timeout)),
+                    # Builds share a limited number of slots across every verification of the run.
+                    "JSS_VERIFY_BUILD_SLOTS": str(build_slots()),
+                    "JSS_VERIFY_BUILD_LOCK_DIR": str(run_dir / "build-slots"),
                     **(
                         {"JSS_EXPLOIT_PLAN": str(exploit_plan)}
                         if exploit_plan is not None and exploit_plan.is_file()

@@ -51,6 +51,26 @@ pub(super) fn track(event: &str, budget: Option<Duration>) {
             deadline: None,
             budget: Duration::ZERO,
         },
+        // Waiting for a build slot is not the launch's time: the clock stops while the build is
+        // queued and starts over once it is admitted.
+        "build_queued" => {
+            CLOCK.with(|cell| {
+                let mut clock = cell.get();
+                clock.deadline = None;
+                cell.set(clock);
+            });
+            return;
+        }
+        "build_admitted" => {
+            CLOCK.with(|cell| {
+                let mut clock = cell.get();
+                if clock.budget > Duration::ZERO {
+                    clock.deadline = Some(Instant::now() + clock.budget);
+                }
+                cell.set(clock);
+            });
+            return;
+        }
         _ => return,
     };
     CLOCK.with(|cell| cell.set(clock));
@@ -121,6 +141,21 @@ mod tests {
         assert_eq!(remaining(), None);
         assert_eq!(bounded(Duration::from_secs(90)), Duration::from_secs(90));
         assert!(!exhausted());
+    }
+
+    #[test]
+    fn a_queued_build_stops_the_clock_and_its_admission_restarts_it() {
+        track("candidate_started", Some(Duration::from_secs(60)));
+        track("build_queued", None);
+        assert_eq!(remaining(), None);
+        track("build_admitted", None);
+        let left = remaining().expect("an admitted build runs on a fresh budget");
+        assert!(left > Duration::from_secs(55));
+        track("candidate_finished", None);
+        // Without a budget, admission starts no clock.
+        track("candidate_started", None);
+        track("build_admitted", None);
+        assert_eq!(remaining(), None);
     }
 
     #[test]

@@ -2560,6 +2560,7 @@ pub(super) fn build_from_dockerfile(
             .map_err(|error| format!("tagging the cached app image: {error}"));
     }
     let build_tag = cache_tag.as_deref().unwrap_or(tag);
+    let _slot = BuildSlot::acquire()?;
     let mut command = Command::new("docker");
     command.args(docker_args(&[
         "build", "-t", build_tag, "-f", path, context,
@@ -2604,6 +2605,51 @@ pub(super) fn build_from_dockerfile(
             .map_err(|error| format!("tagging the newly cached app image: {error}"))?;
     }
     Ok(())
+}
+
+/// One of the host's concurrent image-build slots, shared by every verifier process of a run
+/// through lock files (`JSS_VERIFY_BUILD_LOCK_DIR`, `JSS_VERIFY_BUILD_SLOTS` of them). Builds are
+/// the heaviest part of a launch: too many at once only slow each other past their budgets. Held
+/// until dropped; without both variables there is no limit.
+pub(super) struct BuildSlot {
+    _lock: Option<File>,
+}
+
+impl BuildSlot {
+    pub(super) fn acquire() -> Result<Self, String> {
+        let slots = std::env::var("JSS_VERIFY_BUILD_SLOTS")
+            .ok()
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|slots| *slots > 0);
+        let dir = std::env::var_os("JSS_VERIFY_BUILD_LOCK_DIR").map(std::path::PathBuf::from);
+        let (Some(slots), Some(dir)) = (slots, dir) else {
+            return Ok(Self { _lock: None });
+        };
+        std::fs::create_dir_all(&dir).map_err(|e| format!("build slot directory: {e}"))?;
+        let mut queued = false;
+        loop {
+            for index in 0..slots {
+                let path = dir.join(format!("build-{index}.lock"));
+                let file = OpenOptions::new()
+                    .create(true)
+                    .truncate(false)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|e| format!("build slot {}: {e}", path.display()))?;
+                if file.try_lock_exclusive().is_ok() {
+                    if queued {
+                        crate::verify::emit_verify_progress("build_admitted", None, None);
+                    }
+                    return Ok(Self { _lock: Some(file) });
+                }
+            }
+            if !queued {
+                queued = true;
+                crate::verify::emit_verify_progress("build_queued", None, None);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+    }
 }
 
 /// Why a bounded command produced no output: it could not be started, or it was stopped at its

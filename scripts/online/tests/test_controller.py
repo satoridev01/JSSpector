@@ -1960,6 +1960,12 @@ class ControllerTests(unittest.TestCase):
                     kwargs["environment"]["JSS_VERIFY_STARTUP_BUDGET_S"],
                     str(budgets.startup_s - 30),
                 )
+                self.assertEqual(
+                    kwargs["environment"]["JSS_VERIFY_BUILD_SLOTS"], str(controller.build_slots())
+                )
+                self.assertTrue(
+                    kwargs["environment"]["JSS_VERIFY_BUILD_LOCK_DIR"].endswith("build-slots")
+                )
                 output = Path(command[command.index("--output") + 1])
                 output.parent.mkdir(parents=True, exist_ok=True)
                 output.write_text(
@@ -2347,6 +2353,24 @@ class ControllerTests(unittest.TestCase):
             failed = mock.Mock(returncode=1, stdout="")
             with mock.patch.object(controller.subprocess, "run", return_value=failed):
                 self.assertIsNone(controller.scanner_build(scanner))
+
+    def test_a_queued_build_does_not_spend_the_startup_deadline(self) -> None:
+        budget = controller.VerificationBudgetState(
+            started=0.0,
+            startup_s=100,
+            candidate_soft_s=180,
+            candidate_hard_s=180,
+            normal_s=10_000,
+            extended_s=10_000,
+            fix_s=600,
+        )
+        budget.observe({"event": "candidate_started"}, 0.0)
+        budget.observe({"event": "build_queued"}, 10.0)
+        self.assertIsNone(budget.timed_out(500.0))
+        budget.observe({"event": "build_admitted"}, 500.0)
+        self.assertIsNone(budget.timed_out(590.0))
+        self.assertEqual(budget.timed_out(601.0), "verify-startup-timeout")
+        self.assertGreaterEqual(controller.build_slots(), 2)
 
     def test_startup_budget_stays_under_the_watchdog(self) -> None:
         self.assertEqual(controller.startup_budget_s(300), 270)

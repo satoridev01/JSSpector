@@ -2208,6 +2208,71 @@ class ControllerTests(unittest.TestCase):
         self.assertTrue(args.learn_fixes)
         self.assertTrue(args.satori_sync)
 
+    def test_a_finished_repository_drops_only_its_own_cache_images(self) -> None:
+        controller.note_repository_docker_label("owner/repo", "label-a")
+        controller.note_repository_docker_label("owner/repo", "label-b")
+        listed = {
+            "label-a": ("jsspector-verify-cache:aaa", "jsspector-verify:run1"),
+            "label-b": ("jsspector-verify-cache:bbb",),
+        }
+
+        def lines(arguments):
+            label = arguments[arguments.index("--filter") + 1].rsplit("=", 1)[1]
+            return listed.get(label, ())
+
+        removed: list[list[str]] = []
+        with (
+            mock.patch.object(controller, "_docker_lines", side_effect=lines),
+            mock.patch.object(
+                controller,
+                "_docker_cleanup_command",
+                side_effect=lambda command: removed.append(command),
+            ),
+        ):
+            self.assertEqual(controller.remove_repository_cache_images("owner/repo"), 2)
+            # Its labels are forgotten: a second call has nothing to remove.
+            self.assertEqual(controller.remove_repository_cache_images("owner/repo"), 0)
+        self.assertEqual(
+            removed,
+            [["docker", "image", "rm", "jsspector-verify-cache:aaa", "jsspector-verify-cache:bbb"]],
+        )
+
+    def test_candidates_of_classes_that_verify_more_often_go_first(self) -> None:
+        def report(name: str, outcomes: list[str]) -> dict:
+            return {
+                "findings": [
+                    {"class": name, "exploitation": {"outcome": outcome}} for outcome in outcomes
+                ]
+            }
+
+        with tempfile.TemporaryDirectory() as temporary:
+            runs = Path(temporary) / "runs"
+            reports = runs / "old" / "reports"
+            reports.mkdir(parents=True)
+            (reports / "a.no-ai.verified.json").write_text(
+                json.dumps(report("nosql-injection", ["not-reproduced"] * 40 + ["verified"]))
+            )
+            (reports / "b.no-ai.verified.json").write_text(
+                json.dumps(report("path-traversal", ["verified"] * 3 + ["not-reproduced"] * 7 + ["skipped"] * 50))
+            )
+            current = runs / "now"
+            current.mkdir()
+            state: dict = {}
+            controller.load_class_yield(state, runs, current)
+            self.assertEqual(state["class_yield"]["path-traversal"], [10, 3])
+            self.assertEqual(state["class_yield"]["nosql-injection"], [41, 1])
+            # Observed yield orders the classes; an untried class is explored ahead of poor ones.
+            self.assertGreater(
+                controller.class_yield("path-traversal"), controller.class_yield("unknown-class")
+            )
+            self.assertGreater(
+                controller.class_yield("unknown-class"), controller.class_yield("nosql-injection")
+            )
+            # A stored yield is taken as is, without reading the runs again.
+            controller.load_class_yield({"class_yield": {"xss": [5, 0]}}, runs, current)
+            self.assertEqual(controller.CLASS_YIELD, {"xss": [5, 0]})
+            controller.load_class_yield({"class_yield": {}}, runs, current)
+
     def test_startup_budget_stays_under_the_watchdog(self) -> None:
         self.assertEqual(controller.startup_budget_s(300), 270)
         self.assertEqual(controller.startup_budget_s(180), 150)

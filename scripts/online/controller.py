@@ -1312,6 +1312,54 @@ def cleanup_online_docker_storage(
     return result
 
 
+# Free disk this far above the hard floor starts shedding Docker slots, so the pass slows down while
+# the storage GC catches up instead of running full until the floor stops it.
+DISK_SOFT_MARGIN_GB = 10
+
+# The Docker ownership labels each repository's verifications used in this pass, so the dependency
+# and app images they cached can go as soon as nothing will reuse them.
+REPOSITORY_DOCKER_LABELS: dict[str, set[str]] = {}
+REPOSITORY_DOCKER_LABELS_LOCK = threading.Lock()
+
+
+def note_repository_docker_label(repository: str, label: str) -> None:
+    with REPOSITORY_DOCKER_LABELS_LOCK:
+        REPOSITORY_DOCKER_LABELS.setdefault(repository, set()).add(label)
+
+
+def remove_repository_cache_images(repository: str) -> int:
+    """Remove the cached images a finished repository's verifications built.
+
+    Only the same repository's rescue, fix retry or peer-review retry reuses them, and all of
+    those have run by the time the repository is finished. Waiting for the periodic GC instead let
+    them take tens of gigabytes an hour. Removal is by reference and without --force, so an image
+    another verification still runs stays.
+    """
+    with REPOSITORY_DOCKER_LABELS_LOCK:
+        labels = REPOSITORY_DOCKER_LABELS.pop(repository, set())
+    references: set[str] = set()
+    for label in sorted(labels):
+        for row in _docker_lines(
+            [
+                "image",
+                "ls",
+                "--filter",
+                f"label={VERIFY_RUN_LABEL_KEY}={label}",
+                "--format",
+                "{{.Repository}}:{{.Tag}}",
+            ]
+        ):
+            if row.startswith("jsspector-verify-cache:"):
+                references.add(row)
+    if not references:
+        return 0
+    with DOCKER_CLEANUP_LOCK:
+        failure = _docker_cleanup_command(["docker", "image", "rm", *sorted(references)])
+    if failure is None:
+        log(f"DOCKER_REPOSITORY_CACHE_REMOVED repository={repository} images={len(references)}")
+    return len(references) if failure is None else 0
+
+
 def free_disk_gb(path: Path) -> float:
     """Host filesystem headroom at the run directory."""
     return shutil.disk_usage(path).free / GIB
@@ -1918,6 +1966,86 @@ def contact_emails_from_owner_profile(content: str) -> tuple[tuple[str, str, str
     return _merge_contact_emails(contacts)
 
 
+# What verifying each vulnerability class has yielded: [driven, verified]. Within a severity,
+# candidates of the classes that verify more often go first, so a repository's budget and its
+# until-first stop reach them before the classes that seldom reproduce. Persisted in the state.
+CLASS_YIELD: dict[str, list[int]] = {}
+CLASS_YIELD_LOCK = threading.Lock()
+# One verified in ten driven: a class not driven yet ranks above every class seen to reproduce less,
+# so it still gets tried, and drops to its observed rate as evidence accumulates.
+CLASS_YIELD_PRIOR = (1, 10)
+# Past runs read to seed the yield the first time a state has none.
+CLASS_YIELD_SEED_RUNS = 20
+
+
+def finding_class(finding: Mapping[str, Any]) -> str:
+    value = finding.get("class") or finding.get("ruleId") or ""
+    return value if isinstance(value, str) else ""
+
+
+def record_class_outcomes(report: Mapping[str, Any]) -> None:
+    """Count each driven finding of a verification report towards its class's yield. A skipped
+    finding was not driven and counts for nothing."""
+
+    findings = report.get("findings")
+    with CLASS_YIELD_LOCK:
+        for finding in findings if isinstance(findings, list) else ():
+            if not isinstance(finding, dict):
+                continue
+            exploitation = finding.get("exploitation")
+            outcome = exploitation.get("outcome") if isinstance(exploitation, dict) else None
+            name = finding_class(finding)
+            if not name or outcome not in {"verified", "not-reproduced"}:
+                continue
+            counts = CLASS_YIELD.setdefault(name, [0, 0])
+            counts[0] += 1
+            counts[1] += outcome == "verified"
+
+
+def class_yield(name: str) -> float:
+    verified_prior, driven_prior = CLASS_YIELD_PRIOR
+    with CLASS_YIELD_LOCK:
+        driven, verified = CLASS_YIELD.get(name, (0, 0))
+    return (verified + verified_prior) / (driven + driven_prior)
+
+
+def load_class_yield(state: dict[str, Any], runs_root: Path, current: Path) -> None:
+    """Take the class yield from the state, or, the first time, from recent runs' reports."""
+
+    stored = state.get("class_yield")
+    with CLASS_YIELD_LOCK:
+        CLASS_YIELD.clear()
+        if isinstance(stored, dict):
+            for name, counts in stored.items():
+                if (
+                    isinstance(name, str)
+                    and isinstance(counts, list)
+                    and len(counts) == 2
+                    and all(isinstance(count, int) and count >= 0 for count in counts)
+                ):
+                    CLASS_YIELD[name] = list(counts)
+    if isinstance(stored, dict):
+        return
+    runs = sorted(
+        (path for path in runs_root.glob("*/reports") if path.parent != current),
+        reverse=True,
+    )[:CLASS_YIELD_SEED_RUNS]
+    for reports in runs:
+        for path in sorted(reports.glob("*.verified.json")):
+            try:
+                report = read_json(path)
+            except (OSError, ValueError):
+                continue
+            if isinstance(report, dict):
+                record_class_outcomes(report)
+    store_class_yield(state)
+
+
+def store_class_yield(state: dict[str, Any]) -> None:
+    with CLASS_YIELD_LOCK:
+        state["class_yield"] = {name: list(counts) for name, counts in sorted(CLASS_YIELD.items())}
+
+
 def static_repository(
     candidate: discover.Candidate,
     *,
@@ -2070,6 +2198,7 @@ def static_repository(
         key=lambda finding: (
             not drivable(finding),
             SEVERITY_ORDER[finding["severity"]],
+            -class_yield(finding_class(finding)),
             finding["fingerprint"],
         )
     )
@@ -2787,6 +2916,7 @@ def verify_repository(
     for finding in candidates:
         command.extend(("--verify-fingerprint", finding["fingerprint"]))
     docker_label = verification_run_label(run_label, repository, revision, lane)
+    note_repository_docker_label(repository, docker_label)
     cleanup_artifact = run_dir / "logs" / f"{slug}.{lane}.docker-cleanup.json"
     log(
         f"VERIFY lane={lane} {pinned} candidates={len(candidates)} "
@@ -2888,6 +3018,8 @@ def verify_repository(
         )
 
     report = read_json(verified_path)
+    if isinstance(report, dict):
+        record_class_outcomes(report)
     verified = verified_findings(report)
     if not verified:
         driven, skip_reason = unverified_kind(report, candidates)
@@ -5388,8 +5520,8 @@ def main(argv: list[str] | None = None) -> int:
         state_path = run_dir / "state.json"
         state = read_state(state_path)
     held_legacy_promotions = hold_unrecoverable_recipe_promotions(state)
-    if held_legacy_promotions:
-        write_json(state_path, state)
+    load_class_yield(state, out / "runs", run_dir)
+    write_json(state_path, state)
     LOG_PATH = run_dir / "online.log"
     EVENT_RECORDER = experiment.EventRecorder(
         run_dir / "events.jsonl",
@@ -5625,6 +5757,10 @@ def main(argv: list[str] | None = None) -> int:
         network_ceiling=capacity.costs.network_ceiling_mbps,
         ensure_checkouts=lambda limit: checkout_slots.grow_to(
             args.static_parallel + resources.QUEUE_PER_SLOT * limit
+        ),
+        disk_free=lambda: free_disk_gb(out),
+        disk_soft_floor_gb=(
+            args.min_free_gb + DISK_SOFT_MARGIN_GB if args.min_free_gb else 0.0
         ),
     )
     checkout_slots = resources.CountedSemaphore(args.max_checkouts)
@@ -6055,6 +6191,9 @@ def main(argv: list[str] | None = None) -> int:
                 message=str(error),
             )
             return
+        with state_lock:
+            # Saved with the next state write this verification makes.
+            store_class_yield(state)
         if result.docker_cleanup_failures:
             slug = result.repository.replace("/", "__")
             with state_lock:
@@ -6442,6 +6581,7 @@ def main(argv: list[str] | None = None) -> int:
                 if checkout is not None and checkout.exists():
                     remove_checkout(checkout, run_dir)
                 checkout_slots.release()
+                remove_repository_cache_images(repository)
                 maintain_docker_storage()
 
     def finish_peer_review_with_cleanup(
@@ -6457,6 +6597,7 @@ def main(argv: list[str] | None = None) -> int:
             if checkout.exists():
                 remove_checkout(checkout, run_dir)
             checkout_slots.release()
+            remove_repository_cache_images(repository)
             maintain_docker_storage()
 
     def static_job(candidate: discover.Candidate) -> StaticResult:

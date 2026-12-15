@@ -805,6 +805,7 @@ class Sample:
     checkout_capacity: int = 0
     net_rx_mbps: float | None = None
     io_pressure: float | None = None
+    disk_free_gb: float | None = None
 
 
 class CountedSemaphore(threading.Semaphore):
@@ -973,6 +974,8 @@ class GovernorState:
     last_increase: float = -math.inf
     last_decrease: float = -math.inf
     network_ceiling: float = 0.0
+    # Free disk under which slots are shed one at a time, before the hard floor stops the pass.
+    disk_soft_floor_gb: float = 0.0
 
 
 def govern(
@@ -983,7 +986,9 @@ def govern(
     Memory is guarded first and cut by a quarter, because exhausting it kills containers (stalls
     count only once used memory nears the target, since reclaim with RAM to spare is I/O); CPU above
     the band, or storage so busy that every task stalls on I/O while every slot is in use (down to
-    IO_MIN_CEILING_SHARE of the ceiling), sheds one slot; one slot is added only when CPU and memory have headroom, I/O is under its set point,
+    IO_MIN_CEILING_SHARE of the ceiling), or free disk under its soft floor, sheds one slot; one
+    slot is added only when CPU and memory have headroom, I/O is under its set point, disk is above
+    its soft floor,
     downloads are below the link's calibrated ceiling, every slot is busy and work is waiting, and
     the previous change has had time to show in the samples.
     """
@@ -1004,6 +1009,18 @@ def govern(
     ):
         reason = "memory pressure" if memory_stalled else f"memory {memory:.0%}"
         return max(state.floor, state.limit - max(1, state.limit // 4)), reason
+    disk = latest.disk_free_gb
+    disk_low = bool(
+        state.disk_soft_floor_gb and disk is not None and disk < state.disk_soft_floor_gb
+    )
+    if (
+        disk_low
+        and state.limit > state.floor
+        and now - state.last_decrease >= CPU_DECREASE_COOLDOWN_S
+    ):
+        # Fewer slots build and keep fewer images while the storage GC catches up, rather than
+        # running full until the hard floor stops the whole pass.
+        return state.limit - 1, f"disk {disk:.0f} GB under {state.disk_soft_floor_gb:.0f} GB"
     if (
         cpu >= target + CPU_HIGH_MARGIN
         and state.limit > state.floor
@@ -1031,6 +1048,7 @@ def govern(
         and memory <= target - MEMORY_LOW_MARGIN
         and network_ok
         and (io is None or io < IO_PRESSURE_STOP)
+        and not disk_low
         and latest.saturated
         and state.limit < state.ceiling
         and history >= CPU_WINDOW_S
@@ -1720,8 +1738,11 @@ class Monitor(threading.Thread):
         backlog: Callable[[], int] | None = None,
         control_path: Path | None = None,
         ensure_checkouts: Callable[[int], None] | None = None,
+        disk_free: Callable[[], float] | None = None,
+        disk_soft_floor_gb: float = 0.0,
     ) -> None:
         super().__init__(name="jsspector-online-capacity", daemon=True)
+        self.disk_free = disk_free
         self.host = host
         self.plan = plan
         self.target = target
@@ -1755,6 +1776,7 @@ class Monitor(threading.Thread):
             floor=plan.docker_floor,
             ceiling=plan.docker_ceiling,
             network_ceiling=network_ceiling,
+            disk_soft_floor_gb=disk_soft_floor_gb,
         )
         self._last_log = -math.inf
         self._last_performance = -math.inf
@@ -1855,6 +1877,12 @@ class Monitor(threading.Thread):
         checkouts, checkout_capacity = self.checkouts() if self.checkouts else (0, 0)
         network = self.reader.network() if hasattr(self.reader, "network") else None
         io_pressure = self.reader.io_pressure() if hasattr(self.reader, "io_pressure") else None
+        disk_free: float | None = None
+        if self.disk_free is not None:
+            try:
+                disk_free = round(float(self.disk_free()), 1)
+            except (OSError, ValueError):
+                disk_free = None
         sample = Sample(
             t=round(self.now(), 1),
             cpu_busy=round(busy, 2),
@@ -1872,6 +1900,7 @@ class Monitor(threading.Thread):
             checkout_capacity=checkout_capacity,
             net_rx_mbps=round(network, 2) if isinstance(network, (int, float)) else None,
             io_pressure=float(io_pressure) if isinstance(io_pressure, (int, float)) else None,
+            disk_free_gb=disk_free,
         )
         self.samples.append(sample)
         self._window.append(sample)

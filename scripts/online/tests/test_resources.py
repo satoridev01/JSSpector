@@ -62,6 +62,7 @@ def sample(
     saturated: bool = False,
     mem_pressure: float | None = None,
     io_pressure: float | None = None,
+    disk_free_gb: float | None = None,
 ) -> resources.Sample:
     return resources.Sample(
         t=t,
@@ -77,6 +78,7 @@ def sample(
         static_active=0,
         saturated=saturated,
         io_pressure=io_pressure,
+        disk_free_gb=disk_free_gb,
     )
 
 
@@ -329,6 +331,20 @@ class GovernorTests(unittest.TestCase):
             state, self.window(30, memory=0.75, mem_pressure=25.0), target=0.8, now=30
         )
         self.assertEqual((limit, reason), (6, "memory pressure"))
+
+    def test_disk_under_the_soft_floor_sheds_a_slot_and_blocks_growth(self) -> None:
+        low = self.window(150, cpu=0.2, memory=0.2, disk_free_gb=45.0, active=6, waiting=9, saturated=True)
+        state = resources.GovernorState(limit=6, floor=2, ceiling=12, disk_soft_floor_gb=50.0)
+        self.assertEqual(
+            resources.govern(state, low, target=0.8, now=150), (5, "disk 45 GB under 50 GB")
+        )
+        at_floor = resources.GovernorState(limit=2, floor=2, ceiling=12, disk_soft_floor_gb=50.0)
+        self.assertEqual(resources.govern(at_floor, low, target=0.8, now=150), (2, None))
+        # With room on disk the same headroom adds a slot; without a soft floor, disk is ignored.
+        roomy = self.window(150, cpu=0.2, memory=0.2, disk_free_gb=80.0, active=6, waiting=9, saturated=True)
+        self.assertEqual(resources.govern(state, roomy, target=0.8, now=150)[0], 7)
+        unset = resources.GovernorState(limit=6, floor=2, ceiling=12)
+        self.assertEqual(resources.govern(unset, low, target=0.8, now=150)[0], 7)
 
     def test_io_pressure_alone_keeps_a_quarter_of_the_ceiling(self) -> None:
         # Seen on a 20-CPU host shared with another scanner: 25-40% I/O pressure with one or two

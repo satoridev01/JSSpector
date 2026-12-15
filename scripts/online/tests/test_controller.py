@@ -3045,9 +3045,16 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(len(cycles), 1)
 
     def test_contacts_are_looked_up_only_for_repositories_with_candidates(self) -> None:
-        def scenario(findings: list[dict]) -> tuple[controller.StaticResult, mock.Mock]:
+        def scenario(
+            findings: list[dict], *, contacts: object = "rest", budget: bool = True
+        ) -> tuple[controller.StaticResult, mock.Mock]:
             candidate = discover.Candidate(repo="owner/repo", security_advisories="unknown")
             contact_pool = mock.Mock()
+            if contacts == "rest":
+                del contact_pool.owner_contacts
+            else:
+                contact_pool.owner_contacts.return_value = contacts
+                contact_pool.graphql_available.return_value = budget
             contact_pool.security_policy.return_value = (None, None, True)
             contact_pool.public_owner_email.return_value = (None, True)
             contact_pool.public_owner_social_accounts.return_value = ((), True)
@@ -3118,6 +3125,25 @@ class ControllerTests(unittest.TestCase):
         result, contact_pool = scenario([finding])
         self.assertEqual(result.skip_reason, "no-contact-channel")
         contact_pool.security_policy.assert_called_once()
+
+        # One GraphQL answer stands in for every REST lookup.
+        graphql = {
+            "policy": (None, None, True),
+            "email": ("owner@example.org", True),
+            "socials": ((), True),
+            "profile": (None, None, True),
+        }
+        result, contact_pool = scenario([finding], contacts=graphql)
+        self.assertIsNone(result.skip_reason)
+        self.assertIn("owner@example.org", [email for email, *_ in result.contact_emails])
+        contact_pool.security_policy.assert_not_called()
+        contact_pool.public_owner_email.assert_not_called()
+
+        # With every token's budget spent, the repository is deferred, not waited for.
+        result, contact_pool = scenario([finding], contacts=None, budget=False)
+        self.assertEqual(result.skip_reason, "contactability-unknown")
+        contact_pool.security_policy.assert_not_called()
+        contact_pool.has_pvr.assert_not_called()
 
     def test_contact_gate_separates_absence_from_operational_uncertainty(self) -> None:
         self.assertEqual(

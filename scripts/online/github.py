@@ -1,4 +1,5 @@
-"""GitHub REST client: repository search, reporting capabilities and metadata.
+"""GitHub client: repository search, reporting capabilities and metadata (REST, and one GraphQL
+query for the contact gate).
 
 Stdlib only, so it runs inside the Satori job. Each token has its own rate-limit windows
 (``core`` for PVR checks, ``search`` for repository search), so a pool of N tokens gives
@@ -17,6 +18,42 @@ import urllib.request
 from http.client import HTTPException
 
 API = "https://api.github.com"
+GRAPHQL = f"{API}/graphql"
+# Everything the pre-verification contact gate needs, in one call: the repository's security
+# policy (its link and text, also an organization's default in its `.github` repository), and the
+# owner's public email, LinkedIn accounts and profile README. Each REST equivalent is a call of its
+# own, five to seven per repository, which ran the core budget dry and stalled the static workers.
+CONTACT_QUERY = """
+query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    securityPolicyUrl
+    isSecurityPolicyEnabled
+    rootPolicy: object(expression: "HEAD:SECURITY.md") { ... on Blob { text } }
+    githubPolicy: object(expression: "HEAD:.github/SECURITY.md") { ... on Blob { text } }
+    docsPolicy: object(expression: "HEAD:docs/SECURITY.md") { ... on Blob { text } }
+  }
+  repositoryOwner(login: $owner) {
+    __typename
+    ... on User {
+      email
+      socialAccounts(first: 20) { nodes { provider url } }
+      profile: repository(name: $owner) {
+        url
+        readme: object(expression: "HEAD:README.md") { ... on Blob { text } }
+        lowerReadme: object(expression: "HEAD:readme.md") { ... on Blob { text } }
+      }
+    }
+    ... on Organization {
+      email
+      defaults: repository(name: ".github") {
+        policy: object(expression: "HEAD:SECURITY.md") { ... on Blob { text } }
+      }
+    }
+  }
+}
+"""
+# A wait longer than this for any token's GraphQL budget defers the lookup instead.
+CONTACT_DEFER_S = 60
 USER_AGENT = "jsspector-online"
 CORE_RESERVE = 50  # calls left in each core window (tokens here are dedicated to discovery)
 SEARCH_RESERVE = 1  # one search call left per window
@@ -192,6 +229,9 @@ class Session:
         self.search = Budget(
             SEARCH_INTERVAL, SEARCH_RESERVE, label="search", on_wait=self.notice_wait
         )
+        self.graphql = Budget(
+            CORE_INTERVAL, CORE_RESERVE, label="graphql", on_wait=self.notice_wait
+        )
         self.should_stop = should_stop
 
     def notice_wait(self, label, seconds):
@@ -215,12 +255,25 @@ class Session:
             time.sleep(min(0.2, remaining))
         return not self.should_stop()
 
-    def call(self, url, budget):
-        """GET url -> (HTTP status, payload); status 0 if every retry failed."""
+    def post(self, url, body, budget):
+        """POST a JSON body -> (HTTP status, payload), with the retries of `call`."""
+        return self.call(url, budget, body=body)
+
+    def call(self, url, budget, body=None):
+        """GET url (POST `body` as JSON when given) -> (HTTP status, payload); status 0 if every
+        retry failed."""
         for attempt in range(RETRIES):
             if not budget.acquire(self.should_stop):
                 return 0, None
-            request = urllib.request.Request(url, headers=self.headers)
+            if body is None:
+                request = urllib.request.Request(url, headers=self.headers)
+            else:
+                request = urllib.request.Request(
+                    url,
+                    data=json.dumps(body).encode("utf-8"),
+                    headers={**self.headers, "Content-Type": "application/json"},
+                    method="POST",
+                )
             try:
                 with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as response:
                     budget.update(response.headers)
@@ -240,6 +293,11 @@ class Session:
                 if not self.wait(2 ** attempt):
                     return 0, None
         return 0, None
+
+
+def _blob_text(value):
+    text = value.get("text") if isinstance(value, dict) else None
+    return text if isinstance(text, str) and len(text.encode("utf-8")) <= 256 * 1024 else None
 
 
 class TokenPool:
@@ -446,6 +504,87 @@ class TokenPool:
         ):
             html_url = f"https://github.com/{owner}"
         return html_url, content, True
+
+    def graphql_available(self):
+        """Whether some token's GraphQL budget can serve a call soon."""
+        session = self._next("graphql")
+        return session.graphql.available_by() <= time.time() + CONTACT_DEFER_S
+
+    def owner_contacts(self, repo):
+        """Every contact the gate reads, from one GraphQL call, in the shapes the REST lookups
+        return: ``{"policy": (url, content, complete), "email": (email, complete), "socials":
+        (accounts, complete), "profile": (url, content, complete)}``. ``None`` when the call
+        failed (the REST lookups then answer instead) or when every token's budget is spent for
+        longer than ``CONTACT_DEFER_S`` (the repository is then deferred, not waited for)."""
+        owner, _, name = repo.partition("/")
+        if not owner or not name or not self.graphql_available():
+            return None
+        session = self._next("graphql")
+        status, payload = session.post(
+            GRAPHQL, {"query": CONTACT_QUERY, "variables": {"owner": owner, "name": name}},
+            session.graphql,
+        )
+        if status != 200 or not isinstance(payload, dict) or payload.get("errors"):
+            return None
+        data = payload.get("data")
+        if not isinstance(data, dict):
+            return None
+        repository = data.get("repository") if isinstance(data.get("repository"), dict) else {}
+        account = data.get("repositoryOwner") if isinstance(data.get("repositoryOwner"), dict) else {}
+
+        policy_url = None
+        url = repository.get("securityPolicyUrl")
+        if repository.get("isSecurityPolicyEnabled") and isinstance(url, str):
+            parsed = urllib.parse.urlparse(url)
+            path = [part for part in parsed.path.split("/") if part]
+            if (
+                parsed.scheme == "https"
+                and parsed.hostname == "github.com"
+                and len(path) >= 3
+                and path[0].casefold() == owner.casefold()
+                and path[1].casefold() in {name.casefold(), ".github"}
+            ):
+                policy_url = url
+        defaults = account.get("defaults") if isinstance(account.get("defaults"), dict) else {}
+        policy_text = next(
+            (
+                text
+                for text in (
+                    _blob_text(repository.get("rootPolicy")),
+                    _blob_text(repository.get("githubPolicy")),
+                    _blob_text(repository.get("docsPolicy")),
+                    _blob_text(defaults.get("policy")),
+                )
+                if text
+            ),
+            None,
+        )
+        if policy_url is None:
+            policy_text = None
+
+        email = _public_email(account.get("email"))
+        accounts = []
+        seen = set()
+        social = account.get("socialAccounts")
+        for node in (social.get("nodes") if isinstance(social, dict) else None) or ():
+            if not isinstance(node, dict) or str(node.get("provider", "")).upper() != "LINKEDIN":
+                continue
+            linkedin = public_linkedin_url(node.get("url"))
+            if linkedin is None or linkedin.casefold() in seen:
+                continue
+            seen.add(linkedin.casefold())
+            accounts.append(("linkedin", linkedin))
+            if len(accounts) >= 4:
+                break
+        profile = account.get("profile") if isinstance(account.get("profile"), dict) else {}
+        readme = _blob_text(profile.get("readme")) or _blob_text(profile.get("lowerReadme"))
+        profile_url = f"https://github.com/{owner}/{owner}/" if readme else None
+        return {
+            "policy": (policy_url, policy_text, True),
+            "email": (email, True),
+            "socials": (tuple(accounts), True),
+            "profile": (profile_url, readme, True),
+        }
 
     def repository(self, repo):
         """Repository metadata, or None when GitHub cannot provide it."""

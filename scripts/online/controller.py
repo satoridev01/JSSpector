@@ -2231,8 +2231,42 @@ def static_repository(
     # for repositories with candidates, one token's hourly budget no longer stalls discovery. Before
     # this order, three in four repositories were looked up and then skipped for having no channel,
     # and the pass sat idle for most of each hour waiting for the budget to reset.
-    if contact_pool is not None:
-        policy_url, policy_content, policy_complete = contact_pool.security_policy(repository)
+    # One GraphQL call answers what five to seven REST calls did. When every token's budget is
+    # spent for a while, a repository whose checkout already names a channel passes the gate
+    # without the remote lookup, and any other is deferred with its contactability unknown (it is
+    # rechecked on the next pass), rather than holding a static worker until the budget resets.
+    contacts = (
+        contact_pool.owner_contacts(repository)
+        if contact_pool is not None and hasattr(contact_pool, "owner_contacts")
+        else None
+    )
+    if not isinstance(contacts, dict):
+        contacts = None
+    budget_spent = (
+        contact_pool is not None
+        and contacts is None
+        and getattr(contact_pool, "graphql_available", lambda: True)() is False
+    )
+    if budget_spent and not (contact_emails or contact_socials):
+        remove_checkout(checkout, run_dir)
+        log(f"CONTACT_DEFERRED {repository} reason=github-budget")
+        return StaticResult(
+            repository=repository,
+            revision=checkout_revision,
+            security_advisories=security_advisories,
+            security_policy_url=security_policy_url,
+            contact_emails=contact_emails,
+            contact_socials=contact_socials,
+            skip_reason="contactability-unknown",
+            elapsed_s=round(time.monotonic() - started, 1),
+        )
+    if contact_pool is not None and not budget_spent:
+        if contacts is not None:
+            policy_url, policy_content, policy_complete = contacts["policy"]
+        else:
+            policy_url, policy_content, policy_complete = contact_pool.security_policy(
+                repository
+            )
         if policy_url is not None:
             security_policy_url = policy_url
         remote_contacts = list(contact_emails)
@@ -2241,10 +2275,18 @@ def static_repository(
                 (email, "effective SECURITY.md", "security")
                 for email in _emails_in(policy_content)
             )
-        public_email, owner_complete = contact_pool.public_owner_email(repository)
+        public_email, owner_complete = (
+            contacts["email"]
+            if contacts is not None
+            else contact_pool.public_owner_email(repository)
+        )
         if public_email:
             remote_contacts.append((public_email, "GitHub owner/org public email", "general"))
-        owner_socials, socials_complete = contact_pool.public_owner_social_accounts(repository)
+        owner_socials, socials_complete = (
+            contacts["socials"]
+            if contacts is not None
+            else contact_pool.public_owner_social_accounts(repository)
+        )
         contact_socials = _merge_contact_socials(
             [
                 *contact_socials,
@@ -2254,7 +2296,11 @@ def static_repository(
                 ),
             ]
         )
-        profile_lookup = contact_pool.owner_profile_readme(repository)
+        profile_lookup = (
+            contacts["profile"]
+            if contacts is not None
+            else contact_pool.owner_profile_readme(repository)
+        )
         if isinstance(profile_lookup, tuple) and len(profile_lookup) == 3:
             _profile_url, profile_content, profile_complete = profile_lookup
             if isinstance(profile_content, str):

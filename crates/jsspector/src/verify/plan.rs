@@ -688,9 +688,13 @@ pub struct ReflectedXss {
     pub method: Method,
     /// The route path, `{param}` slots kept; always leads with `/`.
     pub path: String,
-    /// Where the payload rides into the request. Only URL-placed inputs (a query parameter, a path
-    /// segment, or the raw URL) are driven, since the browser reaches the sink by navigating to a URL.
+    /// Where the payload rides into the request: a URL-placed input (a query parameter, a path
+    /// segment, or the raw URL) the browser delivers by navigating, or a named body field it
+    /// delivers by submitting the request.
     pub entry: Entry,
+    /// For a route behind login: how the sandbox signs in as an ordinary user first, through the
+    /// app's own registration and login routes, and carries that session into the browser.
+    pub auth: Option<AuthBootstrap>,
 }
 
 /// A finding whose attacker input is the page's own URL and whose sink runs in the browser: the
@@ -859,12 +863,17 @@ fn postmessage_probe(finding: &Finding) -> Result<BrowserProbe, Skip> {
 /// reflection, an authenticated route, or an entry that is not a routable HTTP path is skipped with
 /// a reason, never guessed at.
 fn reflected_xss_probe(finding: &Finding, source: Option<&str>) -> Result<ReflectedXss, Skip> {
-    if finding.auth != Auth::NoneDetected {
-        return Err(Skip(format!(
-            "reaching it needs {} authentication, which verify v1 does not perform",
-            finding.auth.name()
-        )));
-    }
+    // An ordinary user's session is minted through the app's own routes; an administrator's is not.
+    let auth = match finding.auth {
+        Auth::NoneDetected => None,
+        Auth::User => Some(AuthBootstrap::route_gate()),
+        Auth::Admin => {
+            return Err(Skip(format!(
+                "reaching it needs {} authentication, which verify v1 does not perform",
+                finding.auth.name()
+            )));
+        }
+    };
     let Some(entry_point) = finding.entry.as_deref() else {
         return Err(Skip(
             "no entry point maps to this sink; nothing to send".to_owned(),
@@ -878,10 +887,13 @@ fn reflected_xss_probe(finding: &Finding, source: Option<&str>) -> Result<Reflec
             finding.source.expr, finding.sink.arg
         ))
     })?;
-    if !matches!(entry, Entry::Query(_) | Entry::PathParam(_) | Entry::Url) {
+    // A named body field is delivered by submitting the request from the browser, as a form on
+    // any site would; a whole-body or header input has no such delivery.
+    let submitted = matches!(&entry, Entry::Body(Some(_))) && method.verb(&entry) != "GET";
+    if !matches!(entry, Entry::Query(_) | Entry::PathParam(_) | Entry::Url) && !submitted {
         return Err(Skip(
             "verify v1 drives a reflected XSS only through a URL-placed input (query, path segment \
-             or raw URL), which a browser can deliver by navigation"
+             or raw URL) or a named body field, which a browser can deliver"
                 .to_owned(),
         ));
     }
@@ -889,6 +901,7 @@ fn reflected_xss_probe(finding: &Finding, source: Option<&str>) -> Result<Reflec
         method,
         path,
         entry,
+        auth,
     })
 }
 

@@ -1493,10 +1493,13 @@ fn run_with_policy(
     // the request with that session. No login route means no honest way in: skip with that reason.
     let mut project_endpoints: Option<(Vec<String>, Vec<String>)> = None;
     for (finding, planned) in findings.iter().zip(plans.iter_mut()) {
-        let Ok(plan::Plan::Http(probe)) = planned else {
-            continue;
+        // A reflected XSS behind login signs in the same way before its browser loads the page.
+        let boot = match planned {
+            Ok(plan::Plan::Http(probe)) => probe.auth.as_mut(),
+            Ok(plan::Plan::ReflectedXss(probe)) => probe.auth.as_mut(),
+            _ => None,
         };
-        let Some(boot) = probe.auth.as_mut() else {
+        let Some(boot) = boot else {
             continue;
         };
         if !boot.route_gate || !boot.login_paths.is_empty() {

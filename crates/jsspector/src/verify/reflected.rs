@@ -13,6 +13,8 @@ pub struct ReflectedAttempt {
     /// The path-and-query (or path) to request, relative to the app origin. The payload is already
     /// placed and percent-encoded; the sandbox prepends the loopback origin.
     pub request_target: String,
+    /// The submitted body, for a payload carried in a body field; `None` for a URL-placed one.
+    pub body: Option<ReflectedBody>,
     /// The raw payload value (before percent-encoding), kept for the human-readable reproduction.
     pub payload: String,
     /// A short label for the injection context this breakout targets (`js-single-quote`,
@@ -23,6 +25,17 @@ pub struct ReflectedAttempt {
     /// or a merely-escaped reflection; finding it in the rendered DOM proves the script ran.
     pub exec_token: String,
 }
+
+/// A body that carries the payload, and how it is encoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReflectedBody {
+    pub content_type: &'static str,
+    pub text: String,
+}
+
+/// The encodings a body-field payload is submitted in: a form first, since any site can submit one
+/// to the app, then JSON, which an attacker's page can send only where the app allows it.
+const BODY_ENCODINGS: [&str; 2] = ["application/x-www-form-urlencoded", "application/json"];
 
 /// One injection-context breakout: a label and a function from the canary call string to the payload
 /// that places it in that context.
@@ -59,25 +72,61 @@ const BREAKOUTS: &[Breakout] = &[
 /// per-attempt computed token so one attempt's hit never confirms another's. `seed` (the probe
 /// nonce) makes the tokens unique across findings in one run.
 pub fn reflected_xss_attempts(probe: &ReflectedXss, seed: u32) -> Vec<ReflectedAttempt> {
-    BREAKOUTS
-        .iter()
-        .enumerate()
-        .map(|(index, (context, wrap))| {
-            let (a, b) = factors(seed, index as u32);
+    let encodings: &[Option<&'static str>] = match &probe.entry {
+        Entry::Body(Some(_)) => &[Some(BODY_ENCODINGS[0]), Some(BODY_ENCODINGS[1])],
+        _ => &[None],
+    };
+    let mut out = Vec::new();
+    for (variant, encoding) in encodings.iter().enumerate() {
+        for (index, (context, wrap)) in BREAKOUTS.iter().enumerate() {
+            let (a, b) = factors(seed, (variant * BREAKOUTS.len() + index) as u32);
             let product = u64::from(a) * u64::from(b);
-            // `document.write(a*b)` renders the product into the page when the script runs. The source
-            // reflection holds the literal `a*b`; only execution yields the product.
+            // `document.write(a*b)` renders the product into the page when the script runs. The
+            // source reflection holds the literal `a*b`; only execution yields the product.
             let call = format!("document.write({a}*{b})");
             let payload = wrap(&call);
-            let request_target = place_payload(&probe.entry, &probe.path, &payload);
-            ReflectedAttempt {
+            let (request_target, body) = match encoding {
+                Some(content_type) => (
+                    fill_slots(&probe.path, None),
+                    place_body(&probe.entry, &payload, content_type),
+                ),
+                None => (place_payload(&probe.entry, &probe.path, &payload), None),
+            };
+            out.push(ReflectedAttempt {
                 request_target,
+                body,
                 payload,
                 context,
                 exec_token: product.to_string(),
-            }
-        })
-        .collect()
+            });
+        }
+    }
+    out
+}
+
+/// The body carrying `value` in the probe's body field, in `content_type`.
+fn place_body(entry: &Entry, value: &str, content_type: &'static str) -> Option<ReflectedBody> {
+    let Entry::Body(Some(name)) = entry else {
+        return None;
+    };
+    let text = if content_type == "application/json" {
+        serde_json::json!({ name.as_str(): value }).to_string()
+    } else {
+        format!("{}={}", percent_encode(name), percent_encode(value))
+    };
+    Some(ReflectedBody { content_type, text })
+}
+
+/// The legitimate request carrying a plain `value` where the payload would ride: its target, and
+/// the form body for a body-field input.
+pub fn benign_request(probe: &ReflectedXss, value: &str) -> (String, Option<ReflectedBody>) {
+    match &probe.entry {
+        Entry::Body(Some(_)) => (
+            fill_slots(&probe.path, None),
+            place_body(&probe.entry, value, BODY_ENCODINGS[0]),
+        ),
+        _ => (place_payload(&probe.entry, &probe.path, value), None),
+    }
 }
 
 /// Two distinct ~5-digit factors derived from the seed and attempt index, so every attempt computes a
@@ -164,7 +213,49 @@ mod tests {
             method: Method::Get,
             path: path.to_owned(),
             entry,
+            auth: None,
         }
+    }
+
+    #[test]
+    fn a_body_field_is_submitted_as_a_form_and_as_json() {
+        let mut posted = probe(
+            Entry::Body(Some("comment".to_owned())),
+            "/posts/{id}/preview",
+        );
+        posted.method = Method::Post;
+        let attempts = reflected_xss_attempts(&posted, 3);
+        assert_eq!(attempts.len(), BREAKOUTS.len() * 2);
+        assert!(
+            attempts
+                .iter()
+                .all(|a| a.request_target == "/posts/1/preview")
+        );
+        let form = attempts.first().and_then(|a| a.body.as_ref()).unwrap();
+        assert_eq!(form.content_type, "application/x-www-form-urlencoded");
+        assert!(
+            form.text
+                .starts_with("comment=%3Cscript%3Edocument.write%28"),
+            "{}",
+            form.text
+        );
+        let json = attempts.last().and_then(|a| a.body.as_ref()).unwrap();
+        assert_eq!(json.content_type, "application/json");
+        let value: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+        assert!(
+            value["comment"]
+                .as_str()
+                .unwrap()
+                .contains("document.write(")
+        );
+        // Every attempt computes its own token, across both encodings.
+        let mut tokens: Vec<&str> = attempts.iter().map(|a| a.exec_token.as_str()).collect();
+        tokens.sort_unstable();
+        tokens.dedup();
+        assert_eq!(tokens.len(), attempts.len());
+        let (target, body) = benign_request(&posted, "plain1");
+        assert_eq!(target, "/posts/1/preview");
+        assert_eq!(body.map(|b| b.text).as_deref(), Some("comment=plain1"));
     }
 
     #[test]

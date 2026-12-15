@@ -2109,8 +2109,27 @@ const { chromium } = require('playwright');
   const browser = await chromium.launch({ args: ['--no-sandbox', '--disable-dev-shm-usage'] });
   const options = { ignoreHTTPSErrors: true };
   if (referer) options.extraHTTPHeaders = { Referer: referer };
+  // JSS_REQUEST: the first navigation is sent as this request (method, body, content type) with
+  // these headers (a signed-in user's session), as a form submitted from a page would be.
+  const request = process.env.JSS_REQUEST ? JSON.parse(process.env.JSS_REQUEST) : null;
+  if (request && request.headers) options.extraHTTPHeaders = { ...(options.extraHTTPHeaders || {}), ...request.headers };
   const context = await browser.newContext(options);
   const page = await context.newPage();
+  if (request && request.method && request.method !== 'GET') {
+    let first = true;
+    await page.route('**/*', route => {
+      const sent = route.request();
+      if (first && sent.isNavigationRequest()) {
+        first = false;
+        return route.continue({
+          method: request.method,
+          postData: request.body || '',
+          headers: { ...sent.headers(), 'content-type': request.contentType || 'application/x-www-form-urlencoded' },
+        });
+      }
+      return route.continue();
+    });
+  }
   page.on('dialog', d => { try { d.dismiss(); } catch (e) {} });
   page.on('pageerror', () => {});
   let loaded = true;

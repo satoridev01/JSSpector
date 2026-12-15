@@ -8556,15 +8556,23 @@ pub(super) fn spawn_process_group(command: &mut Command, name: &str) -> Result<C
 
 /// The DOM `url` renders to in the browser container `browser`, or why it did not load.
 pub(super) fn docker_browser_capture(browser: &str, url: &str) -> Result<String, String> {
-    docker(&[
-        "exec",
-        "-e",
-        "JSS_DUMP=1",
-        browser,
-        "node",
-        "/jss-browser.js",
-        url,
-    ])
+    docker_browser_capture_request(browser, url, None)
+}
+
+/// [`docker_browser_capture`], sending the first navigation as `request` (a JSON object with the
+/// method, body, content type and extra headers the browser driver applies) when one is given.
+pub(super) fn docker_browser_capture_request(
+    browser: &str,
+    url: &str,
+    request: Option<&str>,
+) -> Result<String, String> {
+    let request_env = request.map(|request| format!("JSS_REQUEST={request}"));
+    let mut args = vec!["exec", "-e", "JSS_DUMP=1"];
+    if let Some(env) = request_env.as_deref() {
+        args.extend(["-e", env]);
+    }
+    args.extend([browser, "node", "/jss-browser.js", url]);
+    docker(&args)
 }
 
 // Browser verification lives in `sandbox/browser.rs`.

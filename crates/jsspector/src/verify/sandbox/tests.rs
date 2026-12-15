@@ -6357,6 +6357,88 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
     );
 }
 
+const POSTED_REFLECTION_FIXTURE: &str = r#"const http = require('http');
+const url = require('url');
+const qs = require('querystring');
+http.createServer((req, res) => {
+  const u = url.parse(req.url, true);
+  if (u.pathname === '/escaped') {
+    const name = (u.query.name || '').toString().replace(/[&<>"']/g, (c) => '&#' + c.charCodeAt(0) + ';');
+    res.setHeader('Content-Type', 'text/html');
+    res.end('<p>' + name + '</p>');
+    return;
+  }
+  if (u.pathname === '/comment' && req.method === 'POST') {
+    let raw = '';
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      const type = req.headers['content-type'] || '';
+      const body = type.includes('json') ? JSON.parse(raw || '{}') : qs.parse(raw);
+      res.setHeader('Content-Type', 'text/html');
+      res.end('<html><body><p>Preview: ' + body.text + '</p></body></html>');
+    });
+    return;
+  }
+  res.statusCode = 404;
+  res.end('x');
+}).listen(process.env.PORT || 3000, '0.0.0.0');
+"#;
+
+/// A reflected XSS in a submitted body field is delivered by the browser submitting the request; an
+/// escaped reflection is answered from the response alone, without opening a browser.
+#[test]
+fn a_reflected_xss_in_a_posted_field_is_submitted_by_the_browser() {
+    use super::super::plan::{Entry, Method, ReflectedXss};
+
+    if !available() {
+        eprintln!("posted reflected XSS: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"posted-fixture","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    write(dir.path(), "server.js", POSTED_REFLECTION_FIXTURE);
+    let mut session = Session::start(dir.path()).expect("the posted fixture should start");
+    let posted = ReflectedXss {
+        method: Method::Post,
+        path: "/comment".to_owned(),
+        entry: Entry::Body(Some("text".to_owned())),
+        auth: None,
+    };
+    let outcome = session.exercise_reflected_xss(&posted);
+    let escaped = ReflectedXss {
+        method: Method::Get,
+        path: "/escaped".to_owned(),
+        entry: Entry::Query("name".to_owned()),
+        auth: None,
+    };
+    let started = std::time::Instant::now();
+    let refused = session.exercise_reflected_xss(&escaped);
+    let refused_in = started.elapsed();
+    session.teardown();
+    let Outcome::Verified { how, poc } = &outcome else {
+        panic!("the posted, unescaped reflection should verify, got {outcome:?}");
+    };
+    assert!(how.contains("submitted as a form"), "{how}");
+    assert!(
+        poc.command.starts_with("curl -i -X POST"),
+        "{}",
+        poc.command
+    );
+    assert!(
+        matches!(refused, Outcome::NotReproduced { .. }),
+        "{refused:?}"
+    );
+    // Eleven escaped payloads read back from the response, never eleven browser launches.
+    assert!(
+        refused_in < std::time::Duration::from_secs(30),
+        "{refused_in:?}"
+    );
+}
+
 const SOCKET_IO_FIXTURE: &str = r#"const http = require('http');
 const path = require('path');
 const fs = require('fs');
@@ -7881,6 +7963,7 @@ fn a_reflected_xss_fix_is_proven_only_when_it_keeps_showing_the_value() {
         method: Method::Get,
         path: "/hello".to_owned(),
         entry: Entry::Query("name".to_owned()),
+        auth: None,
     };
 
     let mut session = Session::start_local(dir.path(), std::path::Path::new(""), None, &[], None)
@@ -8643,6 +8726,7 @@ fn a_reflected_xss_fix_is_proven_in_docker_with_a_browser_on_the_app_network() {
         method: Method::Get,
         path: "/hello".to_owned(),
         entry: Entry::Query("name".to_owned()),
+        auth: None,
     };
     let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
     let outcome = session.exercise_reflected_xss(&probe);

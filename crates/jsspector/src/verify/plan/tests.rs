@@ -2251,23 +2251,29 @@ fn a_reflected_xss_over_http_plans_a_browser_driven_reflected_probe() {
 }
 
 #[test]
-fn a_reflected_xss_with_a_body_only_source_is_skipped_with_a_reason() {
-    // A browser navigation can only place the payload in the URL; a body-only reflection is not
-    // driven, and the skip explains why rather than guessing at a request.
+fn a_reflected_xss_in_a_body_field_is_submitted_and_a_signed_in_one_signs_in() {
+    // A named body field is delivered by submitting the request from the browser, as a form on any
+    // site would; a route behind login signs in as an ordinary user first.
     let mut xss = finding(
         VulnClass::Xss,
-        Auth::NoneDetected,
+        Auth::User,
         Some("POST /comment"),
         "req.body.text",
     );
     xss.sink.api = "res.send".to_owned();
     xss.sink.arg = "render(text)".to_owned();
-    let skip = plan_with_source(&xss, None).expect_err("a body-only reflected XSS is not driven");
-    assert!(
-        skip.0.contains("URL-placed input"),
-        "reason was: {}",
-        skip.0
-    );
+    match plan_with_source(&xss, None).expect("a body-field reflected XSS is driven") {
+        Plan::ReflectedXss(probe) => {
+            assert_eq!(probe.method, Method::Post);
+            assert_eq!(probe.entry, Entry::Body(Some("text".to_owned())));
+            assert_eq!(probe.auth, Some(AuthBootstrap::route_gate()));
+        }
+        other => panic!("expected a reflected-XSS plan, got {other:?}"),
+    }
+    // An administrator's session is not minted.
+    xss.auth = Auth::Admin;
+    let skip = plan_with_source(&xss, None).expect_err("an admin-only route is not driven");
+    assert!(skip.0.contains("admin authentication"), "{}", skip.0);
 }
 
 #[test]

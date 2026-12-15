@@ -3212,11 +3212,16 @@ impl Session {
         probe: &super::plan::ReflectedXss,
         value: &str,
     ) -> Option<(u16, bool)> {
+        let (target, body) = super::reflected::benign_request(probe, value);
+        let mut headers = self.reflected_session_headers(probe);
+        if let Some(body) = &body {
+            headers.push(("Content-Type".to_owned(), body.content_type.to_owned()));
+        }
         let attempt = Attempt {
-            verb: "GET",
-            target: super::reflected::benign_target(probe, value),
-            body: None,
-            headers: Vec::new(),
+            verb: probe.method.verb(&probe.entry),
+            target,
+            body: body.map(|body| body.text),
+            headers,
             signal: Signal::InResponse,
         };
         let output = self.drive(&attempt).ok()?;
@@ -4590,6 +4595,18 @@ impl Session {
         };
         let attempts = super::reflected::reflected_xss_attempts(probe, self.nonce);
         let tried = attempts.len();
+        // A route behind login is requested as an ordinary user, signed in through the app's own
+        // registration and login routes; the browser carries that session.
+        let session_headers = self.reflected_session_headers(probe);
+        let verb = probe.method.verb(&probe.entry);
+        let submits = verb != "GET" || !session_headers.is_empty();
+        if submits && executable.is_some() {
+            return Outcome::Skipped {
+                reason: "a reflected XSS that needs a submitted body or a signed-in session is \
+                         driven only in Docker, whose browser can send them"
+                    .to_owned(),
+            };
+        }
         let helper_dir = std::env::temp_dir().join(format!("jss-reflected-{}", run_id()));
         if let Err(error) = std::fs::create_dir_all(&helper_dir) {
             return Outcome::Skipped {
@@ -4599,11 +4616,46 @@ impl Session {
         let mut outcome = Outcome::NotReproduced { tried };
         let mut failed_loads = 0usize;
         for attempt in &attempts {
+            // The response is read first: a payload the server escapes or drops cannot execute,
+            // so the browser opens only for one it returns as sent. A request that could not be
+            // read at all still goes to the browser.
+            let mut headers = session_headers.clone();
+            if let Some(body) = &attempt.body {
+                headers.push(("Content-Type".to_owned(), body.content_type.to_owned()));
+            }
+            let http = Attempt {
+                verb,
+                target: attempt.request_target.clone(),
+                body: attempt.body.as_ref().map(|body| body.text.clone()),
+                headers: headers.clone(),
+                signal: Signal::InResponse,
+            };
+            // The payload must come back exactly as sent: escaping any of its markup or quote
+            // characters is what keeps it from executing.
+            if let Ok(output) = self.drive(&http)
+                && !String::from_utf8_lossy(&output.stdout).contains(&attempt.payload)
+            {
+                continue;
+            }
             let url = format!("{origin}{}", attempt.request_target);
+            let request = submits.then(|| {
+                serde_json::json!({
+                    "method": verb,
+                    "body": attempt.body.as_ref().map(|body| body.text.as_str()),
+                    "contentType": attempt.body.as_ref().map(|body| body.content_type),
+                    "headers": session_headers
+                        .iter()
+                        .map(|(name, value)| (name.clone(), serde_json::Value::String(value.clone())))
+                        .collect::<serde_json::Map<_, _>>(),
+                })
+                .to_string()
+            });
             let marker_before = self.begin_sink_observation();
             let loaded = match (&executable, &self.xss_browser) {
                 (Some(executable), _) => run_local_browser_capture(executable, &url, &helper_dir),
-                (None, Some(browser)) => docker_browser_capture(browser, &url),
+                (None, Some(browser)) => {
+                    docker_browser_capture_request(browser, &url, request.as_deref())
+                }
                 (None, None) => Err("no browser".to_owned()),
             };
             self.finish_sink_observation(marker_before);
@@ -4626,21 +4678,44 @@ impl Session {
             }
             if self.accept_bound_effect(hit) {
                 let target = attempt.request_target.clone();
+                let delivery = match &attempt.body {
+                    Some(body) if body.content_type == "application/json" => {
+                        " submitted as a JSON body (an attacker's page can send it only where the \
+                         app accepts a cross-origin JSON request)"
+                    }
+                    Some(_) => " submitted as a form, as an auto-submitting form on any site would",
+                    None => "",
+                };
+                let signed_in = if session_headers.is_empty() {
+                    ""
+                } else {
+                    " for a signed-in ordinary user"
+                };
+                let command = match &attempt.body {
+                    Some(body) => format!(
+                        "curl -i -X {verb} -H {} --data {} {}",
+                        shell_quote(&format!("Content-Type: {}", body.content_type)),
+                        shell_quote(&body.text),
+                        shell_quote(&format!("http://TARGET_HOST{target}"))
+                    ),
+                    None => format!(
+                        "open {}",
+                        shell_quote(&format!("http://TARGET_HOST{target}"))
+                    ),
+                };
                 outcome = Outcome::Verified {
-                    how: format!("browser load {target} ({})", attempt.context),
+                    how: format!("browser load {target} ({}){delivery}", attempt.context),
                     poc: Reproduction {
-                        command: format!(
-                            "open {}",
-                            shell_quote(&format!("http://TARGET_HOST{target}"))
-                        ),
+                        command,
                         method: "BROWSER".to_owned(),
                         target,
                         headers: Vec::new(),
-                        body: None,
+                        body: attempt.body.as_ref().map(|body| body.text.clone()),
                         evidence: format!(
-                            "a headless browser rendered the application's HTTP response and executed \
-                             the reflected payload `{}` (context: {}): the script computed and wrote \
-                             `{}` into the page, which a correctly escaped reflection never does",
+                            "a headless browser rendered the application's HTTP response{signed_in} \
+                             and executed the reflected payload `{}` (context: {}){delivery}: the \
+                             script computed and wrote `{}` into the page, which a correctly escaped \
+                             reflection never does",
                             attempt.payload, attempt.context, attempt.exec_token
                         ),
                         response: reflected_dom_excerpt(&dom, &attempt.exec_token),
@@ -4656,6 +4731,29 @@ impl Session {
         }
         let _ = std::fs::remove_dir_all(&helper_dir);
         self.qualify_sink_binding(with_failed_loads(outcome, failed_loads, tried))
+    }
+
+    /// The headers of an ordinary user's session for a reflected-XSS route behind login, minted
+    /// through the app's own routes; empty for an open route, or when no login answers.
+    fn reflected_session_headers(
+        &self,
+        probe: &super::plan::ReflectedXss,
+    ) -> Vec<(String, String)> {
+        let Some(credential) = probe
+            .auth
+            .as_ref()
+            .and_then(|boot| self.obtain_session(boot))
+        else {
+            return Vec::new();
+        };
+        let blank = Attempt {
+            verb: "GET",
+            target: String::new(),
+            body: None,
+            headers: Vec::new(),
+            signal: Signal::InResponse,
+        };
+        self.with_credential(&blank, Some(&credential)).headers
     }
 
     /// The browser container for reflected-XSS probes, started once per session on the app's

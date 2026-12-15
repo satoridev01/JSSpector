@@ -207,6 +207,16 @@ class VerifiedResearchImportTests(unittest.TestCase):
         self.assertEqual(cases[0]["source_report_id"], "new-report")
         self.assertEqual(cases[0]["revision"], "a" * 40)
 
+    def test_gh_uses_the_online_runs_token_when_it_has_no_login(self) -> None:
+        with mock.patch.dict(manifest.os.environ, {"GITHUB_TOKENS": "first, second"}, clear=True):
+            self.assertEqual(manifest.github_environment()["GH_TOKEN"], "first")
+        with mock.patch.dict(
+            manifest.os.environ, {"GITHUB_TOKENS": "first", "GH_TOKEN": "own"}, clear=True
+        ):
+            self.assertEqual(manifest.github_environment()["GH_TOKEN"], "own")
+        with mock.patch.dict(manifest.os.environ, {}, clear=True):
+            self.assertNotIn("GH_TOKEN", manifest.github_environment())
+
     def test_a_proven_fix_adds_its_fixed_twin_as_a_negative(self) -> None:
         report = {
             "id": "report-1",

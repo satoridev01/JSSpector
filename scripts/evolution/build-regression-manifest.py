@@ -178,6 +178,22 @@ def best_context(records: list[dict[str, Any]]) -> dict[str, Any] | None:
     )
 
 
+def github_environment() -> dict[str, str]:
+    """`gh`'s environment: its own login when it has one, else the first token the online run was
+    given (`GITHUB_TOKENS`), which is all the online environment provides."""
+
+    environment = os.environ.copy()
+    if not environment.get("GH_TOKEN"):
+        tokens = [
+            token
+            for token in re.split(r"[\s,]+", environment.get("GITHUB_TOKENS", ""))
+            if token
+        ]
+        if tokens:
+            environment["GH_TOKEN"] = tokens[0]
+    return environment
+
+
 def historical_head(repository: str, timestamp: str) -> str:
     until = timestamp.replace("+00:00", "Z")
     output = subprocess.run(
@@ -198,6 +214,7 @@ def historical_head(repository: str, timestamp: str) -> str:
         stdout=subprocess.PIPE,
         stderr=sys.stderr,
         text=True,
+        env=github_environment(),
     ).stdout.strip()
     if len(output) != 40:
         raise RuntimeError(f"GitHub returned no historical commit for {repository} at {timestamp}")

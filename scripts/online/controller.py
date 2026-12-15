@@ -899,6 +899,30 @@ def unverified_kind(
     return "not-reproduced", None
 
 
+# How the verifier words a launch it stopped at the startup budget (see `verify/startup.rs`).
+STARTUP_BUDGET_SKIP = "did not start within its"
+
+
+def ran_out_of_startup_budget(
+    report: dict[str, Any], candidates: tuple[dict[str, Any], ...]
+) -> bool:
+    """Whether a selected candidate was skipped only because its app ran out of startup budget."""
+
+    selected = {candidate.get("fingerprint") for candidate in candidates if isinstance(candidate, dict)}
+    for finding in report.get("findings", []):
+        if not isinstance(finding, dict) or finding.get("fingerprint") not in selected:
+            continue
+        exploitation = finding.get("exploitation")
+        reason = exploitation.get("reason") if isinstance(exploitation, dict) else None
+        if (
+            exploitation.get("outcome") == "skipped"
+            and isinstance(reason, str)
+            and STARTUP_BUDGET_SKIP in reason
+        ):
+            return True
+    return False
+
+
 def verified_findings(report: dict[str, Any]) -> list[dict[str, Any]]:
     """The only findings allowed through the Satori boundary.
 
@@ -3090,6 +3114,25 @@ def verify_repository(
     verified = verified_findings(report)
     if not verified:
         driven, skip_reason = unverified_kind(report, candidates)
+        if driven == "skipped" and ran_out_of_startup_budget(report, candidates):
+            # The verifier stopped a launch at its budget, as the watchdog used to: the same
+            # retryable failure, so the repository is tried again on a later pass (a slow build on
+            # a congested link may well fit then) instead of being settled as skipped.
+            log(f"TIMEOUT reason=verify-startup-timeout repository={repository} positive=false")
+            return ResearchResult(
+                repository=repository,
+                revision=revision,
+                security_advisories=static.security_advisories,
+                security_policy_url=static.security_policy_url,
+                failed=True,
+                failure_reason="verify-startup-timeout",
+                docker_cleanup_failures=docker_cleanup_failures,
+                elapsed_s=round(time.monotonic() - started, 1),
+                slot_s=slot_s,
+                phases=phases,
+                positive_evidence=budgets.repository_positive,
+                ai_plan_attempted=budgets.ai_plan_attempted,
+            )
         log(f"NO_VERIFIED_EXPLOIT {pinned} driven={driven}")
         return ResearchResult(
             repository=repository,

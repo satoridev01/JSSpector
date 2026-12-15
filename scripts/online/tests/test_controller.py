@@ -2372,6 +2372,29 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(budget.timed_out(601.0), "verify-startup-timeout")
         self.assertGreaterEqual(controller.build_slots(), 2)
 
+    def test_a_launch_stopped_at_its_budget_stays_retryable(self) -> None:
+        candidates = ({"fingerprint": "a"}, {"fingerprint": "b"})
+        budget = {
+            "findings": [
+                {
+                    "fingerprint": "a",
+                    "exploitation": {
+                        "outcome": "skipped",
+                        "reason": "the app could not be launched: the app did not start within "
+                        "its 270s startup budget:\nbuilding the app image had not finished",
+                    },
+                },
+                {
+                    "fingerprint": "b",
+                    "exploitation": {"outcome": "skipped", "reason": "no entry point maps"},
+                },
+            ]
+        }
+        self.assertTrue(controller.ran_out_of_startup_budget(budget, candidates))
+        other = {"findings": [budget["findings"][1]]}
+        self.assertFalse(controller.ran_out_of_startup_budget(other, candidates))
+        self.assertIn("verify-startup-timeout", controller.RETRYABLE_STATUSES)
+
     def test_startup_budget_stays_under_the_watchdog(self) -> None:
         self.assertEqual(controller.startup_budget_s(300), 270)
         self.assertEqual(controller.startup_budget_s(180), 150)

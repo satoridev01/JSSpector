@@ -372,6 +372,10 @@ def check_claude(models: tuple[str, ...], environment, runner: Runner) -> Check:
     return Check("Claude", OK, "; ".join(answered))
 
 
+# Seconds a Satori listing may take before the preflight calls the service unreachable.
+SATORI_LISTING_TIMEOUT_S = 180
+
+
 def check_satori(needs: Needs, runner: Runner, credentials: Path) -> Check:
     profile = needs.satori_profile
     if profile is None:
@@ -405,10 +409,12 @@ def check_satori(needs: Needs, runner: Runner, credentials: Path) -> Check:
         )
     account = name.group(1).strip()
     # The same listings the repository blacklist reads, parsed the way the controller parses them.
+    # The issue listing of a large organization has taken over 80s to answer on its own, so a slow
+    # answer is given time; only an error or no answer at all fails the check.
     for collection in ("issues", "advisories"):
         listing = runner(
             [cli, "--json", "--page", "1", "--quantity", "1", collection],
-            timeout=45,
+            timeout=SATORI_LISTING_TIMEOUT_S,
             env=environment,
         )
         problem = (

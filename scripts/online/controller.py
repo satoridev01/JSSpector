@@ -4457,6 +4457,106 @@ def finish_pending_synchronization(
         write_json(state_path, state)
 
 
+# The scanner build this pass verifies with (`1.1.4+5a863f0`), named on every Satori execution.
+SCANNER_BUILD: str | None = None
+
+
+def scanner_build(scanner: Path) -> str | None:
+    """The scanner's version, with the source revision its installer records beside it."""
+
+    try:
+        completed = subprocess.run(
+            [str(scanner), "--version"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    words = completed.stdout.split()
+    version = words[-1] if completed.returncode == 0 and words else None
+    if version is None:
+        return None
+    try:
+        revision = scanner.with_name(scanner.name + ".rev").read_text(encoding="utf-8").strip()
+    except OSError:
+        revision = ""
+    if revision and all(character in "0123456789abcdef" for character in revision):
+        return f"{version}+{revision[:12]}"
+    return version
+
+
+# Class -> (VC, VI, VA, SC, SI, SA, UI, the impact in words): the CVSS 4.0 impact of each class on
+# the application and on what it reaches, and whether a victim has to act (follow a link).
+CVSS_IMPACT: dict[str, tuple[str, str, str, str, str, str, str, str]] = {
+    "command-injection": ("H", "H", "H", "N", "N", "N", "N", "attacker-chosen commands run on the server"),
+    "code-injection": ("H", "H", "H", "N", "N", "N", "N", "attacker-supplied code runs on the server"),
+    "template-injection": ("H", "H", "H", "N", "N", "N", "N", "the template engine runs attacker-supplied code"),
+    "sql-injection": ("H", "L", "N", "N", "N", "N", "N", "attacker-controlled SQL reads the application's database"),
+    "nosql-injection": ("H", "L", "N", "N", "N", "N", "N", "an attacker-chosen query operator reads the application's records"),
+    "path-traversal": ("H", "N", "N", "N", "N", "N", "N", "the server reads attacker-chosen files"),
+    "xxe": ("H", "N", "N", "N", "N", "N", "N", "the XML parser discloses attacker-chosen files"),
+    "ssrf": ("N", "N", "N", "L", "L", "N", "N", "the server sends attacker-chosen requests to internal services"),
+    "open-redirect": ("N", "N", "N", "L", "L", "N", "A", "the application sends its users to an attacker's site"),
+    "xss": ("N", "N", "N", "L", "L", "N", "A", "attacker script runs in the victim's browser session"),
+    "redos": ("N", "N", "H", "N", "N", "N", "N", "one request keeps the application busy for seconds"),
+    "jwt-forgery": ("H", "H", "N", "N", "N", "N", "N", "a client signs its own token and chooses who it is"),
+    "cross-origin-access": ("H", "L", "N", "N", "N", "N", "A", "any site the user visits reads the application's responses with the user's cookies"),
+    "unrestricted-upload": ("N", "N", "N", "L", "L", "N", "A", "an uploaded page runs attacker script on the application's origin"),
+    "mass-assignment": ("N", "H", "N", "N", "N", "N", "N", "a client sets fields of the application's records it was never meant to set"),
+}
+CVSS_OTHER = ("L", "L", "N", "N", "N", "N", "N", "the attacker controls a security-sensitive operation")
+CVSS_PRIVILEGES = {"none-detected": ("N", "without signing in"), "user": ("L", "by a signed-in user"), "admin": ("H", "by an administrator")}
+
+
+def cvss_rating(finding: Mapping[str, Any]) -> dict[str, Any] | None:
+    """A CVSS 4.0 Base vector for a verified finding, from its class and the access its proof
+    needed, with the score and severity CVSS derives from it when the scoring library is present."""
+
+    exploitation = finding.get("exploitation")
+    if not isinstance(exploitation, dict) or exploitation.get("outcome") != "verified":
+        return None
+    vc, vi, va, sc, si, sa, ui, impact = CVSS_IMPACT.get(finding_class(finding), CVSS_OTHER)
+    pr, access = CVSS_PRIVILEGES.get(str(finding.get("auth") or ""), CVSS_PRIVILEGES["none-detected"])
+    vector = (
+        f"CVSS:4.0/AV:N/AC:L/AT:N/PR:{pr}/UI:{ui}/VC:{vc}/VI:{vi}/VA:{va}/SC:{sc}/SI:{si}/SA:{sa}"
+    )
+    rationale = f"reached over HTTP {access}"
+    if ui == "A":
+        rationale += ", once the victim follows the attacker's link"
+    rating: dict[str, Any] = {"version": "4.0", "vector": vector, "rationale": f"{rationale}; {impact}"}
+    try:
+        from cvss import CVSS4  # type: ignore[import-not-found]
+
+        scored = CVSS4(vector)
+        rating["score"] = float(scored.base_score)
+        rating["severity"] = str(scored.severity)
+    except Exception:  # noqa: BLE001 - scoring is optional; the vector stands on its own
+        pass
+    return rating
+
+
+def rated_finding(finding: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy of `finding` carrying its CVSS 4.0 rating, also as one line of its description."""
+
+    rated = dict(finding)
+    rating = cvss_rating(finding)
+    if rating is None:
+        return rated
+    rated["cvss"] = rating
+    if "score" in rating:
+        line = (
+            f"**Severity:** {rating['score']:.1f} {rating['severity']} "
+            f"(CVSS 4.0 `{rating['vector']}`): {rating['rationale']}."
+        )
+    else:
+        line = f"**CVSS 4.0:** `{rating['vector']}`: {rating['rationale']}."
+    description = rated.get("description")
+    rated["description"] = f"{description}\n\n{line}" if isinstance(description, str) and description else line
+    return rated
+
+
 def synchronize(
     result: ResearchResult,
     *,
@@ -4499,6 +4599,7 @@ def synchronize(
             return True
 
     report = filtered_report(result.report)
+    report["findings"] = [rated_finding(finding) for finding in report["findings"]]
     report["security_advisories"] = result.security_advisories
     report["security_policy_url"] = result.security_policy_url
     contact_emails = [
@@ -4537,9 +4638,10 @@ def synchronize(
             )
             replay.chmod(0o700)
             replay_command = f"{shlex.quote(str(replay))} scan --format json ."
+            build_name = f" ({SCANNER_BUILD})" if SCANNER_BUILD else ""
             (stage / ".satori.yml").write_text(
                 "settings:\n"
-                "  name: JSSpector verified exploit\n"
+                f"  name: JSSpector verified exploit{build_name}\n"
                 "  video: https://youtu.be/FOX1lDDR_ro\n"
                 "test:\n"
                 "  run:\n"
@@ -4579,6 +4681,8 @@ def synchronize(
                 peer_review.POLICY if require_peer_review else "disabled",
                 "--sync",
             ]
+            if SCANNER_BUILD:
+                command[-1:-1] = ["--tag", "scanner_build", SCANNER_BUILD]
             if result.security_policy_url:
                 command[-1:-1] = [
                     "--tag",
@@ -5569,7 +5673,7 @@ def plan_capacity(args: argparse.Namespace, out: Path) -> Capacity:
 
 def main(argv: list[str] | None = None) -> int:
     """Discover, scan, and run separate deterministic and Claude-ranked lanes."""
-    global EVENT_RECORDER, LOG_PATH
+    global EVENT_RECORDER, LOG_PATH, SCANNER_BUILD
     SHUTDOWN.clear()
     ADMISSION_CLOSED.clear()
     EXPERIMENT_DEADLINE_REACHED.clear()
@@ -5584,6 +5688,7 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(
             f"scanner not found: {scanner}; build JSSpector or set JSSPECTOR_BINARY"
         )
+    SCANNER_BUILD = scanner_build(scanner)
     capacity = plan_capacity(args, args.out.expanduser().resolve())
     if args.estimate:
         for note in capacity.notes:

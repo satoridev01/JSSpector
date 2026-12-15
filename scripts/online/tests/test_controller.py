@@ -335,7 +335,9 @@ class ControllerTests(unittest.TestCase):
                 self.assertIn("jsspector", playbook)
                 self.assertIn("--format json", playbook)
                 self.assertTrue(os.access(replay, os.X_OK))
-                self.assertEqual(report["findings"], [verified])
+                # The verified finding, rated with its CVSS 4.0 vector on the way out.
+                self.assertEqual(report["findings"], [controller.rated_finding(verified)])
+                self.assertIn("cvss", report["findings"][0])
                 self.assertEqual(report["security_advisories"], "disabled")
                 self.assertEqual(
                     report["security_policy_url"],
@@ -2309,6 +2311,42 @@ class ControllerTests(unittest.TestCase):
                 }
             }
             self.assertEqual(controller.recipe_origins(state), {"fix-a": ["owner/repo"]})
+
+    def test_a_verified_finding_carries_a_cvss_vector_from_its_proof(self) -> None:
+        finding = {
+            "class": "xss",
+            "auth": "user",
+            "description": "Reflected script.",
+            "exploitation": {"outcome": "verified"},
+        }
+        rated = controller.rated_finding(finding)
+        self.assertEqual(
+            rated["cvss"]["vector"],
+            "CVSS:4.0/AV:N/AC:L/AT:N/PR:L/UI:A/VC:N/VI:N/VA:N/SC:L/SI:L/SA:N",
+        )
+        self.assertIn("signed-in user", rated["cvss"]["rationale"])
+        self.assertTrue(rated["description"].startswith("Reflected script.\n\n"))
+        self.assertIn("CVSS 4.0", rated["description"])
+        # The finding itself is left as it was, so a retried sync never rates it twice.
+        self.assertEqual(finding["description"], "Reflected script.")
+        unverified = {"class": "xss", "exploitation": {"outcome": "skipped"}}
+        self.assertNotIn("cvss", controller.rated_finding(unverified))
+        command = controller.cvss_rating(
+            {"class": "command-injection", "exploitation": {"outcome": "verified"}}
+        )
+        self.assertTrue(command["vector"].endswith("/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"))
+
+    def test_the_scanner_build_names_its_version_and_revision(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            scanner = Path(temporary) / "jsspector"
+            completed = mock.Mock(returncode=0, stdout="jsspector 1.1.4\n")
+            with mock.patch.object(controller.subprocess, "run", return_value=completed):
+                self.assertEqual(controller.scanner_build(scanner), "1.1.4")
+                (Path(temporary) / "jsspector.rev").write_text("5a863f0\n")
+                self.assertEqual(controller.scanner_build(scanner), "1.1.4+5a863f0")
+            failed = mock.Mock(returncode=1, stdout="")
+            with mock.patch.object(controller.subprocess, "run", return_value=failed):
+                self.assertIsNone(controller.scanner_build(scanner))
 
     def test_startup_budget_stays_under_the_watchdog(self) -> None:
         self.assertEqual(controller.startup_budget_s(300), 270)

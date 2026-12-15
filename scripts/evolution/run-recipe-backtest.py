@@ -615,6 +615,16 @@ def main() -> int:
         action="store_true",
         help="atomically apply eligible aggregate maturity updates and quarantines to the corpus",
     )
+    parser.add_argument(
+        "--peer-evidence",
+        type=Path,
+        help="private online evidence: peer reviewers' rejections of recipe-backed fixes",
+    )
+    parser.add_argument(
+        "--origins",
+        type=Path,
+        help="private JSON of each recipe id and the repositories it was learned on",
+    )
     args = parser.parse_args()
     if args.released_baseline_audit is not None and args.released_scanner is not None:
         parser.error(
@@ -692,6 +702,12 @@ def main() -> int:
     results: dict[str, Any] = {}
     reports: dict[str, dict[str, Any]] = {}
     evidence: list[dict[str, Any]] = []
+    if args.peer_evidence is not None and args.peer_evidence.is_file():
+        peer_value = json.loads(args.peer_evidence.read_text(encoding="utf-8"))
+        peer_events = peer_value.get("events") if isinstance(peer_value, dict) else peer_value
+        if not isinstance(peer_events, list):
+            parser.error("--peer-evidence must contain a list of events")
+        evidence.extend(event for event in peer_events if isinstance(event, dict))
     if args.released_baseline_audit is not None:
         released_path = args.released_baseline_audit.resolve()
         released = json.loads(released_path.read_text(encoding="utf-8"))
@@ -902,6 +918,8 @@ def main() -> int:
         ]
         if args.governance_reviews is not None:
             command.extend(("--reviews", str(args.governance_reviews.resolve())))
+        if args.origins is not None and args.origins.is_file():
+            command.extend(("--origins", str(args.origins.resolve())))
         if apply:
             command.append("--apply")
         if quarantine_only:

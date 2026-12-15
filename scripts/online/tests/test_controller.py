@@ -2273,6 +2273,43 @@ class ControllerTests(unittest.TestCase):
             self.assertEqual(controller.CLASS_YIELD, {"xss": [5, 0]})
             controller.load_class_yield({"class_yield": {}}, runs, current)
 
+    def test_a_rejected_recipe_backed_fix_becomes_governance_evidence(self) -> None:
+        state: dict = {}
+        count = controller.record_peer_fix_rejection(
+            state,
+            repository="owner/repo",
+            fingerprint="verified",
+            fix={
+                "outcome": "proven",
+                "strategy": "deterministic-recipe:fix-a",
+                "recipes": ["fix-a", "guide-b"],
+            },
+        )
+        self.assertEqual(count, 2)
+        events = {event["recipe_id"]: event for event in state["recipe_peer_evidence"]}
+        self.assertTrue(events["fix-a"]["incorrect_fix"])
+        self.assertTrue(events["guide-b"]["peer_rejected"])
+        self.assertNotIn("incorrect_fix", events["guide-b"])
+        self.assertEqual(
+            controller.record_peer_fix_rejection(
+                state, repository="owner/repo", fingerprint="x", fix={"strategy": "llm"}
+            ),
+            0,
+        )
+
+    def test_recipe_origins_come_from_private_promotion_records(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            stage = Path(temporary) / "fix.stage.json"
+            stage.write_text(json.dumps({"recipe": {"id": "fix-a"}}))
+            state = {
+                "recipe_promotions": {
+                    "k1": {"repository": "owner/repo", "stage": str(stage)},
+                    "k2": {"repository": None, "stage": str(stage)},
+                    "k3": {"repository": "other/repo", "stage": "/missing"},
+                }
+            }
+            self.assertEqual(controller.recipe_origins(state), {"fix-a": ["owner/repo"]})
+
     def test_startup_budget_stays_under_the_watchdog(self) -> None:
         self.assertEqual(controller.startup_budget_s(300), 270)
         self.assertEqual(controller.startup_budget_s(180), 150)

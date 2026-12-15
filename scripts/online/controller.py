@@ -146,6 +146,8 @@ class RecipePromotion:
     attestation: Path
     kind: str = "fix"
     governance_review: Path | None = None
+    # The repository the recipe was learned on, kept privately so it is never measured there.
+    repository: str | None = None
 
 
 @dataclass(frozen=True)
@@ -3216,6 +3218,88 @@ def peer_fix_feedback(
     return feedback if feedback.strip() else None
 
 
+# How many peer-review rejections of recipe-backed fixes the state keeps as governance evidence.
+MAX_RECIPE_PEER_EVIDENCE = 1_000
+
+
+def fix_recipe_ids(fix: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """(recipes that wrote the fix themselves, guidance recipes offered to the model) of a fix."""
+
+    strategy = fix.get("strategy")
+    applied = (
+        [strategy.split(":", 1)[1]]
+        if isinstance(strategy, str) and strategy.startswith("deterministic-recipe:")
+        else []
+    )
+    offered = fix.get("recipes")
+    guided = [
+        recipe
+        for recipe in (offered if isinstance(offered, list) else [])
+        if isinstance(recipe, str) and recipe and recipe not in applied
+    ]
+    return applied, guided
+
+
+def record_peer_fix_rejection(
+    state: dict[str, Any],
+    *,
+    repository: str,
+    fingerprint: str,
+    fix: Mapping[str, Any],
+) -> int:
+    """Count a reviewer's rejection of a proven fix against the recipes behind it: a recipe that
+    wrote the fix produced an incorrect one, which quarantines it; a guidance recipe the model was
+    shown counts as one rejection, and quarantines it only when it repeats on another repository.
+    The state is private, so the repository can be kept to tell repositories apart."""
+
+    applied, guided = fix_recipe_ids(fix)
+    events = state.setdefault("recipe_peer_evidence", [])
+    stamp = datetime.now(UTC).isoformat()
+    for recipe_id in applied:
+        events.append(
+            {
+                "recipe_id": recipe_id,
+                "recipe_kind": "fix",
+                "repository": repository,
+                "fingerprint": fingerprint,
+                "incorrect_fix": True,
+                "observed_at": stamp,
+            }
+        )
+    for recipe_id in guided:
+        events.append(
+            {
+                "recipe_id": recipe_id,
+                "recipe_kind": "fix",
+                "repository": repository,
+                "fingerprint": fingerprint,
+                "peer_rejected": True,
+                "observed_at": stamp,
+            }
+        )
+    del events[: max(0, len(events) - MAX_RECIPE_PEER_EVIDENCE)]
+    return len(applied) + len(guided)
+
+
+def recipe_origins(state: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Each promoted recipe's id and the repositories it was learned on."""
+
+    origins: dict[str, set[str]] = {}
+    promotions = state.get("recipe_promotions")
+    for entry in promotions.values() if isinstance(promotions, dict) else ():
+        if not isinstance(entry, dict) or not isinstance(entry.get("repository"), str):
+            continue
+        try:
+            stage = read_json(Path(str(entry.get("stage"))))
+        except (OSError, RuntimeError, ValueError):
+            continue
+        recipe = stage.get("recipe") if isinstance(stage, dict) else None
+        recipe_id = recipe.get("id") if isinstance(recipe, dict) else None
+        if isinstance(recipe_id, str) and recipe_id:
+            origins.setdefault(recipe_id, set()).add(entry["repository"])
+    return {recipe_id: sorted(repositories) for recipe_id, repositories in sorted(origins.items())}
+
+
 def review_repository(
     result: ResearchResult,
     *,
@@ -3457,6 +3541,19 @@ def review_repository(
             ),
         )
 
+        if (
+            verdict.fix_status == "rejected"
+            and isinstance(finding.get("fix"), dict)
+            and finding["fix"].get("outcome") == "proven"
+        ):
+            with state_lock:
+                if record_peer_fix_rejection(
+                    state,
+                    repository=result.repository,
+                    fingerprint=fingerprint,
+                    fix=finding["fix"],
+                ):
+                    write_json(state_path, state)
         objections: list[str] = []
         fix_retries = 0
         while (
@@ -3544,6 +3641,15 @@ def review_repository(
                 elapsed_s=retry_run.elapsed_s,
                 fix=retry_verdict.fix_status if retry_verdict is not None else None,
             )
+            if retry_verdict is not None and retry_verdict.fix_status == "rejected":
+                with state_lock:
+                    if record_peer_fix_rejection(
+                        state,
+                        repository=result.repository,
+                        fingerprint=fingerprint,
+                        fix=retry_finding["fix"],
+                    ):
+                        write_json(state_path, state)
             # Only a review that still confirms the exploit replaces the one before it; a
             # different view of the exploit itself is no answer to a fix retry.
             if retry_verdict is None or retry_verdict.decision not in {
@@ -3668,6 +3774,7 @@ def review_repository(
                                 attestation=bundle.verdict,
                                 kind="fix",
                                 governance_review=governance_review,
+                                repository=result.repository,
                             )
                         )
                         emit_event(
@@ -3722,6 +3829,7 @@ def review_repository(
                                 attestation=bundle.verdict,
                                 kind="exploit",
                                 governance_review=governance_review,
+                                repository=result.repository,
                             )
                         )
                         emit_event(
@@ -3966,6 +4074,20 @@ def run_recipe_evolution_gate(
     ]
     if negatives:
         command.extend(("--negative-cases", str(negative_path)))
+    # Private governance inputs: reviewers' rejections of recipe-backed fixes, and the repository
+    # each recipe was learned on, which must never count towards that recipe.
+    peer_evidence = list(state.get("recipe_peer_evidence") or [])
+    if peer_evidence:
+        peer_path = output / "peer-evidence.json"
+        write_json(peer_path, {"schema_version": 1, "events": peer_evidence})
+        peer_path.chmod(0o600)
+        command.extend(("--peer-evidence", str(peer_path)))
+    origins = recipe_origins(state)
+    if origins:
+        origins_path = output / "recipe-origins.json"
+        write_json(origins_path, origins)
+        origins_path.chmod(0o600)
+        command.extend(("--origins", str(origins_path)))
     environment = os.environ.copy()
     environment["SATORI_PROFILE"] = args.satori_profile
     completed = run(
@@ -4034,6 +4156,7 @@ def queue_recipe_promotions(
             keys.append(key)
             pending[key] = {
                 "fingerprint": promotion.fingerprint,
+                "repository": promotion.repository,
                 "kind": promotion.kind,
                 "stage": str(promotion.stage.resolve()),
                 "attestation": str(promotion.attestation.resolve()),

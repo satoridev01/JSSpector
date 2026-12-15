@@ -13,7 +13,7 @@ import argparse
 import importlib.util
 import json
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -57,6 +57,17 @@ def review_for(directory: Path | None, kind: str, recipe_id: str) -> Mapping[str
     return None
 
 
+def read_origins(path: Path) -> dict[str, list[str]]:
+    value = read_json(path)
+    if not isinstance(value, Mapping):
+        raise ValueError("recipe origins must be an object of recipe id to repositories")
+    return {
+        str(recipe_id): [str(item) for item in repositories if isinstance(item, str)]
+        for recipe_id, repositories in value.items()
+        if isinstance(repositories, list)
+    }
+
+
 def apply_governance(
     *,
     root: Path,
@@ -64,6 +75,7 @@ def apply_governance(
     reviews: Path | None,
     apply: bool,
     quarantine_only: bool = False,
+    origins: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, Any]:
     evidence_value = read_json(evidence_path)
     evidence = (
@@ -95,7 +107,9 @@ def apply_governance(
             if not isinstance(recipe_id, str) or recipe_id not in by_id:
                 continue
             review = review_for(reviews, expected_kind, recipe_id)
-            result = governance.evaluate_promotion(recipe, evidence, review)
+            result = governance.evaluate_promotion(
+                recipe, evidence, review, origins=(origins or {}).get(recipe_id, ())
+            )
             promoted = governance.promoted_recipe(recipe, evidence, result)
             errors = governance.validate_recipe(promoted)
             if errors:
@@ -151,6 +165,11 @@ def main() -> int:
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument(
+        "--origins",
+        type=Path,
+        help="private JSON of each recipe id and the repositories it was learned on",
+    )
+    parser.add_argument(
         "--quarantine-only",
         action="store_true",
         help="with --apply, persist kill switches only and never promote a recipe",
@@ -164,6 +183,7 @@ def main() -> int:
         reviews=args.reviews.resolve() if args.reviews else None,
         apply=args.apply,
         quarantine_only=args.quarantine_only,
+        origins=read_origins(args.origins) if args.origins else None,
     )
     atomic_json(args.output.resolve(), result, private=True)
     return 2 if result["quarantined_count"] else 0

@@ -119,6 +119,16 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         help="immutable released scanner binary used as a per-finding non-regression baseline",
     )
+    parser.add_argument(
+        "--peer-evidence",
+        type=Path,
+        help="private online evidence: peer reviewers' rejections of recipe-backed fixes",
+    )
+    parser.add_argument(
+        "--origins",
+        type=Path,
+        help="private JSON of each recipe id and the repositories it was learned on",
+    )
     parser.add_argument("--workers", type=int, default=12)
     parser.add_argument("--limit", type=int, default=12)
     parser.add_argument("--fix-timeout", type=int, default=1200)
@@ -195,6 +205,10 @@ def main(argv: list[str] | None = None) -> int:
         command.extend(("--released-scanner", str(args.released_scanner.resolve())))
     if args.resume:
         command.append("--resume")
+    if args.peer_evidence is not None and args.peer_evidence.is_file():
+        command.extend(("--peer-evidence", str(args.peer_evidence.resolve())))
+    if args.origins is not None and args.origins.is_file():
+        command.extend(("--origins", str(args.origins.resolve())))
     returncode = run(command, root=root, log=out / "backtest.log")
     summary_path = matrix / "summary.json"
     if not summary_path.is_file():

@@ -216,6 +216,78 @@ class RecipeGovernanceTests(unittest.TestCase):
         guidance = governance.evaluate_promotion(recipe, evidence, None)
         self.assertEqual(guidance["maturity"], "guidance")
 
+    def stable_evidence(self, recipe):
+        return [
+            {
+                "recipe_id": recipe["id"],
+                "repository": "train/one",
+                "shape": "shape-a",
+                "partition": "train",
+                "label": "positive",
+                "sink_reached": True,
+                "oracle_verified": True,
+            },
+            {
+                "recipe_id": recipe["id"],
+                "repository": "holdout/two",
+                "shape": "shape-b",
+                "partition": "holdout",
+                "label": "positive",
+                "sink_reached": True,
+                "oracle_verified": True,
+            },
+            {
+                "recipe_id": recipe["id"],
+                "repository": "negative/three",
+                "partition": "holdout",
+                "label": "negative",
+                "proof_rejected": True,
+            },
+        ]
+
+    def test_a_recipe_is_never_measured_on_the_repository_it_was_learned_on(self) -> None:
+        recipe = exploit_recipe()
+        evidence = self.stable_evidence(recipe)
+        review = approved_review(recipe)
+        learned_on_holdout = governance.evaluate_promotion(
+            recipe, evidence, review, origins=("Holdout/Two",)
+        )
+        self.assertEqual(learned_on_holdout["maturity"], "candidate")
+        self.assertEqual(learned_on_holdout["evidence"]["holdout_positive_passes"], 0)
+
+    def test_a_quarantine_holds_until_it_is_released(self) -> None:
+        recipe = exploit_recipe()
+        evidence = self.stable_evidence(recipe)
+        review_quarantined = dict(recipe, maturity="quarantined")
+        held = governance.evaluate_promotion(
+            review_quarantined, evidence, approved_review(review_quarantined)
+        )
+        self.assertTrue(held["quarantined"])
+        self.assertIn("quarantine_is_sticky", held["reasons"])
+
+    def test_peer_rejections_count_against_a_recipe(self) -> None:
+        recipe = exploit_recipe()
+        evidence = self.stable_evidence(recipe)
+        review = approved_review(recipe)
+        once = [
+            *evidence,
+            {"recipe_id": recipe["id"], "repository": "a/one", "peer_rejected": True},
+        ]
+        self.assertEqual(governance.evaluate_promotion(recipe, once, review)["maturity"], "stable")
+        twice = [
+            *once,
+            {"recipe_id": recipe["id"], "repository": "b/two", "peer_rejected": True},
+        ]
+        result = governance.evaluate_promotion(recipe, twice, review)
+        self.assertTrue(result["quarantined"])
+        self.assertIn("repeated_peer_rejections", result["reasons"])
+        # A recipe that wrote the rejected fix itself is quarantined at once.
+        wrote = [
+            *evidence,
+            {"recipe_id": recipe["id"], "repository": "a/one", "incorrect_fix": True},
+        ]
+        self.assertTrue(governance.evaluate_promotion(recipe, wrote, review)["quarantined"])
+
     def test_raw_progress_is_collapsed_only_within_one_causal_finding(self) -> None:
         recipe = exploit_recipe()
         common = {

@@ -640,6 +640,9 @@ def collapse_evidence(
         "proof_rejected": "proof_rejected",
         "timeout": "timed_out",
         "timed_out": "timed_out",
+        "incorrect_fix": "incorrect_fix",
+        "benign_regression": "benign_regression",
+        "peer_rejected": "peer_rejected",
     }
     correlation_fields = ("run_id", "case_id", "finding_id", "fingerprint")
     boolean_fields = {
@@ -660,6 +663,7 @@ def collapse_evidence(
         "incorrect_fix",
         "benign_regression",
         "published",
+        "peer_rejected",
     }
     grouped: dict[tuple[Any, ...], dict[str, Any]] = {}
     uncorrelated: list[dict[str, Any]] = []
@@ -748,11 +752,27 @@ def peer_review_errors(review: Mapping[str, Any] | None, recipe_sha: str) -> lis
     return errors
 
 
+# Fixes the model wrote while a guidance recipe was offered, that an independent reviewer then
+# rejected, on this many distinct repositories: the recipe leads the model astray, and is
+# quarantined like a regression.
+PEER_REJECTIONS_TO_QUARANTINE = 2
+
+
+def _quarantined(recipe: Mapping[str, Any]) -> bool:
+    return recipe.get("quarantined") is True or recipe.get("maturity") == "quarantined"
+
+
 def evaluate_promotion(
     recipe: Mapping[str, Any],
     evidence: Sequence[Mapping[str, Any]],
     peer_review: Mapping[str, Any] | None,
+    *,
+    origins: Sequence[str] = (),
 ) -> dict[str, Any]:
+    """The maturity `recipe` earns from `evidence`. `origins` are the repositories the recipe was
+    learned on: they still count against it, but never towards it, since a recipe trivially
+    reproduces the fix it was derived from. A quarantine is kept until it is lifted explicitly
+    (`quarantine_release` on the recipe); new passing evidence alone never lifts it."""
     errors = validate_recipe(recipe)
     recipe_sha = canonical_sha256(recipe)
     review_errors = peer_review_errors(peer_review, recipe_sha)
@@ -779,7 +799,18 @@ def evaluate_promotion(
     regressions = [event for event in relevant if _regression(event)]
     positive = [event for event in relevant if event.get("label") == "positive"]
     negative = [event for event in relevant if event.get("label") == "negative"]
-    positive_passes = [event for event in positive if _positive_pass(kind, event)]
+    origin_set = {str(origin).casefold() for origin in origins}
+    positive_passes = [
+        event
+        for event in positive
+        if _positive_pass(kind, event)
+        and str(event.get("repository") or "").casefold() not in origin_set
+    ]
+    peer_rejected_repositories = {
+        str(event.get("repository"))
+        for event in relevant
+        if event.get("peer_rejected") is True and event.get("repository")
+    }
     negative_tested = [
         event
         for event in negative
@@ -820,6 +851,12 @@ def evaluate_promotion(
     elif regressions or negative_failures:
         maturity = "quarantined"
         reasons.append("regression_or_negative_case_succeeded")
+    elif len(peer_rejected_repositories) >= PEER_REJECTIONS_TO_QUARANTINE:
+        maturity = "quarantined"
+        reasons.append("repeated_peer_rejections")
+    elif _quarantined(recipe) and not recipe.get("quarantine_release"):
+        maturity = "quarantined"
+        reasons.append("quarantine_is_sticky")
     elif (
         review_bound
         and train_passes
@@ -865,6 +902,7 @@ def evaluate_promotion(
             "independent_shapes": len(shapes),
             "train_positive_passes": len(train_passes),
             "holdout_positive_passes": len(holdout_passes),
+            "peer_rejected_repositories": len(peer_rejected_repositories),
         },
     }
 

@@ -19,8 +19,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 mod auth;
 mod browser;
+mod init_steps;
 mod oracles;
 mod runtime;
+mod settings;
 pub(super) use browser::*;
 pub(super) use runtime::*;
 
@@ -60,6 +62,10 @@ const DEFAULT_NODE_MAJOR: u32 = 22;
 /// The oldest Node a failed launch is retried on for a repository that pins an older runtime: the
 /// launch shim is preloaded through `NODE_OPTIONS`, which Node supports from 8.
 const MIN_FALLBACK_NODE_MAJOR: u32 = 8;
+/// Seconds one launch attempt waits for the app to listen, when the startup budget allows it.
+const LISTEN_WAIT_S: u64 = 90;
+/// How long one readiness probe keeps retrying inside the container before it reports back.
+const LISTEN_PROBE_WINDOW_MS: u64 = 3_000;
 
 const VERIFY_RUN_LABEL_KEY: &str = "ci.satori.jsspector.verify-run";
 const DB_IMAGE: &str = "mongo:6";
@@ -552,6 +558,10 @@ pub struct Session {
     /// [`missing_tls_material`]) can wrap the launch in a shell that stages that file and then
     /// `exec`s this exact command.
     start_command: String,
+    /// The first-run steps that apply the app's database schema before its server starts (see
+    /// [`init_steps`]), as the launch wrapper runs them; `None` when it has none, and always for
+    /// the local runtime, which runs in the user's own checkout.
+    init: Option<String>,
     /// Whether the app serves TLS: set when startup needed a self-signed key/cert pair provisioned
     /// so its `https`/`tls` server could bind. The driver then speaks HTTPS to it (see
     /// [`request_spec`]); it also falls back across protocols, so this is an ordering hint, not a
@@ -731,15 +741,32 @@ impl Session {
         if local_runtime_requested() {
             return Self::start_local(root, app_path, entry_file, gating_sources, launch);
         }
-        let first = Self::start_on(root, app_path, entry_file, gating_sources, None, launch);
+        // An app is launched on the Node its repository pins (a native addon built for that ABI, an
+        // API since removed or only since added), as its own deployment runs it; on the default
+        // runtime when it pins none.
+        let app_root = root.join(app_path);
+        let install_root = root.join(install_path(root, app_path));
+        let pinned = repo_node_image(root, &app_root, &install_root);
+        let first = Self::start_on(
+            root,
+            app_path,
+            entry_file,
+            gating_sources,
+            pinned.as_deref(),
+            launch,
+        );
         let Err(err) = first else {
             return first;
         };
+        if let Some(stopped) = super::startup::stop(&err) {
+            return Err(stopped);
+        }
         let err = match Self::retry_with_start_script(
             root,
             app_path,
             entry_file,
             gating_sources,
+            pinned.as_deref(),
             launch,
             &err,
         ) {
@@ -747,33 +774,24 @@ impl Session {
             Some(Err(message)) => message,
             None => err,
         };
-        // An app written for an older Node (a native addon with no build for the current ABI, an API
-        // since removed) installs or boots only on the runtime its repository pins. The default
-        // runtime is tried first, so an app that already launches keeps launching exactly as before;
-        // only a failed launch is retried, once, on the repository's own Node.
-        let app_root = root.join(app_path);
-        let install_root = root.join(install_path(root, app_path));
-        let Some(image) = repo_node_fallback(root, &app_root, &install_root) else {
+        // A pin can be stale (a version file the project stopped updating), so a launch that failed
+        // on the pinned runtime is tried once more on the default one.
+        let Some(image) = pinned else {
             return Err(err);
         };
+        if let Some(stopped) = super::startup::stop(&err) {
+            return Err(stopped);
+        }
         if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
             eprintln!(
-                "[verify] launch failed on the default Node; retrying on the repository's {image}"
+                "[verify] launch failed on the repository's {image}; retrying on the default Node"
             );
         }
-        Self::start_on(
-            root,
-            app_path,
-            entry_file,
-            gating_sources,
-            Some(&image),
-            launch,
-        )
-        .map_err(|retry| {
+        Self::start_on(root, app_path, entry_file, gating_sources, None, launch).map_err(|retry| {
             if retry == err {
                 err
             } else {
-                format!("{err}\n(on the repository's own {image} as well: {retry})")
+                format!("{err}\n(on the default Node as well: {retry})")
             }
         })
     }
@@ -792,6 +810,7 @@ impl Session {
         app_path: &std::path::Path,
         entry_file: Option<&std::path::Path>,
         gating_sources: &[String],
+        node_image: Option<&str>,
         launch: Option<&str>,
         err: &str,
     ) -> Option<Result<Self, String>> {
@@ -811,18 +830,20 @@ impl Session {
             );
         }
         Some(
-            Self::start_on(root, &retry_path, None, gating_sources, None, None).map_err(|retry| {
-                if retry == err {
-                    err.to_owned()
-                } else {
-                    format!("{err}\n(with the project's start script as well: {retry})")
-                }
-            }),
+            Self::start_on(root, &retry_path, None, gating_sources, node_image, None).map_err(
+                |retry| {
+                    if retry == err {
+                        err.to_owned()
+                    } else {
+                        format!("{err}\n(with the project's start script as well: {retry})")
+                    }
+                },
+            ),
         )
     }
 
     /// One Docker launch of the app, on `node_image` when given (the repository's pinned runtime,
-    /// see [`repo_node_fallback`]) or else the image [`base_image`] chooses.
+    /// see [`repo_node_image`]) or else the image [`base_image`] chooses.
     fn start_on(
         root: &std::path::Path,
         app_path: &std::path::Path,
@@ -1024,6 +1045,10 @@ impl Session {
             root: root.to_path_buf(),
             guarded_modules,
             start_command: start_command.clone(),
+            init: init_steps::init_fragment(
+                &init_steps::init_steps(&app_root, package_manager(&install_root)),
+                &install_workdir,
+            ),
             tls: false,
             rebuild,
             typescript: typescript_build(&app_root).map(|no_emit_on_error| TypescriptBuild {
@@ -1334,6 +1359,7 @@ impl Session {
             root: root.to_path_buf(),
             guarded_modules,
             start_command: start_command.clone(),
+            init: None,
             tls: false,
             rebuild: local_rebuild,
             typescript: local_typescript,
@@ -1497,6 +1523,7 @@ impl Session {
         let mut generated_config_retry = false;
         let mut next_development_retry = false;
         let mut rebuilt_native_packages = std::collections::BTreeSet::new();
+        let mut tried_settings: Vec<(String, String)> = Vec::new();
         for attempt in 1..=5 {
             self.run_local_app(
                 &env,
@@ -1521,6 +1548,13 @@ impl Session {
                 }
                 Err(error) => error,
             };
+            let corrected_settings = settings::apply_rejected_settings(
+                &mut env,
+                &format!("{}\n{err}", self.long_tail_logs()),
+                &self.root,
+                &self.service_env_names(),
+                &mut tried_settings,
+            );
             let mut missing = Vec::new();
             for wanted in required_env(&err)
                 .into_iter()
@@ -1582,8 +1616,12 @@ impl Session {
                 && !retry_generated_config
                 && !retry_next_development
                 && rebuild_native_package.is_none()
+                && !corrected_settings
             {
                 return Err(err);
+            }
+            if let Some(stopped) = super::startup::stop(&err) {
+                return Err(stopped);
             }
             if let Some(package) = rebuild_native_package {
                 let Runtime::Local {
@@ -1986,6 +2024,9 @@ impl Session {
         // own committed template to the path the loader expected.
         let mut config_files: Vec<ConfigStage> = Vec::new();
         let mut generated_config_retry = false;
+        // Every value already given to a variable the app's validation rejected (see
+        // [`settings::apply_rejected_settings`]), so none is tried twice.
+        let mut tried_settings: Vec<(String, String)> = Vec::new();
         for _ in 0..5 {
             self.tls = !cert_files.is_empty();
             self.run_app(
@@ -2007,6 +2048,13 @@ impl Session {
                 }
                 Err(err) => err,
             };
+            let corrected_settings = settings::apply_rejected_settings(
+                &mut env,
+                &format!("{}\n{err}", self.long_tail_logs()),
+                &self.root,
+                &self.service_env_names(),
+                &mut tried_settings,
+            );
             let mut missing: Vec<RequiredEnv> = Vec::new();
             for wanted in required_env(&err)
                 .into_iter()
@@ -2038,8 +2086,12 @@ impl Session {
                 && new_cred.is_none()
                 && new_config.is_none()
                 && !retry_generated_config
+                && !corrected_settings
             {
                 return Err(err);
+            }
+            if let Some(stopped) = super::startup::stop(&err) {
+                return Err(stopped);
             }
             remove_container(&self.app);
             env.extend(missing);
@@ -2269,6 +2321,10 @@ impl Session {
                 template = shell_quote(&stage.template)
             ));
         }
+        // Apply the app's database schema the way its own tooling does, now that its databases run.
+        if let Some(init) = &self.init {
+            script.push_str(init);
+        }
         script.push_str(&format!("exec {exec}"));
         Some(script)
     }
@@ -2345,7 +2401,9 @@ impl Session {
             docker(&args)
                 .map_err(|error| format!("could not start the database sidecar: {error}"))?;
         }
-        for _ in 0..40 {
+        let deadline =
+            std::time::Instant::now() + super::startup::bounded(std::time::Duration::from_secs(40));
+        while std::time::Instant::now() < deadline {
             let ping = self.exec(
                 db,
                 &[
@@ -2370,7 +2428,11 @@ impl Session {
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        Err("the database sidecar did not become ready within 40s".to_owned())
+        Err(
+            super::startup::stop("the database sidecar was not ready yet").unwrap_or_else(|| {
+                "the database sidecar did not become ready within 40s".to_owned()
+            }),
+        )
     }
 
     /// Starts each SQL database the app needs (see [`super::services`]) on the private network, under
@@ -2466,7 +2528,9 @@ impl Session {
                 }
             };
             let mut ready = false;
-            for _ in 0..180 {
+            let deadline = std::time::Instant::now()
+                + super::startup::bounded(std::time::Duration::from_secs(180));
+            while std::time::Instant::now() < deadline {
                 if self
                     .exec(container, &probe)
                     .is_ok_and(|output| output.status.success())
@@ -2484,10 +2548,13 @@ impl Session {
                 std::thread::sleep(std::time::Duration::from_secs(1));
             }
             if !ready {
-                return Err(format!(
-                    "the {} database sidecar did not become ready within 180s",
-                    sidecar.image
-                ));
+                let waiting = format!("the {} database sidecar was not ready yet", sidecar.image);
+                return Err(super::startup::stop(&waiting).unwrap_or_else(|| {
+                    format!(
+                        "the {} database sidecar did not become ready within 180s",
+                        sidecar.image
+                    )
+                }));
             }
             if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
                 eprintln!(
@@ -2539,7 +2606,9 @@ impl Session {
         }
         args.push(REDIS_IMAGE);
         docker(&args).map_err(|error| format!("could not start the Redis sidecar: {error}"))?;
-        for _ in 0..40 {
+        let deadline =
+            std::time::Instant::now() + super::startup::bounded(std::time::Duration::from_secs(40));
+        while std::time::Instant::now() < deadline {
             let ping = self.exec(redis, &["redis-cli", "ping"]);
             if ping
                 .ok()
@@ -2556,7 +2625,8 @@ impl Session {
             }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
-        Err("the Redis sidecar did not become ready within 40s".to_owned())
+        Err(super::startup::stop("the Redis sidecar was not ready yet")
+            .unwrap_or_else(|| "the Redis sidecar did not become ready within 40s".to_owned()))
     }
 
     /// Load the application's own database seed into the sidecar before launch, when the repository
@@ -2761,7 +2831,9 @@ impl Session {
     }
 
     fn wait_until_listening(&self) -> Result<u16, String> {
-        // Up to ~90s: `npm start` may build first. The probe is one Node connect attempt.
+        // Up to ~90s: `npm start` may build first, unless the candidate's startup budget has less
+        // left (see [`super::startup`]). Each probe is one Node process that keeps trying for a few
+        // seconds, so a slow boot costs a handful of `docker exec`s rather than one per second.
         // A local session shares its network namespace with its datastore sidecars. Their ports are
         // already listening before the application starts and must not be mistaken for a hard-coded
         // application HTTP port while `npm start` is still booting.
@@ -2774,11 +2846,30 @@ impl Session {
             ),
             Runtime::Docker => Vec::new(),
         };
-        for _ in 0..90 {
+        let limit = std::time::Duration::from_secs(LISTEN_WAIT_S);
+        let wait = super::startup::bounded(limit);
+        let deadline = std::time::Instant::now() + wait;
+        loop {
             let (candidates, foreign) = self.local_port_candidates();
             let mut excluded = excluded.clone();
             excluded.extend(foreign);
-            let script = listening_probe_excluding_candidates(self.port, &excluded, &candidates);
+            // In its own network namespace only the app listens, so one probe can keep trying. A
+            // local app shares the host's: the ports other processes open are re-read before every
+            // single attempt, so the probe tries once.
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            let window = match &self.runtime {
+                Runtime::Docker => {
+                    left.min(std::time::Duration::from_millis(LISTEN_PROBE_WINDOW_MS))
+                }
+                Runtime::Local { .. } => std::time::Duration::ZERO,
+            };
+            let script = listening_probe_excluding_candidates(
+                self.port,
+                &excluded,
+                &candidates,
+                window.as_millis() as u64,
+            );
+            let probe_started = std::time::Instant::now();
             let probe = self.exec(&self.app, &["node", "-e", &script]);
             if let Some(port) = probe.ok().filter(|o| o.status.success()).and_then(|o| {
                 String::from_utf8_lossy(&o.stdout)
@@ -2795,11 +2886,26 @@ impl Session {
                     self.settled_tail_logs(&self.app)
                 ));
             }
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            // A probe that could not run at all returns at once; keep the old one-second pace then.
+            if let Some(rest) =
+                std::time::Duration::from_secs(1).checked_sub(probe_started.elapsed())
+            {
+                std::thread::sleep(
+                    rest.min(deadline.saturating_duration_since(std::time::Instant::now())),
+                );
+            }
+        }
+        let logs = self.tail_logs(&self.app);
+        if wait < limit {
+            return Err(super::startup::exhausted_error(&format!(
+                "the app had not listened yet:\n{logs}"
+            )));
         }
         Err(format!(
-            "the app did not listen within 90s:\n{}",
-            self.tail_logs(&self.app)
+            "the app did not listen within {LISTEN_WAIT_S}s:\n{logs}"
         ))
     }
 
@@ -6710,6 +6816,35 @@ impl Session {
             }
             Runtime::Local { .. } => false,
         }
+    }
+
+    /// More of the app's own log than [`Self::tail_logs`] keeps for a skip reason: a validator's
+    /// report of every rejected setting can run longer than that tail.
+    fn long_tail_logs(&self) -> String {
+        match &self.runtime {
+            Runtime::Docker => Command::new("docker")
+                .args(["logs", "--tail", "300", &self.app])
+                .output()
+                .map(|o| {
+                    let mut s = String::from_utf8_lossy(&o.stdout).into_owned();
+                    s.push_str(&String::from_utf8_lossy(&o.stderr));
+                    s
+                })
+                .unwrap_or_default(),
+            Runtime::Local { log, .. } => std::fs::read_to_string(log)
+                .map(|text| tail(&text, 300))
+                .unwrap_or_default(),
+        }
+    }
+
+    /// The variables the sandbox's own datastores set for the app; they always win.
+    fn service_env_names(&self) -> Vec<String> {
+        self.db_env
+            .iter()
+            .chain(&self.redis_env)
+            .chain(&self.service_env)
+            .map(|(name, _)| name.clone())
+            .collect()
     }
 
     fn tail_logs(&self, name: &str) -> String {

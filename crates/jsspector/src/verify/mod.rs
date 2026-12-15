@@ -21,6 +21,7 @@ mod reflected;
 mod sandbox;
 mod services;
 mod sink_binding;
+mod startup;
 mod stdio;
 
 use jss_core::{Finding, VulnClass};
@@ -197,6 +198,7 @@ fn emit_verify_progress_detailed(
     attributes: &[(&str, serde_json::Value)],
 ) {
     track_probe_clock(event, evidence, probe_budget());
+    startup::track(event, startup::budget_from_env());
     if std::env::var_os("JSS_VERIFY_PROGRESS").is_none() {
         return;
     }
@@ -1653,7 +1655,7 @@ fn run_with_policy(
     // An HTTP finding runs against the package that serves its route: a repo can hold several
     // apps (a web front end and a separate API or worker service). One session per launched
     // server (see `session_key`), started on first use and reused.
-    let mut http: Vec<(std::path::PathBuf, Result<sandbox::Session, String>)> = Vec::new();
+    let mut http = HttpSessions::default();
     let mut browser: Option<Result<sandbox::BrowserSession, String>> = None;
 
     let mut order: Vec<_> = findings
@@ -1700,7 +1702,7 @@ fn run_with_policy(
                 // same exploit, oracles and fix proof apply to both.
                 Ok(plan::Plan::Http(probe) | plan::Plan::Socket(probe)) => {
                     let index = acquire_http_session(&mut http, root, finding);
-                    match http.get_mut(index).map(|(_, session)| session) {
+                    match http.slots.get_mut(index).map(|(_, session)| session) {
                         Some(Ok(session)) => {
                             emit_verify_progress("app_ready", Some(finding), None);
                             let (outcome, winning_probe, verified_profile) = match session
@@ -2095,7 +2097,7 @@ fn run_with_policy(
                 }
                 Ok(plan::Plan::ReflectedXss(probe)) => {
                     let index = acquire_http_session(&mut http, root, finding);
-                    match http.get_mut(index).map(|(_, session)| session) {
+                    match http.slots.get_mut(index).map(|(_, session)| session) {
                         Some(Ok(session)) => {
                             emit_verify_progress("app_ready", Some(finding), None);
                             let outcome = match session.activate_sink(finding) {
@@ -2182,7 +2184,7 @@ fn run_with_policy(
     verdicts.sort_by_key(|(index, _)| *index);
     let verdicts = verdicts.into_iter().map(|(_, verdict)| verdict).collect();
 
-    for (_, session) in &mut http {
+    for (_, session) in &mut http.slots {
         if let Ok(session) = session {
             session.teardown();
         }
@@ -2203,17 +2205,32 @@ fn push_unique(into: &mut Vec<String>, items: Vec<String>) {
     }
 }
 
+/// The live app sessions of one verification, and the launches that failed in it.
+#[derive(Default)]
+struct HttpSessions {
+    /// One slot per launched server (see `sandbox::session_key`).
+    slots: Vec<(std::path::PathBuf, Result<sandbox::Session, String>)>,
+    /// Each launch that failed, by its `sandbox::launch_identity`, with its error. A broken app
+    /// fails the same way for every candidate that would launch it identically: building and
+    /// starting it again for each of them only spends their startup budgets on the same error.
+    failed: Vec<(String, String)>,
+    /// Launches that ran out of time once. A slow boot can be the host's load rather than the app,
+    /// so such a launch gets one more try before it is remembered as failed.
+    timed_out: Vec<String>,
+}
+
 /// The index into `http` of the app session that serves `finding`'s route, freshly launched for
 /// this finding alone. A second finding on the same app (same `session_key`) gets a brand new
 /// session, not the live one its predecessor already drove: one finding's write, its planted
 /// NoSQL differential record, or any other exploitation side effect must never leak into the
 /// next finding's own verdict. The teardown-and-relaunch cost is paid once per finding, matching
 /// the isolation the local runtime already keeps when switching between different apps (see
-/// below); here it additionally covers two findings that share the very same app. Shared by the
-/// HTTP and reflected-XSS dispatch, which both run the live application; the latter additionally
-/// drives a browser against its response.
+/// below); here it additionally covers two findings that share the very same app. A launch that
+/// already failed in this verification is not tried again: the slot gets its error at once. Shared
+/// by the HTTP and reflected-XSS dispatch, which both run the live application; the latter
+/// additionally drives a browser against its response.
 fn acquire_http_session(
-    http: &mut Vec<(std::path::PathBuf, Result<sandbox::Session, String>)>,
+    http: &mut HttpSessions,
     root: &std::path::Path,
     finding: &Finding,
 ) -> usize {
@@ -2223,7 +2240,7 @@ fn acquire_http_session(
 /// [`acquire_http_session`], launching `launch` in place of the app's own start command: how an MCP
 /// server that speaks only stdio is served, through the bridge, from its own package.
 fn acquire_http_session_with(
-    http: &mut Vec<(std::path::PathBuf, Result<sandbox::Session, String>)>,
+    http: &mut HttpSessions,
     root: &std::path::Path,
     finding: &Finding,
     launch: Option<&StdioLaunch>,
@@ -2239,29 +2256,39 @@ fn acquire_http_session_with(
     );
     let command = launch.map(|launch| launch.command.as_str());
     let key = sandbox::session_key(root, &app, declared);
+    let gating = gating_env_sources(root, finding);
+    let identity = sandbox::launch_identity(root, &app, Some(declared), &gating, command);
     let runtime_started = Instant::now();
     emit_verify_progress("runtime_started", Some(finding), None);
-    if let Some(index) = http.iter().position(|(existing, _)| *existing == key)
-        && let Some(slot) = http.get_mut(index)
+    let existing = http.slots.iter().position(|(existing, _)| *existing == key);
+    if let Some(index) = existing
+        && let Some(slot) = http.slots.get_mut(index)
+        && let Ok(session) = &mut slot.1
     {
-        if let Ok(session) = &mut slot.1 {
-            session.teardown();
-        }
-        // Drop the old session before starting its replacement: a local session holds the
-        // process-wide fixture lock until it is dropped, and the new one waits for that lock, so
-        // starting it while the old one is still in the slot would wait forever.
-        slot.1 = Err("relaunching".to_owned());
-        let gating = gating_env_sources(root, finding);
-        let session = sandbox::Session::start_in(root, &app, Some(declared), &gating, command);
-        let status = if session.is_ok() { "ready" } else { "failed" };
+        session.teardown();
+    }
+    if let Some((_, error)) = http.failed.iter().find(|(failed, _)| *failed == identity) {
+        let error = format!(
+            "{error}\n(this launch already failed for an earlier candidate; not tried again)"
+        );
         emit_verify_progress_timed(
             "runtime_finished",
             Some(finding),
-            Some(status),
+            Some("failed_before"),
             Some(runtime_started.elapsed()),
         );
-        *slot = (key, session);
-        return index;
+        return place_session(http, existing, key, Err(error));
+    }
+    if let Some(index) = existing {
+        // Drop the old session before starting its replacement: a local session holds the
+        // process-wide fixture lock until it is dropped, and the new one waits for that lock, so
+        // starting it while the old one is still in the slot would wait forever.
+        if let Some(slot) = http.slots.get_mut(index) {
+            slot.1 = Err("relaunching".to_owned());
+        }
+        let session = sandbox::Session::start_in(root, &app, Some(declared), &gating, command);
+        finish_launch(http, finding, &identity, &session, runtime_started);
+        return place_session(http, existing, key, session);
     }
     // Local verification plants process-global fixtures such as the `/tmp/jss-canary-read` fixtures
     // and launch shims. Unlike Docker sessions, two local app sessions cannot safely coexist: the
@@ -2269,24 +2296,61 @@ fn acquire_http_session_with(
     // previous app down before switching packages. A later finding for that package may rebuild it,
     // which is slower but preserves isolation and makes every verdict independent of finding order.
     if sandbox::local_runtime_requested() {
-        for (_, session) in http.iter_mut() {
+        for (_, session) in http.slots.iter_mut() {
             if let Ok(session) = session {
                 session.teardown();
             }
         }
-        http.clear();
+        http.slots.clear();
     }
-    let gating = gating_env_sources(root, finding);
     let session = sandbox::Session::start_in(root, &app, Some(declared), &gating, command);
+    finish_launch(http, finding, &identity, &session, runtime_started);
+    place_session(http, None, key, session)
+}
+
+/// Puts `session` in the slot at `existing`, or in a new one, and returns its index.
+fn place_session(
+    http: &mut HttpSessions,
+    existing: Option<usize>,
+    key: std::path::PathBuf,
+    session: Result<sandbox::Session, String>,
+) -> usize {
+    if let Some(index) = existing
+        && let Some(slot) = http.slots.get_mut(index)
+    {
+        *slot = (key, session);
+        return index;
+    }
+    http.slots.push((key, session));
+    http.slots.len() - 1
+}
+
+/// Reports how a launch ended, and remembers a failed one by its identity.
+fn finish_launch(
+    http: &mut HttpSessions,
+    finding: &Finding,
+    identity: &str,
+    session: &Result<sandbox::Session, String>,
+    started: Instant,
+) {
     let status = if session.is_ok() { "ready" } else { "failed" };
     emit_verify_progress_timed(
         "runtime_finished",
         Some(finding),
         Some(status),
-        Some(runtime_started.elapsed()),
+        Some(started.elapsed()),
     );
-    http.push((key, session));
-    http.len() - 1
+    let Err(error) = session else {
+        return;
+    };
+    if http.failed.iter().any(|(failed, _)| failed == identity) {
+        return;
+    }
+    if sandbox::launch_timed_out(error) && !http.timed_out.iter().any(|seen| seen == identity) {
+        http.timed_out.push(identity.to_owned());
+        return;
+    }
+    http.failed.push((identity.to_owned(), error.clone()));
 }
 
 /// What a finding that could not be verified because its app never started says first.
@@ -2337,7 +2401,7 @@ fn stdio_launch(root: &std::path::Path, finding: &Finding) -> Option<StdioLaunch
 /// One attempt at an MCP finding in a session started with `launch` (or the app's own start
 /// command): the exploit, and a fix proof against the exact call that verified.
 fn verify_mcp_once(
-    http: &mut Vec<(std::path::PathBuf, Result<sandbox::Session, String>)>,
+    http: &mut HttpSessions,
     root: &std::path::Path,
     finding: &Finding,
     probe: &plan::Probe,
@@ -2345,7 +2409,7 @@ fn verify_mcp_once(
     launch: Option<&StdioLaunch>,
 ) -> (Outcome, Option<fix::FixOutcome>) {
     let index = acquire_http_session_with(http, root, finding, launch);
-    match http.get_mut(index).map(|(_, session)| session) {
+    match http.slots.get_mut(index).map(|(_, session)| session) {
         Some(Ok(session)) => {
             emit_verify_progress("app_ready", Some(finding), None);
             let outcome = match session.activate_sink(finding) {
@@ -2392,7 +2456,7 @@ fn verify_mcp_once(
 /// and is launched again behind the bridge, which serves it over HTTP (see [`stdio`]). Both reasons
 /// are kept when neither way worked.
 fn verify_mcp(
-    http: &mut Vec<(std::path::PathBuf, Result<sandbox::Session, String>)>,
+    http: &mut HttpSessions,
     root: &std::path::Path,
     finding: &Finding,
     probe: &plan::Probe,
@@ -3000,6 +3064,110 @@ mod tests {
             ordered_url_query_params(VulnClass::Ssrf, direct, forwarded),
             vec!["action", "format", "q", "other"]
         );
+    }
+
+    #[test]
+    fn a_launch_that_already_failed_is_not_tried_again_for_a_later_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("package.json"), r#"{"name":"app"}"#).unwrap();
+        std::fs::write(dir.path().join("routes.js"), "module.exports = 1;\n").unwrap();
+        let finding = |entry: &str| Finding {
+            file: "routes.js".to_owned(),
+            sink: SinkLoc {
+                file: None,
+                api: "fs.readFile".to_owned(),
+                arg: "p".to_owned(),
+                line: 1,
+                col: 1,
+            },
+            class: VulnClass::PathTraversal,
+            severity: Severity::High,
+            confidence: "heuristic",
+            auth: Auth::NoneDetected,
+            function: entry.to_owned(),
+            entry: Some(entry.to_owned()),
+            entry_at: None,
+            source: SourceLoc {
+                kind: "http",
+                expr: "req.query.name".to_owned(),
+                line: 1,
+                col: 1,
+            },
+            stored_by: None,
+            trace: Vec::<TraceStep>::new(),
+            key: entry.to_owned(),
+            fingerprint: entry.to_owned(),
+        };
+        let first = finding("GET /a");
+        let second = finding("GET /b");
+        let declared = std::path::Path::new("routes.js");
+        let app = super::sandbox::app_dir(dir.path(), declared);
+        let identity = super::sandbox::launch_identity(
+            dir.path(),
+            &app,
+            Some(declared),
+            &super::gating_env_sources(dir.path(), &first),
+            None,
+        );
+
+        // A failed launch is remembered once, by its identity.
+        let mut http = super::HttpSessions::default();
+        let failed: Result<super::sandbox::Session, String> =
+            Err("building the app image failed".to_owned());
+        super::finish_launch(
+            &mut http,
+            &first,
+            &identity,
+            &failed,
+            std::time::Instant::now(),
+        );
+        super::finish_launch(
+            &mut http,
+            &first,
+            &identity,
+            &failed,
+            std::time::Instant::now(),
+        );
+        assert_eq!(http.failed.len(), 1);
+
+        // The next candidate on the same app gets that error at once, without a launch.
+        let index = super::acquire_http_session(&mut http, dir.path(), &second);
+        let Some((_, Err(error))) = http.slots.get(index) else {
+            panic!("the remembered failure should fill the slot");
+        };
+        assert!(
+            error.starts_with("building the app image failed"),
+            "{error}"
+        );
+        assert!(error.contains("not tried again"), "{error}");
+        assert_eq!(http.slots.len(), 1);
+        // And the slot is reused, not duplicated, for a third.
+        assert_eq!(
+            super::acquire_http_session(&mut http, dir.path(), &first),
+            index
+        );
+        assert_eq!(http.slots.len(), 1);
+
+        // A launch that only ran out of time gets one more try before it is remembered.
+        let mut http = super::HttpSessions::default();
+        let slow: Result<super::sandbox::Session, String> =
+            Err("the app did not listen within 90s:\nbooting".to_owned());
+        super::finish_launch(
+            &mut http,
+            &first,
+            &identity,
+            &slow,
+            std::time::Instant::now(),
+        );
+        assert!(http.failed.is_empty());
+        super::finish_launch(
+            &mut http,
+            &first,
+            &identity,
+            &slow,
+            std::time::Instant::now(),
+        );
+        assert_eq!(http.failed.len(), 1);
     }
 
     #[test]

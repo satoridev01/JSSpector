@@ -278,6 +278,23 @@ pub fn plan(root: &Path, app_root: &Path, mongo: bool) -> ServicePlan {
     }
     let sources = env_reads(app_root);
     complete_env(&mut plan, &sources, mongo);
+    // The variables a Prisma schema reads its connection from point at the database it runs on:
+    // `DATABASE_URL` is only one of the names a schema may choose (`POSTGRES_PRISMA_URL`,
+    // `DIRECT_URL`), and Prisma reads them itself, never through `process.env` in the app's source.
+    if let Some(datasource) = prisma_datasource(app_root)
+        && let Some(kind) = datasource.kind
+        && let Some(sql) = plan
+            .sql
+            .iter()
+            .find(|sidecar| sidecar.kind == kind)
+            .cloned()
+    {
+        for name in datasource.env {
+            if plan.app_env.iter().all(|(have, _)| *have != name) {
+                plan.app_env.push((name, sql.url()));
+            }
+        }
+    }
     plan
 }
 
@@ -648,8 +665,14 @@ fn sidecars_from_dependencies(app_root: &Path, mongo: bool, repo: &RepoImages) -
     };
     // Generic hostnames apps default to; the MongoDB sidecar keeps `db`/`database` when it runs.
     let generic: &[&str] = if mongo { &[] } else { &["db", "database"] };
+    // Prisma reaches its database through its own query engine, so no driver package names the
+    // engine; the datasource of its schema does.
+    let prisma = declares(&["prisma", "@prisma/client"])
+        .then(|| prisma_datasource(app_root))
+        .flatten()
+        .and_then(|datasource| datasource.kind);
     let mut out = Vec::new();
-    if declares(&["pg", "pg-promise", "postgres", "pg-pool"]) {
+    if declares(&["pg", "pg-promise", "postgres", "pg-pool"]) || prisma == Some(SqlKind::Postgres) {
         let mut aliases = vec!["postgres".to_owned(), "postgresql".to_owned()];
         aliases.extend(generic.iter().map(|a| (*a).to_owned()));
         out.push(sql_sidecar(
@@ -662,7 +685,7 @@ fn sidecars_from_dependencies(app_root: &Path, mongo: bool, repo: &RepoImages) -
             Vec::new(),
         ));
     }
-    if declares(&["mysql", "mysql2", "mariadb"]) {
+    if declares(&["mysql", "mysql2", "mariadb"]) || prisma == Some(SqlKind::Mysql) {
         let mut aliases = vec!["mysql".to_owned(), "mariadb".to_owned()];
         if out.is_empty() {
             aliases.extend(generic.iter().map(|a| (*a).to_owned()));
@@ -678,6 +701,103 @@ fn sidecars_from_dependencies(app_root: &Path, mongo: bool, repo: &RepoImages) -
         ));
     }
     out
+}
+
+/// The datasource a Prisma schema declares: the SQL engine of its `provider` (none for SQLite,
+/// MongoDB and the engines the sandbox does not run) and the variables its connection settings read
+/// (`url = env("DATABASE_URL")`, `directUrl = env("DIRECT_URL")`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrismaDatasource {
+    pub kind: Option<SqlKind>,
+    pub env: Vec<String>,
+}
+
+/// The Prisma schema files of the app at `app_root`: the one its `package.json` names
+/// (`"prisma": {"schema": ..}`, a file or a folder of `.prisma` files), else the conventional
+/// `prisma/schema.prisma`, `prisma/schema/*.prisma` or `schema.prisma`.
+pub fn prisma_schema_files(app_root: &Path) -> Vec<PathBuf> {
+    let configured = std::fs::read_to_string(app_root.join("package.json"))
+        .ok()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .and_then(|json| {
+            json.get("prisma")?
+                .get("schema")?
+                .as_str()
+                .map(|path| app_root.join(path))
+        });
+    let candidates = configured.into_iter().chain([
+        app_root.join("prisma/schema.prisma"),
+        app_root.join("prisma/schema"),
+        app_root.join("schema.prisma"),
+    ]);
+    for candidate in candidates {
+        if !inside(app_root, &candidate) {
+            continue;
+        }
+        if candidate.is_file() {
+            return vec![candidate];
+        }
+        if let Ok(entries) = std::fs::read_dir(&candidate) {
+            let mut files: Vec<PathBuf> = entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.extension().is_some_and(|ext| ext == "prisma"))
+                .collect();
+            files.sort();
+            if !files.is_empty() {
+                return files;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// The datasource of the app's Prisma schema, if it has one.
+pub fn prisma_datasource(app_root: &Path) -> Option<PrismaDatasource> {
+    for file in prisma_schema_files(app_root) {
+        let Ok(schema) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        let Some(at) = schema.find("datasource ") else {
+            continue;
+        };
+        let block = &schema[at..];
+        let block = block.get(..block.find('}')?)?;
+        let mut datasource = PrismaDatasource::default();
+        for line in block.lines() {
+            let line = line.split("//").next().unwrap_or_default().trim();
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.trim();
+            match key.trim() {
+                "provider" => {
+                    datasource.kind = match value.trim_matches('"') {
+                        "postgresql" | "postgres" => Some(SqlKind::Postgres),
+                        "mysql" => Some(SqlKind::Mysql),
+                        _ => None,
+                    };
+                }
+                "url" | "directUrl" | "shadowDatabaseUrl" => {
+                    if let Some(name) = value
+                        .strip_prefix("env(")
+                        .and_then(|rest| rest.split(')').next())
+                        .map(|name| name.trim().trim_matches('"'))
+                        .filter(|name| {
+                            !name.is_empty()
+                                && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                        })
+                        && !datasource.env.iter().any(|seen| seen == name)
+                    {
+                        datasource.env.push(name.to_owned());
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Some(datasource);
+    }
+    None
 }
 
 /// The MongoDB server image to start for an app whose installed MongoDB driver predates the

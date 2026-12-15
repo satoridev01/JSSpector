@@ -166,7 +166,7 @@ fn listening_probe_disambiguates_multiple_bound_ports_over_http() {
     // An app that fixes its own HTTP port and also stands up a WebSocket sidecar binds two ports;
     // the probe must still become ready by choosing the one that serves plain HTTP, not give up as
     // ambiguous. The requested `PORT` is still preferred when the app honors it.
-    let s = listening_probe_excluding_candidates(3000, &[], &[]);
+    let s = listening_probe_excluding_candidates(3000, &[], &[], 0);
     assert!(
         s.contains("ports.has(3000)"),
         "prefers the requested PORT when present"
@@ -191,7 +191,7 @@ fn listening_probe_disambiguates_multiple_bound_ports_over_http() {
         s.contains("sort((a,b)=>a-b)"),
         "scans candidate ports in a deterministic order"
     );
-    let local = listening_probe_excluding_candidates(3000, &[4000], &[8080]);
+    let local = listening_probe_excluding_candidates(3000, &[4000], &[8080], 0);
     assert!(local.contains("new Set([8080])"), "{local}");
     assert!(local.contains("new Set([4000])"), "{local}");
 }
@@ -2811,7 +2811,7 @@ fn node_versions_are_read_from_version_files_tags_and_codenames() {
 }
 
 #[test]
-fn a_failed_launch_retries_on_the_node_the_repository_pins() {
+fn an_app_launches_first_on_the_node_the_repository_pins() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     // The running stage's `FROM node:<codename>` pins the runtime; the build stage does not.
@@ -2822,35 +2822,73 @@ fn a_failed_launch_retries_on_the_node_the_repository_pins() {
     );
     write(root, "app/package.json", r#"{"engines":{"node":">=6"}}"#);
     let app = root.join("app");
+    assert_eq!(repo_node_image(root, &app, &app).as_deref(), Some("node:8"));
+
+    // A Volta pin in the package wins over the Dockerfile.
+    write(
+        root,
+        "app/package.json",
+        r#"{"engines":{"node":">=6"},"volta":{"node":"16.20.2"}}"#,
+    );
     assert_eq!(
-        repo_node_fallback(root, &app, &app).as_deref(),
-        Some("node:8")
+        repo_node_image(root, &app, &app).as_deref(),
+        Some("node:16")
     );
 
-    // A version file in an ancestor wins over the Dockerfile.
-    write(root, ".nvmrc", "v12.22.1\n");
+    // So does an asdf/mise `.tool-versions` beside it, and a version file over both.
+    write(
+        root,
+        "app/.tool-versions",
+        "ruby 3.3.0\nnodejs 18.17.1 20.0.0 # fallback\n",
+    );
     assert_eq!(
-        repo_node_fallback(root, &app, &app).as_deref(),
+        repo_node_image(root, &app, &app).as_deref(),
+        Some("node:18")
+    );
+    write(root, "app/.nvmrc", "v12.22.1\n");
+    assert_eq!(
+        repo_node_image(root, &app, &app).as_deref(),
         Some("node:12")
     );
 }
 
 #[test]
-fn only_an_older_supported_pin_triggers_a_node_retry() {
+fn only_a_supported_pin_other_than_the_default_changes_the_runtime() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     // `engines.node` is a floor, not the runtime: it pins nothing.
     write(root, "package.json", r#"{"engines":{"node":">=8"}}"#);
-    assert_eq!(repo_node_fallback(root, root, root), None);
-    // The default runtime or a newer one is what the first launch already used.
+    assert_eq!(repo_node_image(root, root, root), None);
+    // The default runtime is what the launch uses anyway.
     write(root, ".nvmrc", "22\n");
-    assert_eq!(repo_node_fallback(root, root, root), None);
+    assert_eq!(repo_node_image(root, root, root), None);
+    // A newer pin runs on its own slim image, which still gets the native toolchain when needed.
+    write(root, ".nvmrc", "24.1\n");
+    assert_eq!(
+        repo_node_image(root, root, root).as_deref(),
+        Some("node:24-slim")
+    );
+    assert!(slim_image("node:24-slim") && !slim_image("node:16"));
     // Older than the launch shim supports.
     write(root, ".nvmrc", "6\n");
-    assert_eq!(repo_node_fallback(root, root, root), None);
+    assert_eq!(repo_node_image(root, root, root), None);
     // A floating alias pins nothing.
     write(root, ".nvmrc", "lts/*\n");
-    assert_eq!(repo_node_fallback(root, root, root), None);
+    assert_eq!(repo_node_image(root, root, root), None);
+}
+
+#[test]
+fn tool_versions_name_node_by_either_plugin_name() {
+    assert_eq!(
+        tool_versions_node("nodejs 20.11.0\n").as_deref(),
+        Some("20.11.0")
+    );
+    assert_eq!(
+        tool_versions_node("# pinned\nnode lts/iron\n").as_deref(),
+        Some("lts/iron")
+    );
+    assert_eq!(tool_versions_node("python 3.12\n"), None);
+    assert_eq!(tool_versions_node("nodejs\n"), None);
 }
 
 #[test]
@@ -4413,6 +4451,40 @@ fn the_listening_probe_reports_the_port_answering() {
     assert!(!out.status.success() || std::path::Path::new("/proc/net/tcp").exists());
 }
 
+/// One probe covers a window of the boot: an app that starts listening while it waits is found by
+/// that same probe, rather than by a new `docker exec` a second later.
+#[test]
+fn the_listening_probe_keeps_trying_for_its_window() {
+    let _serial = local_listeners();
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let script = listening_probe_excluding_candidates(port, &[], &[], 5_000);
+    let probe = Command::new("node")
+        .args(["-e", &script])
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let out = probe.wait_with_output().unwrap();
+    drop(listener);
+    // Where `/proc/net/tcp` lists other loopback listeners the probe may legitimately pick one.
+    if std::path::Path::new("/proc/net/tcp").exists() {
+        return;
+    }
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        port.to_string()
+    );
+}
+
 #[test]
 fn the_listening_probe_never_accepts_an_excluded_wanted_port() {
     let _serial = local_listeners();
@@ -5833,9 +5905,9 @@ fn acquire_http_session_relaunches_rather_than_reuses_a_session_two_findings_sha
     let one = finding("GET /a");
     let two = finding("GET /b");
 
-    let mut http: Vec<(std::path::PathBuf, Result<Session, String>)> = Vec::new();
+    let mut http = super::super::HttpSessions::default();
     let first_index = super::super::acquire_http_session(&mut http, dir.path(), &one);
-    let first_network = http[first_index]
+    let first_network = http.slots[first_index]
         .1
         .as_ref()
         .expect("the first finding's session should launch")
@@ -5847,7 +5919,7 @@ fn acquire_http_session_relaunches_rather_than_reuses_a_session_two_findings_sha
         first_index, second_index,
         "the same app must still key to the same session slot"
     );
-    let second_network = http[second_index]
+    let second_network = http.slots[second_index]
         .1
         .as_ref()
         .expect("the second finding's relaunch should succeed")
@@ -5857,7 +5929,7 @@ fn acquire_http_session_relaunches_rather_than_reuses_a_session_two_findings_sha
         "the second finding must get a freshly relaunched session, not the first one's"
     );
 
-    for (_, session) in &mut http {
+    for (_, session) in &mut http.slots {
         if let Ok(session) = session {
             session.teardown();
         }
@@ -7645,10 +7717,10 @@ fn a_server_that_only_speaks_stdio_is_found_behind_the_bridge_and_its_fix_is_pro
         recipes: Some(store.path().to_path_buf()),
         ..FixOptions::default()
     };
-    let mut http = Vec::new();
+    let mut http = super::super::HttpSessions::default();
     let (outcome, proof) =
         super::super::verify_mcp(&mut http, dir.path(), &finding, &probe, &options);
-    for (_, session) in &mut http {
+    for (_, session) in &mut http.slots {
         if let Ok(session) = session {
             session.teardown();
         }

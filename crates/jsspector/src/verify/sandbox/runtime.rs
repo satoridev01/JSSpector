@@ -1294,7 +1294,7 @@ pub(super) fn build_image(
     .flatten();
     // The full image of a pinned older Node already bundles the compiler toolchain, and the archived
     // Debian release under it can no longer `apt-get` one.
-    let native_build = node_image.is_none() && needs_native_toolchain(install_root);
+    let native_build = slim_image(&image) && needs_native_toolchain(install_root);
     let bun_spec = declared_bun_spec(app_root).or_else(|| {
         (install_root != app_root)
             .then(|| declared_bun_spec(install_root))
@@ -2084,25 +2084,35 @@ pub(super) fn declared_engine_major(root: &std::path::Path) -> Option<u32> {
         })
 }
 
-/// The image to retry a failed launch on: the Node the repository itself pins (see
-/// [`pinned_node_major`]) when it is older than the one the default launch used and no older than
-/// [`MIN_FALLBACK_NODE_MAJOR`]. The full image, not `-slim`: an app pinned to an old runtime typically
-/// compiles a native addon at install, and the full image bundles the toolchain for it.
-pub(super) fn repo_node_fallback(
+/// The Node image the repository itself asks to run on, when that is not the one [`base_image`]
+/// would pick: the major it pins (see [`pinned_node_major`]), no older than
+/// [`MIN_FALLBACK_NODE_MAJOR`]. An app is launched on it first, as its own deployment runs it,
+/// rather than only after the default runtime has failed to install or boot it. An older pin runs
+/// on the full image, not `-slim`: an app pinned to an old runtime typically compiles a native addon
+/// at install, the full image bundles the toolchain for it, and the archived Debian release under an
+/// old `-slim` image can no longer `apt-get` one.
+pub(super) fn repo_node_image(
     root: &std::path::Path,
     app_root: &std::path::Path,
     install_root: &std::path::Path,
 ) -> Option<String> {
-    let used = declared_engine_major(install_root)
-        .filter(|&major| major < 100)
-        .map_or(DEFAULT_NODE_MAJOR, |major| major.max(DEFAULT_NODE_MAJOR));
-    let pinned = pinned_node_major(root, &[app_root, install_root])?;
-    (MIN_FALLBACK_NODE_MAJOR..used)
-        .contains(&pinned)
-        .then(|| format!("node:{pinned}"))
+    let pinned = pinned_node_major(root, &[app_root, install_root])
+        .filter(|major| (MIN_FALLBACK_NODE_MAJOR..100).contains(major))?;
+    let image = match pinned.cmp(&DEFAULT_NODE_MAJOR) {
+        std::cmp::Ordering::Less => format!("node:{pinned}"),
+        std::cmp::Ordering::Equal => BASE_IMAGE.to_owned(),
+        std::cmp::Ordering::Greater => format!("node:{pinned}-slim"),
+    };
+    (image != base_image(install_root)).then_some(image)
 }
 
-/// The Node major a repository pins for its runtime: a version file (`.nvmrc`, `.node-version`) in a
+/// Whether `image` is a `-slim` Node image, which omits the C/C++ toolchain a native addon needs.
+pub(super) fn slim_image(image: &str) -> bool {
+    image.ends_with("-slim")
+}
+
+/// The Node major a repository pins for its runtime: a version file (`.nvmrc`, `.node-version`, the
+/// `nodejs` line of `.tool-versions`) or a Volta pin (`"volta": {"node": ..}` in `package.json`) in a
 /// launch directory or any ancestor up to `root`, else the `FROM node:<tag>` of the launch
 /// directory's own `Dockerfile` (the last such stage, the one that runs the app). `engines.node` is
 /// deliberately not used: it states the oldest supported version, not the one the app runs on.
@@ -2117,6 +2127,25 @@ pub(super) fn pinned_node_major(root: &std::path::Path, dirs: &[&std::path::Path
                 {
                     return Some(major);
                 }
+            }
+            if let Some(major) = std::fs::read_to_string(at.join(".tool-versions"))
+                .ok()
+                .and_then(|text| tool_versions_node(&text))
+                .and_then(|version| node_version_major(&version))
+            {
+                return Some(major);
+            }
+            if let Some(major) = std::fs::read_to_string(at.join("package.json"))
+                .ok()
+                .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+                .and_then(|json| {
+                    json.get("volta")?
+                        .get("node")?
+                        .as_str()
+                        .and_then(node_version_major)
+                })
+            {
+                return Some(major);
             }
             current = at.parent();
         }
@@ -2137,6 +2166,16 @@ pub(super) fn pinned_node_major(root: &std::path::Path, dirs: &[&std::path::Path
                     .flatten()
             })
             .next_back()
+    })
+}
+
+/// The Node version an asdf/mise `.tool-versions` file selects: the first version on its `nodejs`
+/// (or `node`) line, the one the tool falls back to first.
+pub(super) fn tool_versions_node(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.split('#').next()?.trim();
+        let mut words = line.split_whitespace();
+        matches!(words.next()?, "nodejs" | "node").then(|| words.next().map(str::to_owned))?
     })
 }
 
@@ -2484,12 +2523,38 @@ pub(super) fn build_from_dockerfile(
             .map_err(|error| format!("tagging the cached app image: {error}"));
     }
     let build_tag = cache_tag.as_deref().unwrap_or(tag);
-    let output = Command::new("docker")
-        .args(docker_args(&[
-            "build", "-t", build_tag, "-f", path, context,
-        ]))
-        .output()
-        .map_err(|e| format!("could not run `docker build`: {e}"))?;
+    let mut command = Command::new("docker");
+    command.args(docker_args(&[
+        "build", "-t", build_tag, "-f", path, context,
+    ]));
+    let started = std::time::Instant::now();
+    super::super::emit_verify_progress("image_build_started", None, None);
+    let built = run_within(command, crate::verify::startup::remaining());
+    let status = match &built {
+        Ok(output) if output.status.success() => "built",
+        Ok(_) => "failed",
+        Err(BuildStop::TimedOut(_)) => "timed_out",
+        Err(BuildStop::NotRun(_)) => "failed",
+    };
+    super::super::emit_verify_progress_timed(
+        "image_build_finished",
+        None,
+        Some(status),
+        Some(started.elapsed()),
+    );
+    let output = match built {
+        Ok(output) => output,
+        Err(BuildStop::NotRun(error)) => {
+            return Err(format!("could not run `docker build`: {error}"));
+        }
+        Err(BuildStop::TimedOut(log)) => {
+            return Err(crate::verify::startup::exhausted_error(&format!(
+                "building the app image had not finished after {}s:\n{}",
+                started.elapsed().as_secs(),
+                tail(&log, 20)
+            )));
+        }
+    };
     if !output.status.success() {
         let log = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
@@ -2502,6 +2567,93 @@ pub(super) fn build_from_dockerfile(
             .map_err(|error| format!("tagging the newly cached app image: {error}"))?;
     }
     Ok(())
+}
+
+/// Why a bounded command produced no output: it could not be started, or it was stopped at its
+/// deadline (with what it had written to stderr by then).
+pub(super) enum BuildStop {
+    NotRun(String),
+    TimedOut(String),
+}
+
+/// Runs `command` to completion, or until `limit` passes, when one is given: then its whole process
+/// group is killed (`docker build` hands the build to a plugin process; killing the client alone
+/// would leave that running) and what it wrote to stderr is returned.
+pub(super) fn run_within(
+    mut command: Command,
+    limit: Option<std::time::Duration>,
+) -> Result<Output, BuildStop> {
+    use std::io::Read;
+    let Some(limit) = limit else {
+        return command
+            .output()
+            .map_err(|error| BuildStop::NotRun(error.to_string()));
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|error| BuildStop::NotRun(error.to_string()))?;
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(stream) = stdout.as_mut() {
+            let _ = stream.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let err = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(stream) = stderr.as_mut() {
+            let _ = stream.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if std::time::Instant::now() >= deadline => break None,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Err(error) => {
+                kill_group(&mut child);
+                return Err(BuildStop::NotRun(error.to_string()));
+            }
+        }
+    };
+    let Some(status) = status else {
+        kill_group(&mut child);
+        let _ = out.join();
+        let log = err.join().unwrap_or_default();
+        return Err(BuildStop::TimedOut(
+            String::from_utf8_lossy(&log).into_owned(),
+        ));
+    };
+    Ok(Output {
+        status,
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default(),
+    })
+}
+
+fn kill_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub(super) fn reusable_image_tag(
@@ -4007,15 +4159,20 @@ pub(super) fn env_var_names(src: &str) -> Vec<String> {
 /// candidate is probed with a plain `GET /`; the one that answers as a real HTTP server is chosen,
 /// skipping a WebSocket-only endpoint (standalone `ws` answers a non-upgrade request with
 /// `426 Upgrade Required`). The lowest such port wins when more than one serves HTTP.
+///
+/// The script keeps trying every 250ms for `window_ms` before it gives up, so one `docker exec`
+/// (and one Node start inside the container) covers several seconds of a boot rather than one
+/// attempt; a window of 0 tries once.
 #[cfg(test)]
 pub(super) fn listening_probe_excluding(wanted: u16, excluded: &[u16]) -> String {
-    listening_probe_excluding_candidates(wanted, excluded, &[])
+    listening_probe_excluding_candidates(wanted, excluded, &[], 0)
 }
 
 pub(super) fn listening_probe_excluding_candidates(
     wanted: u16,
     excluded: &[u16],
     candidates: &[u16],
+    window_ms: u64,
 ) -> String {
     let excluded = excluded
         .iter()
@@ -4028,16 +4185,8 @@ pub(super) fn listening_probe_excluding_candidates(
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "const fs=require('fs'),net=require('net');const ports=new Set([{candidates}]);\
-         const excluded=new Set([{excluded}]);\
-         for(const f of ['/proc/net/tcp','/proc/net/tcp6']){{let t='';try{{t=fs.readFileSync(f,'utf8')}}catch(e){{}}\
-         for(const l of t.split('\\n').slice(1)){{const c=l.trim().split(/\\s+/);\
-         const [a,p]=(c[1]||'').split(':');\
-         const port=parseInt(p,16);\
-         if(c[3]==='0A'&&p&&!excluded.has(port)&&(/^0+$/.test(a)||a==='0100007F'||a==='00000000000000000000000001000000'))ports.add(port)}}}}\
-         const list=[...ports];const hosts=['127.0.0.1','::1'];\
-         const direct=!excluded.has({wanted})&&(ports.has({wanted})||!list.length);\
-         const single=direct?{wanted}:(list.length===1?list[0]:0);\
+        "const fs=require('fs'),net=require('net');const hosts=['127.0.0.1','::1'];\
+         const excluded=new Set([{excluded}]);const until=Date.now()+{window_ms};\
          function tcpOk(port,cb){{let hi=0;(function go(){{if(hi>=hosts.length)return cb(false);\
          net.connect({{port,host:hosts[hi++]}}).on('connect',function(){{this.destroy();cb(true)}}).on('error',()=>go());}})();}}\
          function httpOk(port,cb){{let hi=0;(function go(){{if(hi>=hosts.length)return cb(false);\
@@ -4048,11 +4197,21 @@ pub(super) fn listening_probe_excluding_candidates(
          s.on('data',(d)=>{{buf+=d;const m=/^HTTP\\/\\d\\.\\d (\\d{{3}})/.exec(buf.split('\\r\\n')[0]);\
          if(m)fin(m[1]!=='426'&&!/MongoDB|native driver port/i.test(buf))}});\
          s.on('timeout',()=>fin(false));s.on('error',()=>fin(false));s.on('close',()=>fin(false));}})();}}\
-         if(single){{const ready=direct?tcpOk:httpOk;ready(single,ok=>{{\
-         if(ok){{console.log(single);process.exit(0)}}process.exit(1)}})}}\
+         function found(port){{console.log(port);process.exit(0)}}\
+         function attempt(fail){{const ports=new Set([{candidates}]);\
+         for(const f of ['/proc/net/tcp','/proc/net/tcp6']){{let t='';try{{t=fs.readFileSync(f,'utf8')}}catch(e){{}}\
+         for(const l of t.split('\\n').slice(1)){{const c=l.trim().split(/\\s+/);\
+         const [a,p]=(c[1]||'').split(':');\
+         const port=parseInt(p,16);\
+         if(c[3]==='0A'&&p&&!excluded.has(port)&&(/^0+$/.test(a)||a==='0100007F'||a==='00000000000000000000000001000000'))ports.add(port)}}}}\
+         const list=[...ports];\
+         const direct=!excluded.has({wanted})&&(ports.has({wanted})||!list.length);\
+         const single=direct?{wanted}:(list.length===1?list[0]:0);\
+         if(single){{const ready=direct?tcpOk:httpOk;ready(single,ok=>ok?found(single):fail())}}\
          else{{const cands=list.slice().sort((a,b)=>a-b);let i=0;\
-         (function next(){{if(i>=cands.length)process.exit(1);const port=cands[i++];\
-         httpOk(port,ok=>{{if(ok){{console.log(port);process.exit(0)}}next()}});}})();}}"
+         (function next(){{if(i>=cands.length)return fail();const port=cands[i++];\
+         httpOk(port,ok=>ok?found(port):next());}})();}}}}\
+         (function again(){{attempt(()=>{{if(Date.now()>=until)process.exit(1);setTimeout(again,250)}})}})();"
     )
 }
 
@@ -5890,6 +6049,48 @@ pub fn session_key(
     } else {
         entry_file.to_path_buf()
     }
+}
+
+/// Whether a launch failed only by running out of time (the app never listened, or its startup
+/// budget ran out), rather than by an error the app or its build reported.
+pub fn launch_timed_out(error: &str) -> bool {
+    error.starts_with("the app did not listen within")
+        || error.starts_with("the app did not start within its")
+}
+
+/// Everything one launch of the app at `app_path` is made of besides the checkout itself: the
+/// command it starts with, and the deployment values and optional modules the finding's own sources
+/// (`gating_sources`, `entry_file`) add to it. Two findings with the same identity get the very same
+/// container, so a launch that failed for one fails for the other and need not be tried again.
+/// The credential and configuration fillers are random per launch; only their names are part of it.
+pub fn launch_identity(
+    root: &std::path::Path,
+    app_path: &std::path::Path,
+    entry_file: Option<&std::path::Path>,
+    gating_sources: &[String],
+    launch: Option<&str>,
+) -> String {
+    let app_root = root.join(app_path);
+    let entry_rel = entry_file.and_then(|file| file.strip_prefix(app_path).ok());
+    let command = launch
+        .map(str::to_owned)
+        .or_else(|| start_command(&app_root, entry_rel))
+        .unwrap_or_default();
+    let mut names: Vec<String> = credential_env(gating_sources)
+        .into_iter()
+        .chain(config_source_env(gating_sources))
+        .map(|variable| variable.name)
+        .collect();
+    names.sort();
+    names.dedup();
+    let guarded = guarded_modules(root, entry_file, gating_sources);
+    serde_json::json!({
+        "app": app_path.to_string_lossy(),
+        "command": command,
+        "env": names,
+        "guarded": guarded,
+    })
+    .to_string()
 }
 
 /// The image working directory for an app directory relative to the repo: `/app` for the repo
@@ -8295,13 +8496,13 @@ pub(super) fn local_browser_executable() -> Option<std::path::PathBuf> {
         ));
         candidates
     };
+    // A desktop Chrome can hang on `--version` (an update or profile lock in progress) instead of
+    // answering; a browser that does not answer within seconds is not one to drive.
     candidates.into_iter().find(|candidate| {
-        Command::new(candidate)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+        let mut command = Command::new(candidate);
+        command.arg("--version");
+        run_within(command, Some(std::time::Duration::from_secs(10)))
+            .is_ok_and(|output| output.status.success())
     })
 }
 

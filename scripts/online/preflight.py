@@ -382,7 +382,12 @@ def check_satori(needs: Needs, runner: Runner, credentials: Path) -> Check:
         return Check("Satori", SKIP, "not needed: this pass neither reads nor writes Satori")
     cli = shutil.which(needs.satori_cli)
     if cli is None:
-        return Check("Satori", FAIL, f"{needs.satori_cli} is not installed", "pipx install satori-cli")
+        return Check(
+            "Satori",
+            FAIL,
+            f"{needs.satori_cli} is not installed",
+            "install satori-ci>=2.0.6 from PyPI and alias its satori executable as satori-v2",
+        )
     if profile != "default":
         try:
             text = credentials.read_text(encoding="utf-8")
@@ -397,6 +402,16 @@ def check_satori(needs: Needs, runner: Runner, credentials: Path) -> Check:
                 f"add `{profile}:` with its `token:` to {credentials}, or pass --satori-profile",
             )
     environment = {**os.environ, "SATORI_PROFILE": profile}
+    import_fix = runner(
+        [cli, "issue", "import-fix", "--help"], timeout=15, env=environment
+    )
+    if import_fix.returncode:
+        return Check(
+            "Satori",
+            FAIL,
+            f"{needs.satori_cli} does not support issue import-fix",
+            "upgrade satori-ci to 2.0.6 or newer from PyPI and alias satori as satori-v2",
+        )
     whoami = runner([cli, "whoami"], timeout=45, env=environment)
     name = re.search(r"^Name:\s*(.+)$", whoami.stdout, re.MULTILINE)
     if whoami.returncode or name is None:

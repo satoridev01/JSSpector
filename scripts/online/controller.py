@@ -4774,10 +4774,9 @@ def synchronize(
     if not existing:
         with tempfile.TemporaryDirectory(prefix="jsspector-verified-sync-") as temporary:
             stage = Path(temporary)
-            # Satori keys structured-output parsing to the command that produced the bytes. Replay
-            # the already-proven report through a tiny command named ``jsspector`` rather than
-            # ``cat`` directly, so it is ingested exactly like ``jsspector scan --format json``
-            # without re-running or weakening verification.
+            # Replay the already-proven report through a tiny executable. Satori reads
+            # ``tool.name`` from report.json, so the command name has no parser role.
+            # This avoids re-running or weakening verification.
             replay = stage / "jsspector"
             replay.write_text(
                 "#!/bin/sh\n"

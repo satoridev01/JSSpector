@@ -16,13 +16,13 @@ install:
     - service redis-server stop >/dev/null 2>&1 || true
     - curl -fsSL https://www.mongodb.org/static/pgp/server-8.0.asc | gpg --batch --yes --dearmor -o /usr/share/keyrings/mongodb-server-8.0.gpg && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg] https://repo.mongodb.org/apt/debian bookworm/mongodb-org/8.0 main" > /etc/apt/sources.list.d/mongodb-org-8.0.list && apt-get update -qq && apt-get install -y -qq mongodb-org-server mongodb-mongosh
     - curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal
-    - python3 -m venv /opt/satori-cli && /opt/satori-cli/bin/pip install --quiet git+https://github.com/satorici/cli-v2@aca8315bdf74f489fee3895bb3c1bb53502455fb
+    - python3 -m venv /opt/satori-ci && /opt/satori-ci/bin/pip install --quiet 'satori-ci==2.0.6' && ln -s /opt/satori-ci/bin/satori /opt/satori-ci/bin/satori-v2
 
 corpus:
   assertReturnCode: 0
   run:
     - |
-      export PATH="/opt/satori-cli/bin:$HOME/.cargo/bin:$PATH"
+      export PATH="/opt/satori-ci/bin:$HOME/.cargo/bin:$PATH"
       export JSSPECTOR_BINARY="$PWD/target/release/jsspector"
       export JSSPECTOR_ROOT="$PWD"
       export CORPUS="${{CORPUS}}"

@@ -252,7 +252,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertNotEqual(first, changed)
 
-    def test_sync_replays_verified_only_output_as_jsspector_for_its_repository(self) -> None:
+    def test_sync_replays_named_spector_report_for_its_repository(self) -> None:
         verified = {
             "fingerprint": "verified",
             "exploitation": {"outcome": "verified", "how": "proof"},
@@ -335,7 +335,6 @@ class ControllerTests(unittest.TestCase):
                 playbook = (stage / ".satori.yml").read_text(encoding="utf-8")
                 report = json.loads((stage / "report.json").read_text(encoding="utf-8"))
                 replay = stage / "jsspector"
-                self.assertIn("jsspector", playbook)
                 self.assertIn("--format json", playbook)
                 self.assertTrue(os.access(replay, os.X_OK))
                 # The verified finding, rated with its CVSS 4.0 vector on the way out.

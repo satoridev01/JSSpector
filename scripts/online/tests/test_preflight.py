@@ -26,6 +26,7 @@ class FakeRunner:
             "docker": completed("29.2.1\n"),
             "claude": completed(json.dumps({"is_error": False, "result": "OK"})),
             "whoami": completed("Profile: scanner\nName: scanner-bot\n"),
+            "import-fix": completed("Usage: satori-v2 issue import-fix [OPTIONS] REPORT\n"),
             # A new account: satori-v2 answers this text instead of JSON.
             "issues": completed("No issues found\n"),
             "advisories": completed('{\n  "total": 0,\n  "items": []\n}\n'),
@@ -49,6 +50,8 @@ class FakeRunner:
         if program == "git":
             return self.answers["git --version" if command[1:] == ["--version"] else command[3]]
         if program.startswith("satori"):
+            if command[1:] == ["issue", "import-fix", "--help"]:
+                return self.answers["import-fix"]
             if "local" in command:
                 return self.answers["local"]
             if command[-1] == "delete":
@@ -165,6 +168,13 @@ class PreflightTests(unittest.TestCase):
         report = self.probe(runner=FakeRunner(whoami=completed("", 1, "Unauthorized")))
         self.assertFalse(report.ready)
         self.assertIn("not authenticated: Unauthorized", self.check(report, "Satori").detail)
+
+    def test_old_satori_cli_without_import_fix_blocks_online_sync(self) -> None:
+        runner = FakeRunner(**{"import-fix": completed("", 2, "No such command")})
+        report = self.probe(runner=runner)
+        self.assertFalse(report.ready)
+        self.assertIn("does not support issue import-fix", self.check(report, "Satori").detail)
+        self.assertFalse(any("whoami" in call for call in runner.calls))
 
     def test_satori_write_is_proven_by_creating_and_deleting_a_probe_report(self) -> None:
         runner = FakeRunner()

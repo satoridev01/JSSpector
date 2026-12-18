@@ -278,7 +278,7 @@ class ControllerTests(unittest.TestCase):
                 ),
             ),
             report={
-                "tool": {"name": "jsspector", "version": "1.1.4"},
+                "tool": {"name": "jsspector", "version": "1.1.5"},
                 "findings": [verified, unverified],
             },
             findings=(verified,),
@@ -340,7 +340,7 @@ class ControllerTests(unittest.TestCase):
                 self.assertTrue(os.access(replay, os.X_OK))
                 # The verified finding, rated with its CVSS 4.0 vector on the way out.
                 self.assertEqual(
-                    report["tool"], {"name": "jsspector", "version": "1.1.4"}
+                    report["tool"], {"name": "jsspector", "version": "1.1.5"}
                 )
                 self.assertEqual(report["findings"], [controller.rated_finding(verified)])
                 self.assertIn("cvss", report["findings"][0])

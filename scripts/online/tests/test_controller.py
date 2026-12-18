@@ -277,7 +277,10 @@ class ControllerTests(unittest.TestCase):
                     "GitHub owner social account",
                 ),
             ),
-            report={"findings": [verified, unverified]},
+            report={
+                "tool": {"name": "jsspector", "version": "1.1.4"},
+                "findings": [verified, unverified],
+            },
             findings=(verified,),
         )
         state = {"schema_version": 1, "processed": {}, "synced": {}}
@@ -336,6 +339,9 @@ class ControllerTests(unittest.TestCase):
                 self.assertIn("--format json", playbook)
                 self.assertTrue(os.access(replay, os.X_OK))
                 # The verified finding, rated with its CVSS 4.0 vector on the way out.
+                self.assertEqual(
+                    report["tool"], {"name": "jsspector", "version": "1.1.4"}
+                )
                 self.assertEqual(report["findings"], [controller.rated_finding(verified)])
                 self.assertIn("cvss", report["findings"][0])
                 self.assertEqual(report["security_advisories"], "disabled")

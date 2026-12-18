@@ -519,6 +519,7 @@ struct ExplainArgs {
 /// The `scan` report.
 #[derive(Serialize)]
 struct ScanOutput<'a> {
+    tool: ToolInfo,
     root: String,
     /// The git checkout the scan ran on, so the report's fix diffs can be applied to the right
     /// repository and commit; absent outside a git checkout.
@@ -538,6 +539,22 @@ struct ScanOutput<'a> {
     truncated: &'a [String],
 }
 
+/// Stable analyzer identity used by Satori to fingerprint every reported finding.
+#[derive(Serialize)]
+struct ToolInfo {
+    name: &'static str,
+    version: &'static str,
+}
+
+impl Default for ToolInfo {
+    fn default() -> Self {
+        Self {
+            name: "jsspector",
+            version: env!("CARGO_PKG_VERSION"),
+        }
+    }
+}
+
 /// A finding as `scan --json` prints it: a title first, the finding, then the fields issue
 /// trackers read (Satori's `title`, `resource`, `description`, `remediation`).
 #[derive(Serialize)]
@@ -548,7 +565,7 @@ struct ReportedFinding<'a> {
     /// `fingerprint` remains the exact baseline and verification selector.
     identity: String,
     #[serde(flatten)]
-    finding: &'a Finding,
+    finding: Finding,
     resource: String,
     description: String,
     /// The lines the value passes through, entry point to sink, as annotated Markdown code
@@ -574,18 +591,31 @@ impl<'a> ReportedFinding<'a> {
         finding: &'a Finding,
         sources: &mut text::Sources,
         verdict: Option<&'a verify::Verdict>,
+        repository_path: &str,
     ) -> Self {
         let (exploitation, poc) = verdict
             .map(Exploitation::from_verdict)
             .map_or((None, None), |(exploitation, poc)| {
                 (Some(exploitation), poc)
             });
+        let mut reported_finding = finding.clone();
+        let sink_file = reported_finding
+            .sink
+            .file
+            .take()
+            .unwrap_or_else(|| reported_finding.file.clone());
+        reported_finding.sink.file = Some(
+            Path::new(repository_path)
+                .join(sink_file)
+                .to_string_lossy()
+                .into_owned(),
+        );
         Self {
             title: rules::title(finding),
             cwe: format!("CWE-{}", rules::rule(finding.class).cwe),
             identity: jss_core::finding::semantic_identity(finding),
-            finding,
             resource: rules::resource(finding),
+            finding: reported_finding,
             description: rules::description(finding),
             affected: excerpt::affected(finding, sources),
             flow: text::flow(finding, sources),
@@ -818,7 +848,7 @@ mod exploitation_output_tests {
             },
         );
         let mut sources = text::Sources::new(Path::new("."));
-        let reported = ReportedFinding::new(&finding, &mut sources, Some(&verdict));
+        let reported = ReportedFinding::new(&finding, &mut sources, Some(&verdict), "");
         let value = serde_json::to_value(reported).unwrap();
 
         assert_eq!(
@@ -866,9 +896,13 @@ mod exploitation_output_tests {
             },
         );
         let mut sources = text::Sources::new(Path::new("."));
-        let value =
-            serde_json::to_value(ReportedFinding::new(&finding, &mut sources, Some(&verdict)))
-                .unwrap();
+        let value = serde_json::to_value(ReportedFinding::new(
+            &finding,
+            &mut sources,
+            Some(&verdict),
+            "",
+        ))
+        .unwrap();
         let serialized = value["poc"].to_string();
 
         assert!(serialized.contains("opaque"), "{serialized}");
@@ -2776,7 +2810,12 @@ fn scan(args: &ScanArgs) -> ExitCode {
     let written = write_to(args.output.as_deref(), |out, color| match format {
         Format::Json => {
             let verdicts = verdicts_by_fingerprint(&verification);
+            let repository_path = git
+                .as_ref()
+                .map_or("", |info| info.path.as_str())
+                .to_owned();
             let output = ScanOutput {
+                tool: ToolInfo::default(),
                 root: root_label,
                 git,
                 files_scanned: analysis.files_scanned,
@@ -2788,6 +2827,7 @@ fn scan(args: &ScanArgs) -> ExitCode {
                             finding,
                             &mut sources,
                             verdicts.get(finding.fingerprint.as_str()).copied(),
+                            &repository_path,
                         )
                     })
                     .collect(),

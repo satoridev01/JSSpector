@@ -9,7 +9,7 @@
 )]
 
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::{Command, Output};
 
 use serde_json::Value;
@@ -81,6 +81,109 @@ fn classes(report: &Value) -> Vec<String> {
             )
         })
         .collect()
+}
+
+fn assert_spector_report(report: &Value) {
+    assert_eq!(report["tool"]["name"], "jsspector");
+    assert!(
+        report["tool"]["version"]
+            .as_str()
+            .is_some_and(|version| !version.is_empty())
+    );
+    for finding in report["findings"].as_array().unwrap() {
+        let title = finding["title"].as_str().unwrap();
+        assert!(!title.trim().is_empty() && !title.contains(['\n', '\r']));
+        let class = finding["class"].as_str().unwrap();
+        assert!(
+            class.starts_with(|character: char| character.is_ascii_lowercase())
+                && class.split('-').all(|part| !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit()))
+        );
+        assert!(
+            finding["description"]
+                .as_str()
+                .is_some_and(|description| !description.trim().is_empty())
+        );
+        let sink_file = Path::new(finding["sink"]["file"].as_str().unwrap());
+        assert!(sink_file.is_relative());
+        assert!(
+            sink_file
+                .components()
+                .all(|component| matches!(component, Component::Normal(_)))
+        );
+        assert!(
+            finding["sink"]["line"]
+                .as_u64()
+                .is_some_and(|line| line > 0)
+        );
+    }
+}
+
+#[test]
+fn empty_json_scan_is_a_named_spector_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = jsspector(&["scan", ".", "--format", "json"], dir.path());
+    assert!(output.status.success());
+    let report = json(&output);
+    assert_spector_report(&report);
+    assert!(report["findings"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn json_flags_emit_named_findings_with_repository_relative_sinks() {
+    let dir = tempfile::tempdir().unwrap();
+    app(&dir.path().join("app"));
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["add", "app"]);
+    git(&[
+        "-c",
+        "user.name=JSSpector Test",
+        "-c",
+        "user.email=test@example.org",
+        "commit",
+        "-qm",
+        "fixture",
+    ]);
+
+    for args in [
+        &["scan", "app", "--format", "json"][..],
+        &["scan", "app", "--json"][..],
+    ] {
+        let output = jsspector(args, dir.path());
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let report = json(&output);
+        assert_spector_report(&report);
+        assert!(!report["findings"].as_array().unwrap().is_empty());
+        assert!(report["git"]["revision"].as_str().is_some_and(
+            |revision| revision.len() == 40 && revision.chars().all(|c| c.is_ascii_hexdigit())
+        ));
+        for finding in report["findings"].as_array().unwrap() {
+            assert!(
+                finding["sink"]["file"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("app/")
+            );
+        }
+    }
 }
 
 #[test]

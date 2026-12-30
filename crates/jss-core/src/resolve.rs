@@ -26,6 +26,18 @@ pub fn resolve(from: &str, spec: &str, files: &BTreeSet<String>) -> Option<Strin
     candidates(&joined).into_iter().find(|c| files.contains(c))
 }
 
+/// The file that an entry of `imports` names: directly, or under the first condition that a server
+/// meets.
+fn import_target(target: &serde_json::Value) -> Option<&str> {
+    match target {
+        serde_json::Value::String(path) => Some(path),
+        serde_json::Value::Object(conditions) => ["node", "import", "require", "default"]
+            .into_iter()
+            .find_map(|condition| import_target(conditions.get(condition)?)),
+        _ => None,
+    }
+}
+
 /// The packages of a workspace (monorepo): package name -> (directory, entry points), from the
 /// `package.json` files under the scan root (outside `node_modules`).
 #[derive(Debug, Clone, Default)]
@@ -33,7 +45,8 @@ pub struct Workspace {
     packages: BTreeMap<String, (String, Vec<String>)>,
     /// TypeScript configs: directory -> (base directory, `paths` patterns -> targets).
     tsconfigs: BTreeMap<String, TsConfig>,
-    /// `_moduleAliases` from `package.json` (the `module-alias` package): (declaring package
+    /// `_moduleAliases` from `package.json` (the `module-alias` package), and its `imports`
+    /// (`#utils`, `#lib/*`, which Node itself resolves): (declaring package
     /// directory, alias, target root-relative). An alias maps itself and any `alias/sub` subpath
     /// to `target` (and `target/sub`), the way `require('@utils/x')` resolves at runtime.
     aliases: Vec<(String, String, String)>,
@@ -106,6 +119,26 @@ impl Workspace {
                     };
                     aliases.push((dir.clone(), alias.clone(), joined));
                 }
+            }
+            // `"imports": { "#functions": "./src/functions.js", "#lib/*": "./lib/*.js" }`
+            for (alias, target) in json
+                .get("imports")
+                .and_then(|v| v.as_object())
+                .into_iter()
+                .flatten()
+            {
+                let Some(target) = import_target(target) else {
+                    continue;
+                };
+                let target = target.split('*').next().unwrap_or(target);
+                let target = target.trim_start_matches("./").trim_end_matches('/');
+                let joined = if dir.is_empty() {
+                    target.to_owned()
+                } else {
+                    format!("{dir}/{target}")
+                };
+                let alias = alias.trim_end_matches('*').trim_end_matches('/');
+                aliases.push((dir.clone(), alias.to_owned(), joined));
             }
             let Some(name) = json.get("name").and_then(|n| n.as_str()) else {
                 continue;

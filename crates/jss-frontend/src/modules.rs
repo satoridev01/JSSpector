@@ -67,44 +67,49 @@ fn bindings_of(file: &str, source: &str) -> Vec<ModuleBinding> {
         if parsed.fatal_error || !parsed.diagnostics.is_empty() {
             continue;
         }
-        let mut bindings = Vec::new();
-        for statement in &parsed.program.body {
-            match statement {
-                Statement::VariableDeclaration(declaration) => {
-                    required(declaration, &mut bindings);
-                }
-                _ => {
-                    if let Some(ModuleDeclaration::ImportDeclaration(import)) =
-                        statement.as_module_declaration()
-                        && let Some(written) = import.source.value.as_str()
-                    {
-                        let module = specifier(written);
-                        for item in import.specifiers.iter().flatten() {
-                            let (local, export) = match item {
-                                ImportDeclarationSpecifier::ImportSpecifier(named) => (
-                                    named.local.name.as_str(),
-                                    Some(named.imported.name().as_str().to_owned()),
-                                ),
-                                ImportDeclarationSpecifier::ImportDefaultSpecifier(default) => {
-                                    (default.local.name.as_str(), None)
-                                }
-                                ImportDeclarationSpecifier::ImportNamespaceSpecifier(all) => {
-                                    (all.local.name.as_str(), None)
-                                }
-                            };
-                            bindings.push(ModuleBinding {
-                                local: local.to_owned(),
-                                module: module.clone(),
-                                export,
-                            });
-                        }
+        return of_statements(&parsed.program.body);
+    }
+    Vec::new()
+}
+
+/// The top-level module bindings of a parsed program.
+pub(crate) fn of_statements(statements: &[Statement<'_>]) -> Vec<ModuleBinding> {
+    let mut bindings = Vec::new();
+    for statement in statements {
+        match statement {
+            Statement::VariableDeclaration(declaration) => {
+                required(declaration, &mut bindings);
+            }
+            _ => {
+                if let Some(ModuleDeclaration::ImportDeclaration(import)) =
+                    statement.as_module_declaration()
+                    && let Some(written) = import.source.value.as_str()
+                {
+                    let module = specifier(written);
+                    for item in import.specifiers.iter().flatten() {
+                        let (local, export) = match item {
+                            ImportDeclarationSpecifier::ImportSpecifier(named) => (
+                                named.local.name.as_str(),
+                                Some(named.imported.name().as_str().to_owned()),
+                            ),
+                            ImportDeclarationSpecifier::ImportDefaultSpecifier(default) => {
+                                (default.local.name.as_str(), None)
+                            }
+                            ImportDeclarationSpecifier::ImportNamespaceSpecifier(all) => {
+                                (all.local.name.as_str(), None)
+                            }
+                        };
+                        bindings.push(ModuleBinding {
+                            local: local.to_owned(),
+                            module: module.clone(),
+                            export,
+                        });
                     }
                 }
             }
         }
-        return bindings;
     }
-    Vec::new()
+    bindings
 }
 
 fn specifier(written: &str) -> String {

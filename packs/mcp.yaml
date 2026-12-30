@@ -19,8 +19,47 @@ client_sources:
   # FastMCP: server.addTool({ name, parameters, execute: async (args) => ... })
   - {methods: [addTool, addPrompt, addResource, addResourceTemplate], object_contains: [server, mcp],
      shape: object-of-functions, params: first, kind: mcp}
+  # A registry or a helper of the project's own, where the repository has such a server:
+  # `registry.registerTool(name, options, handler)`, `registerTool(server, name, options, handler)`.
+  - {methods: [registerTool, registerAppTool, registerMcpTool, addMcpTool], shape: last-callback,
+     params: first, kind: mcp, serving: true}
+# The repository has a server when it registers something on one, or makes one of these.
+servers:
+  - {kind: mcp, new: [McpServer, MCPServer, FastMCP]}
+# Tools kept as objects, to be registered in a loop or looked up by a low-level server's handler:
+# `{ name, description, inputSchema, handler }`, `{ read_file: { inputSchema, handler } }`,
+# `{ definition: { name, inputSchema }, handler }`.
+tool_objects:
+  - schema_keys: [inputSchema]
+    handler_keys: [handler, execute, run, call, callback, cb, invoke, func, fn, handle]
+    not_keys: [url, path, method, route, routes]
+    name_keys: [name, toolName]
+    definition_keys: [definition, tool, toolDefinition, toolDef]
+    context_params: &own [ctx, context, host, server, client, deps, dependencies, session, extra, api,
+                          config, env, app, services, state, runtime, workspace, user]
+    kind: mcp
+    serving: true
+  # The same with a schema key that an agent's tools use too: not where the project calls a model.
+  - schema_keys: [parameters, input_schema, schema, argsSchema, paramsSchema]
+    handler_keys: [handler, execute, run, call, callback, cb, invoke, func, fn, handle]
+    not_keys: [url, path, method, route, routes]
+    name_keys: [name, toolName]
+    definition_keys: [definition, toolDefinition, toolDef]
+    context_params: *own
+    unless_packages: [ai, openai, '@anthropic-ai/sdk', '@anthropic-ai/claude-agent-sdk', '@openai/agents',
+                      '@google/genai', '@google/generative-ai', langchain, '@langchain/core',
+                      '@mastra/core', '@mistralai/mistralai', groq-sdk, ollama, llamaindex, cohere-ai]
+    kind: mcp
+    serving: true
+# `class Run extends MCPTool { name = 'run'; async execute(input) { ... } }` (mcp-framework), and a
+# project's own classes with a tool's schema.
+tool_classes:
+  - {extends: [MCPTool, McpTool], methods: [execute], name_keys: [name], kind: mcp}
+  - {fields: [inputSchema], methods: [execute, run, call, handler, handle, invoke], name_keys: [name, toolName],
+     context_params: *own, kind: mcp, serving: true}
 # Over stdio a server answers the client that launched it: its arguments are what the model chose,
 # reached only through text the model read (as with llm-tool). Served over HTTP, any client can
 # call it.
 local_caps:
-  - {kind: mcp, cap: medium, unless_new: [StreamableHTTPServerTransport, SSEServerTransport]}
+  - {kind: mcp, cap: medium, unless_new: [StreamableHTTPServerTransport, SSEServerTransport,
+     WebStandardStreamableHTTPServerTransport, NodeStreamableHTTPServerTransport]}

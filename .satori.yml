@@ -7,7 +7,7 @@ settings:
   timeout: 43200
   redacted:
     - SATORI_TOKEN
-  example: satori-v2 run . --visibility private -d CORPUS=corpus/regressions/exploitability-targets.txt -d SATORI_ORGANIZATION=13 -d SATORI_TOKEN="$SATORI_TOKEN" --sync --report
+  example: satori run . --visibility private -d CORPUS=corpus/regressions/exploitability-targets.txt -d SATORI_ORGANIZATION=13 -d SATORI_TOKEN="$SATORI_TOKEN" --sync --report
 
 install:
   setShell: true
@@ -16,7 +16,7 @@ install:
     - service redis-server stop >/dev/null 2>&1 || true
     - curl -fsSL https://www.mongodb.org/static/pgp/server-8.0.asc | gpg --batch --yes --dearmor -o /usr/share/keyrings/mongodb-server-8.0.gpg && echo "deb [arch=amd64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg] https://repo.mongodb.org/apt/debian bookworm/mongodb-org/8.0 main" > /etc/apt/sources.list.d/mongodb-org-8.0.list && apt-get update -qq && apt-get install -y -qq mongodb-org-server mongodb-mongosh
     - curl --proto '=https' --tlsv1.2 -fsS https://sh.rustup.rs | sh -s -- -y --profile minimal
-    - python3 -m venv /opt/satori-ci && /opt/satori-ci/bin/pip install --quiet 'satori-ci==2.0.6' && ln -s /opt/satori-ci/bin/satori /opt/satori-ci/bin/satori-v2
+    - python3 -m venv /opt/satori-ci && /opt/satori-ci/bin/pip install --quiet 'satori-ci==2.0.6'
 
 corpus:
   assertReturnCode: 0
@@ -28,7 +28,7 @@ corpus:
       export CORPUS="${{CORPUS}}"
       export SATORI_ORGANIZATION="${{SATORI_ORGANIZATION}}"
       export SATORI_TOKEN="${{SATORI_TOKEN}}"
-      satori-v2 config token "${{SATORI_TOKEN}}" >/dev/null
+      satori config token "${{SATORI_TOKEN}}" >/dev/null
       export JSS_VERIFY_RUNTIME=local
       export JSS_VERIFY_DEBUG="${JSS_VERIFY_DEBUG:-1}"
       # Build from the uploaded checkout in the non-cached execution phase. Building in `install`

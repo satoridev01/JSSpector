@@ -53,3 +53,8 @@ sinks:
   # and EJS writes their text into the compiled template's code.
   - {methods: [res.render, response.render], requires: [ejs], class: template-injection,
      severity: critical, args: ["whole:1"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  # The same with Handlebars: `layout` among the locals is the path of a file that the engine reads
+  # and puts around the page, from the folder of the views or from anywhere else.
+  - {methods: [res.render, response.render], requires: [hbs, express-handlebars, express-hbs],
+     class: path-traversal, severity: high, args: ["field:1"], option_keys: [layout],
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}

@@ -226,13 +226,7 @@ pub fn write(
                 f.fingerprint,
                 st.reset
             )?;
-            writeln!(
-                out,
-                "          Data from `{}` ({}) {}.",
-                f.source.expr,
-                f.source.kind,
-                rules::describe(f.class)
-            )?;
+            writeln!(out, "          {}.", rules::flow_summary(f))?;
             let via = f
                 .entry
                 .as_deref()

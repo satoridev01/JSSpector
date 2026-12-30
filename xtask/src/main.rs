@@ -145,7 +145,7 @@ enum Task {
         #[arg(long, default_value_t = 1200, requires = "no_repair")]
         fix_timeout: u64,
         /// Model used for fix generation during an end-to-end audit.
-        #[arg(long, default_value = "claude-sonnet-5-5", requires = "no_repair")]
+        #[arg(long, default_value = "claude-sonnet-5-6", requires = "no_repair")]
         fix_model: String,
         /// Record exact replay examples in a private store while staging anonymous public recipes.
         #[arg(long, requires = "no_repair")]
@@ -153,10 +153,10 @@ enum Task {
         /// Directory for anonymous fix and exploit recipe stages.
         #[arg(long, requires = "no_repair")]
         stage_recipes: Option<std::path::PathBuf>,
-        /// Run the same single-Opus adversarial review used by online publication.
+        /// Run the same adversarial review used by online publication.
         #[arg(long, requires_all = ["no_repair", "stage_recipes"])]
         peer_review: bool,
-        /// Opus peer-review budget per finding in seconds.
+        /// Peer-review budget per finding in seconds.
         #[arg(long, default_value_t = 600, requires = "peer_review")]
         peer_review_timeout: u64,
         /// Update existing Satori findings with peer-approved proven fixes.
@@ -189,7 +189,7 @@ enum Task {
         #[arg(long, default_value_t = 3)]
         repair_attempts: usize,
         /// Model used for generic scanner repairs.
-        #[arg(long, default_value = "claude-sonnet-5-5", hide = true)]
+        #[arg(long, default_value = "claude-sonnet-5-6", hide = true)]
         repair_model: String,
         /// Effort used for generic scanner repairs.
         #[arg(long, default_value = "high", hide = true)]

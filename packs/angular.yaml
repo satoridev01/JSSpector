@@ -1,0 +1,43 @@
+# Angular in the browser: the address of a route as input, and the values that a component takes from
+# Angular's own protection.
+name: angular
+modules:
+  '@angular/router': angular-router
+# Of the `ActivatedRoute` that a class was given, whatever its field is called. The router has decoded
+# them all.
+member_sources:
+  - {object: '*.snapshot', property: queryParams, kind: dom, part: query, needs: angular-router}
+  - {object: '*.snapshot', property: queryParamMap, kind: dom, part: query, needs: angular-router}
+  - {object: '*.snapshot', property: params, kind: dom, part: params, needs: angular-router}
+  - {object: '*.snapshot', property: paramMap, kind: dom, part: params, needs: angular-router}
+  - {object: '*.snapshot', property: fragment, kind: dom, needs: angular-router}
+  - {object: '*route', property: queryParams, kind: dom, part: query, needs: angular-router}
+  - {object: '*route', property: queryParamMap, kind: dom, part: query, needs: angular-router}
+  - {object: '*route', property: params, kind: dom, part: params, needs: angular-router}
+  - {object: '*route', property: paramMap, kind: dom, part: params, needs: angular-router}
+  - {object: '*route', property: fragment, kind: dom, needs: angular-router}
+sinks:
+  - {methods: [bypassSecurityTrustHtml], class: xss, severity: high, args: ["any:0"]}
+  - {methods: [bypassSecurityTrustUrl, bypassSecurityTrustResourceUrl], class: xss, severity: medium, args: ["url:0"]}
+# A value that is trusted does nothing until a template shows it, so these sinks count only there.
+# (`bypassSecurityTrustScript` is none of them: a template has no place for a script.)
+components:
+  component: Component
+  pipe: Pipe
+  trusts_html: [bypassSecurityTrustHtml]
+  trusts_url: [bypassSecurityTrustUrl, bypassSecurityTrustResourceUrl]
+  html_bindings: [innerHTML, outerHTML, srcdoc]
+  router: angular-router
+  # The address of a page is behind a `#`.
+  hash_marks: ['useHash: true', 'withHashLocation(', 'useClass: HashLocationStrategy']
+routes:
+  # `http.get(url).subscribe(...)` sends a request.
+  promise_methods: [subscribe]
+propagation:
+  pass_globals: [firstValueFrom, lastValueFrom, toSignal]
+  store_methods: {next: 0}
+  callbacks:
+    subscribe: {element: [0]}
+  # `source.pipe(map((p) => p.q), filter(Boolean))`: what goes in comes out, or what these make of it.
+  stream_methods: [pipe]
+  stream_maps: [map, switchMap, mergeMap, concatMap, exhaustMap]

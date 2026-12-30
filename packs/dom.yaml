@@ -27,6 +27,8 @@ url_attributes:
   tags: {a: [href], area: [href], base: [href], iframe: [src], frame: [src], embed: [src],
     object: [data], form: [action], button: [formAction], input: [formAction]}
   setters: [setAttribute]
+  # React 19 puts an error in the place of a `javascript:` URL in every element that it makes.
+  jsx_checked_from: [{package: react-dom, major: 19}, {package: react, major: 19}]
 sanitizers:
   # A URL whose scheme was checked (`@braintree/sanitize-url`): not an HTML escaper.
   url_checks: [sanitizeUrl, sanitizeURL, sanitizeHref]

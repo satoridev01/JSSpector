@@ -4,8 +4,10 @@ mod baseline;
 mod config;
 mod excerpt;
 mod explain;
+mod generated_regions;
 mod online_ui;
 mod openapi;
+mod proposals;
 mod report;
 mod rules;
 mod sarif;
@@ -24,7 +26,7 @@ use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use jss_core::{
-    ClassSet, DiscoverError, DiscoverOptions, FileClass, Finding, PackageType, Severity,
+    ClassSet, DiscoverError, DiscoverOptions, FileClass, Finding, PackageType, Severity, VulnClass,
 };
 use jss_frontend::{ParsePool, ScanStatus};
 use serde::Serialize;
@@ -194,6 +196,11 @@ struct ScanArgs {
     /// Record the findings reported now in FILE, to accept them as a baseline.
     #[arg(long, value_name = "FILE")]
     write_baseline: Option<PathBuf>,
+    /// Also check the places that a model proposes in FILE. A proposal is kept only when the analyzer
+    /// finds its file, call, route and input in the code; it then is a finding like any other, with
+    /// `origin` `model`. The report says what became of each one.
+    #[arg(long, value_name = "FILE")]
+    proposals: Option<PathBuf>,
     /// Confirm each reported finding by running the app in a throwaway Docker container and
     /// sending the request it implies (or in this environment with `--local`). `--verify=strict`
     /// fails instead of skipping when the selected runtime is unavailable.
@@ -213,13 +220,26 @@ struct ScanArgs {
     /// with repeated --verify-fingerprint options, their order is the verification priority.
     #[arg(long, requires = "verify")]
     verify_until_first: bool,
+    /// Stop dynamic verification after so many selected findings are reproduced, each with enough
+    /// to be reported; like --verify-until-first, which stops after one.
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "verify",
+        conflicts_with = "verify_until_first"
+    )]
+    verify_proofs: Option<std::num::NonZeroUsize>,
+    /// Begin with no further finding once dynamic verification has taken so many seconds. The
+    /// report is written with what was reproduced by then.
+    #[arg(long, value_name = "SECONDS", requires = "verify")]
+    verify_seconds: Option<u64>,
     /// Do not look for a proven fix for verified findings. By default, each verified finding gets
     /// a `fix`: a minimal change shown to stop the exploit in the same sandbox while a benign
     /// request to the route keeps its behavior.
     #[arg(long, requires = "verify")]
     no_fix: bool,
-    /// Do not ask an LLM (the `claude` CLI) for fix candidates: only replay fixes recorded for the
-    /// same finding on the same file content.
+    /// Do not ask an LLM (the `claude` CLI) for fix candidates: only try the compiled strategies,
+    /// and the fixes recorded for the same finding on the same file content.
     #[arg(long, requires = "verify")]
     no_fix_llm: bool,
     /// LLM fix candidates per verified finding [default: 3].
@@ -237,6 +257,14 @@ struct ScanArgs {
     /// Model for the LLM fix fallback [default: the `claude` CLI's own].
     #[arg(long, value_name = "MODEL", requires = "verify")]
     fix_model: Option<String>,
+    /// Do not run code of the project's tests. By default a fix may not break a test of the
+    /// project that passes without it.
+    #[arg(long, requires = "verify")]
+    no_project_tests: bool,
+    /// Limit in seconds for each run of the project's tests [default: 300]. All runs of a scan
+    /// together get four times as long.
+    #[arg(long, value_name = "SECONDS", requires = "verify")]
+    project_tests_timeout: Option<u64>,
     /// Record what a proven LLM fix taught JSSpector in its private user-data recipe store. Off by
     /// default; the store is never written inside the public JSSpector checkout.
     #[arg(long, requires = "verify")]
@@ -367,6 +395,15 @@ struct OnlineArgs {
     /// memory].
     #[arg(long)]
     parallel_docker: Option<usize>,
+    /// Ask a model once per repository for places that the rules miss. The scanner checks each
+    /// one against the code, and the verifier attacks it like any other: `gaps` where no request
+    /// reaches a finding of the rules or none of them was proven, `all` for every repository
+    /// [default: $SPECTOR_FIND_BY_MODEL, else off].
+    #[arg(long, value_name = "WHEN", value_parser = ["off", "gaps", "all"])]
+    find_by_model: Option<String>,
+    /// Ask it for at most so many repositories of a pass [default: 0, for all].
+    #[arg(long, value_name = "N")]
+    find_by_model_most: Option<usize>,
     /// Whole-host CPU and memory share that auto-sizing and the governor aim for.
     #[arg(long, default_value_t = 0.8, value_parser = parse_utilization)]
     target_utilization: f64,
@@ -433,19 +470,19 @@ struct OnlineArgs {
     /// Additional seconds for orchestrated recovery after ordinary fixing fails.
     #[arg(long, default_value_t = 600)]
     fix_orchestrated_timeout: usize,
-    /// Maximum seconds for the adversarial Opus gate after exploitation and fixing.
+    /// Maximum seconds for the adversarial review after exploitation and fixing.
     #[arg(long, default_value_t = 600)]
     peer_review_timeout: usize,
-    /// Concurrent Opus peer-review coordinators.
+    /// Concurrent peer-review coordinators.
     #[arg(long, default_value_t = 1)]
     parallel_peer_review: usize,
     /// Claude model used by the final adversarial review.
-    #[arg(long, default_value = "claude-opus-5-5")]
+    #[arg(long, default_value = "claude-sonnet-5-6")]
     peer_review_model: String,
     /// Reasoning effort used by the sole adversarial peer reviewer.
     #[arg(long, default_value = "medium", value_parser = ["low", "medium", "high", "xhigh", "max"])]
     peer_review_reasoning: String,
-    /// Disable the final Opus review gate (local diagnostics only).
+    /// Disable the final review gate (local diagnostics only).
     #[arg(long)]
     no_peer_review: bool,
     /// Bound a production run while retaining Satori publication and recipe evolution.
@@ -479,6 +516,10 @@ struct OnlineArgs {
     /// Attempt and prove fixes, but never promote a proven fix into the shared recipe corpus.
     #[arg(long, conflicts_with = "no_evolve")]
     no_learn: bool,
+    /// Keep the exploit and fix recipes that peer-reviewed proofs teach in DIR and use them from the
+    /// next repository on. Nothing is committed, released or pushed, and no source checkout is needed.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["no_evolve", "no_learn"])]
+    learn_locally: Option<PathBuf>,
     /// Print append-only logs instead of the interactive terminal interface.
     #[arg(long)]
     no_tui: bool,
@@ -537,6 +578,9 @@ struct ScanOutput<'a> {
     skipped: &'a [FileNote],
     /// Files where the walker hit its depth cap.
     truncated: &'a [String],
+    /// What became of each proposal of `--proposals`, in the order of the file.
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    proposals: &'a [proposals::Outcome],
 }
 
 /// Stable analyzer identity used by Satori to fingerprint every reported finding.
@@ -561,6 +605,11 @@ impl Default for ToolInfo {
 struct ReportedFinding<'a> {
     title: String,
     cwe: String,
+    /// Who named the place: `rules`, or `model` for a proposal that the analyzer checked.
+    origin: &'static str,
+    /// Why the rules do not have a place that a model named (see [`proposals::Outcome::missed`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missed: Option<&'static str>,
     /// Versioned semantic identity for deduplication across scanner versions. The legacy
     /// `fingerprint` remains the exact baseline and verification selector.
     identity: String,
@@ -577,6 +626,33 @@ struct ReportedFinding<'a> {
     /// The exact dynamic-verification result, when this finding was selected for verification.
     #[serde(skip_serializing_if = "Option::is_none")]
     exploitation: Option<Exploitation<'a>>,
+    /// Why dynamic verification can send nothing for this finding; absent when it can.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    undrivable: Option<String>,
+    /// The folders whose packages dynamic verification installs for this finding, `.` for the root:
+    /// for whoever fetches them before.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    installs: Vec<String>,
+    /// The apps that are installed alone from one of those folders, with the packages of the project that
+    /// they need. A folder with such an app below it is installed for these only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    installs_only: Vec<String>,
+    /// How far the requests of this finding got in the running app, when any was sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reach: Option<&'a verify::Reach>,
+    /// What the app answered to those requests, when none of them was a proof.
+    #[serde(skip_serializing_if = "<[verify::Answer]>::is_empty")]
+    answers: &'a [verify::Answer],
+    /// The names of the settings that the verifier made up to start the app, for the reader who
+    /// asks whether the flaw rests on one of them.
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    given: &'a [String],
+    /// What the app lacked when it did not start as it is, and what was done for it, by kind.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    start: Option<&'a verify::Start>,
+    /// How its value arrived at the dangerous call, when the marker in front of it could tell.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arrives: Option<&'a verify::Arrives>,
     /// The request and evidence, present only when dynamic exploitation was verified.
     #[serde(skip_serializing_if = "Option::is_none")]
     poc: Option<verify::Reproduction>,
@@ -591,6 +667,7 @@ impl<'a> ReportedFinding<'a> {
         finding: &'a Finding,
         sources: &mut text::Sources,
         verdict: Option<&'a verify::Verdict>,
+        undrivable: Option<String>,
         repository_path: &str,
     ) -> Self {
         let (exploitation, poc) = verdict
@@ -598,6 +675,21 @@ impl<'a> ReportedFinding<'a> {
             .map_or((None, None), |(exploitation, poc)| {
                 (Some(exploitation), poc)
             });
+        let verified_structural_key = finding.class == VulnClass::PrototypePollution
+            && finding.source.kind == "dynamic-key"
+            && verdict.is_some_and(|verdict| {
+                matches!(&verdict.outcome, verify::Outcome::Verified { .. })
+            });
+        let mut title = rules::title(finding);
+        let mut description = rules::description(finding);
+        if verified_structural_key {
+            title = title.replacen(" candidate in ", " in ", 1);
+            description = description.replacen(
+                "Whether an attacker can supply that key requires confirmation.",
+                "Dynamic verification confirmed that a crafted input reaches this write and changes `Object.prototype`.",
+                1,
+            );
+        }
         let mut reported_finding = finding.clone();
         let sink_file = reported_finding
             .sink
@@ -611,16 +703,26 @@ impl<'a> ReportedFinding<'a> {
                 .into_owned(),
         );
         Self {
-            title: rules::title(finding),
+            title,
             cwe: format!("CWE-{}", rules::rule(finding.class).cwe),
+            origin: "rules",
+            missed: None,
             identity: jss_core::finding::semantic_identity(finding),
             resource: rules::resource(finding),
             finding: reported_finding,
-            description: rules::description(finding),
+            description,
             affected: excerpt::affected(finding, sources),
             flow: text::flow(finding, sources),
-            remediation: rules::remediation(finding.class),
+            remediation: rules::remediation(finding),
             exploitation,
+            undrivable,
+            installs: Vec::new(),
+            installs_only: Vec::new(),
+            reach: verdict.and_then(|verdict| verdict.reach.as_ref()),
+            answers: verdict.map_or(&[], |verdict| verdict.answers.as_slice()),
+            given: verdict.map_or(&[], |verdict| verdict.given.as_slice()),
+            start: verdict.and_then(|verdict| verdict.start.as_ref()),
+            arrives: verdict.and_then(|verdict| verdict.arrives.as_ref()),
             poc,
             fix: verdict.and_then(|verdict| verdict.fix.as_ref()),
         }
@@ -636,36 +738,54 @@ enum Exploitation<'a> {
         how: &'a str,
         /// The demonstrated CIA impact, distinct from merely reaching a dangerous primitive.
         impact: &'static str,
-        /// Whether the verified shape came from native planning, a published recipe, or AI.
+        /// Whether the verified shape came from native planning, a learned recipe, or AI.
         strategy: &'a str,
         #[serde(skip_serializing_if = "Option::is_none")]
         recipe: Option<&'a str>,
+        /// The same attack on the app as others have it installed. Always said.
+        second_look: SecondLook,
     },
     NotReproduced {
         tried: usize,
     },
     Skipped {
         reason: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        second_look: Option<SecondLook>,
     },
+}
+
+/// `{"as": "production", "outcome": …}`, as the three scanners write it.
+#[derive(Serialize)]
+struct SecondLook {
+    #[serde(rename = "as")]
+    looked_as: &'static str,
+    outcome: &'static str,
+}
+
+impl SecondLook {
+    fn production(outcome: &'static str) -> Self {
+        Self {
+            looked_as: "production",
+            outcome,
+        }
+    }
 }
 
 impl<'a> Exploitation<'a> {
     fn from_verdict(verdict: &'a verify::Verdict) -> (Self, Option<verify::Reproduction>) {
         match &verdict.outcome {
             verify::Outcome::Verified { how, poc } => {
-                let impact = if poc.evidence.contains("existence oracle")
-                    && poc.evidence.contains("local file content disclosure")
-                {
-                    "file-existence-only"
-                } else {
-                    "demonstrated"
-                };
+                let impact = verdict.outcome.small_impact().unwrap_or("demonstrated");
                 (
                     Self::Verified {
                         how,
                         impact,
                         strategy: &verdict.exploit_strategy,
                         recipe: verdict.exploit_recipe.as_deref(),
+                        second_look: SecondLook::production(
+                            verdict.second_look.unwrap_or("not-done"),
+                        ),
                     },
                     Some(poc.report_safe()),
                 )
@@ -673,7 +793,13 @@ impl<'a> Exploitation<'a> {
             verify::Outcome::NotReproduced { tried } => {
                 (Self::NotReproduced { tried: *tried }, None)
             }
-            verify::Outcome::Skipped { reason } => (Self::Skipped { reason }, None),
+            verify::Outcome::Skipped { reason } => (
+                Self::Skipped {
+                    reason,
+                    second_look: verdict.second_look.map(SecondLook::production),
+                },
+                None,
+            ),
         }
     }
 }
@@ -721,6 +847,12 @@ mod exploitation_output_tests {
             fix: None,
             exploit_strategy: "native".to_owned(),
             exploit_recipe: None,
+            reach: None,
+            answers: Vec::new(),
+            given: Vec::new(),
+            start: None,
+            arrives: None,
+            second_look: None,
         }
     }
 
@@ -746,6 +878,7 @@ mod exploitation_output_tests {
                 expr: "req.query.id".to_owned(),
                 line: 1,
                 col: 1,
+                inputs: Vec::new(),
             },
             stored_by: None,
             trace: Vec::new(),
@@ -768,6 +901,7 @@ mod exploitation_output_tests {
         assert_eq!(
             serde_json::to_value(exploitation).unwrap(),
             json!({
+                "second_look": {"as": "production", "outcome": "not-done"},
                 "outcome": "verified",
                 "how": "GET /items?id=proof",
                 "impact": "demonstrated",
@@ -777,6 +911,29 @@ mod exploitation_output_tests {
         let poc = serde_json::to_value(poc.unwrap()).unwrap();
         assert_eq!(poc["command"], "curl http://TARGET/items?id=proof");
         assert_eq!(poc["evidence"], "the response contained proof");
+    }
+
+    #[test]
+    fn a_finding_names_the_settings_that_the_verifier_made_up() {
+        let mut verdict = verdict(
+            "0123456789abcdef",
+            verify::Outcome::NotReproduced { tried: 1 },
+        );
+        let finding = finding();
+        let mut sources = text::Sources::new(std::path::Path::new("/repository"));
+        let mut report = |verdict: &verify::Verdict| {
+            serde_json::to_value(ReportedFinding::new(
+                &finding,
+                &mut sources,
+                Some(verdict),
+                None,
+                "",
+            ))
+            .unwrap()
+        };
+        assert!(report(&verdict).get("given").is_none());
+        verdict.given = vec!["SESSION_SECRET".to_owned()];
+        assert_eq!(report(&verdict)["given"], json!(["SESSION_SECRET"]));
     }
 
     #[test]
@@ -848,7 +1005,7 @@ mod exploitation_output_tests {
             },
         );
         let mut sources = text::Sources::new(Path::new("."));
-        let reported = ReportedFinding::new(&finding, &mut sources, Some(&verdict), "");
+        let reported = ReportedFinding::new(&finding, &mut sources, Some(&verdict), None, "");
         let value = serde_json::to_value(reported).unwrap();
 
         assert_eq!(
@@ -856,6 +1013,52 @@ mod exploitation_output_tests {
             json!({"outcome": "skipped", "reason": "no runnable entry point"})
         );
         assert!(value.get("poc").is_none());
+    }
+
+    #[test]
+    fn verified_structural_key_report_states_the_observed_effect() {
+        let mut finding = finding();
+        finding.class = VulnClass::PrototypePollution;
+        finding.severity = Severity::Low;
+        finding.source.kind = "dynamic-key";
+        finding.source.expr = "input.key".to_owned();
+        finding.sink.api = "sheets[key][cell] =".to_owned();
+        finding.entry = None;
+        let mut sources = text::Sources::new(Path::new("."));
+        let candidate =
+            serde_json::to_value(ReportedFinding::new(&finding, &mut sources, None, None, ""))
+                .unwrap();
+        assert!(candidate["title"].as_str().unwrap().contains("candidate"));
+        assert!(
+            candidate["description"]
+                .as_str()
+                .unwrap()
+                .contains("requires confirmation")
+        );
+
+        let mut verified = verdict(
+            &finding.fingerprint,
+            verify::Outcome::Verified {
+                how: "library import".to_owned(),
+                poc: reproduction(),
+            },
+        );
+        verified.class = "prototype-pollution".to_owned();
+        let report = serde_json::to_value(ReportedFinding::new(
+            &finding,
+            &mut sources,
+            Some(&verified),
+            None,
+            "",
+        ))
+        .unwrap();
+        assert!(!report["title"].as_str().unwrap().contains("candidate"));
+        assert!(
+            report["description"]
+                .as_str()
+                .unwrap()
+                .contains("Dynamic verification confirmed")
+        );
     }
 
     #[test]
@@ -900,6 +1103,7 @@ mod exploitation_output_tests {
             &finding,
             &mut sources,
             Some(&verdict),
+            None,
             "",
         ))
         .unwrap();
@@ -1080,6 +1284,8 @@ struct Analysis {
     findings: Vec<Finding>,
     skipped: Vec<FileNote>,
     truncated: Vec<String>,
+    /// What became of each proposal of a model, and the fingerprints of the ones taken.
+    proposals: Vec<proposals::Outcome>,
 }
 
 impl Analysis {
@@ -1096,12 +1302,15 @@ impl Analysis {
     }
 }
 
-/// Discovers, parses and analyzes `path`, minus the excluded paths.
+/// Discovers, parses and analyzes `path`, minus the excluded paths. What a model proposes is checked
+/// against the same analysis (see [`proposals::check`]).
 fn analyze(
     path: &Path,
     threads: Option<NonZeroUsize>,
     include: ClassSet,
     excludes: &config::Excludes,
+    proposed: &[serde_json::Value],
+    drivable: impl Fn(&Path, &Finding) -> bool,
 ) -> Result<Analysis, ExitCode> {
     let pool = ParsePool::new(threads).map_err(|err| fail(EXIT_ENGINE, err))?;
     let mut discovery = match pool.install(|| jss_core::discover(path, &DiscoverOptions::default()))
@@ -1115,13 +1324,18 @@ fn analyze(
         .retain(|file| !excludes.matches(&file.rel_path));
     let selection = discovery.selection(include);
     let mut reports = pool.scan(&discovery.files, selection);
+    generated_regions::recover(&pool, &discovery.files, selection, &mut reports);
     jss_frontend::attach_entries(&discovery.root, &mut reports);
+    let (taken, outcomes) = proposals::check(&discovery.root, &reports, proposed, |finding| {
+        drivable(&discovery.root, finding)
+    });
     let mut analysis = Analysis {
         root: discovery.root.clone(),
         files_scanned: 0,
         findings: Vec::new(),
         skipped: Vec::new(),
         truncated: Vec::new(),
+        proposals: outcomes,
     };
     for report in reports {
         match report.status {
@@ -1144,6 +1358,7 @@ fn analyze(
     }
     // Keys first, over every finding, so they never depend on the filters applied later.
     jss_frontend::finalize(&mut analysis.findings);
+    analysis.findings.extend(taken);
     Ok(analysis)
 }
 
@@ -1322,6 +1537,34 @@ mod repository_input_tests {
     }
 
     #[test]
+    fn the_option_for_a_models_places_is_passed_on_when_it_is_given() {
+        let given = |options: &[&str]| {
+            let cli = Cli::try_parse_from(["jsspector", "online"].iter().chain(options)).unwrap();
+            let Command::Online(args) = cli.command else {
+                panic!("online did not parse as the online command");
+            };
+            let arguments = online_arguments(&args, Path::new("/tmp/jsspector"));
+            let value = |option: &str| {
+                let at = arguments.iter().position(|it| it == option);
+                at.map(|at| arguments[at + 1].clone())
+            };
+            (value("--find-by-model"), value("--find-by-model-most"))
+        };
+        // Not given, the controller asks the environment.
+        assert_eq!(given(&[]), (None, None));
+        assert_eq!(
+            given(&["--find-by-model", "gaps", "--find-by-model-most", "30"]),
+            (Some("gaps".into()), Some("30".into()))
+        );
+        assert!(Cli::try_parse_from(["jsspector", "online", "--find-by-model", "always"]).is_err());
+        assert!(
+            ONLINE_CONTROLLER
+                .iter()
+                .any(|(name, _)| *name == "finder.py")
+        );
+    }
+
+    #[test]
     fn online_defaults_are_the_tuned_verified_only_pipeline() {
         let cli = Cli::try_parse_from(["jsspector", "online"]).unwrap();
         let Command::Online(args) = cli.command else {
@@ -1355,7 +1598,7 @@ mod repository_input_tests {
         assert_eq!(args.fix_orchestrated_timeout, 600);
         assert_eq!(args.peer_review_timeout, 600);
         assert_eq!(args.parallel_peer_review, 1);
-        assert_eq!(args.peer_review_model, "claude-opus-5-5");
+        assert_eq!(args.peer_review_model, "claude-sonnet-5-6");
         assert_eq!(args.peer_review_reasoning, "medium");
         assert!(!args.no_peer_review);
         assert_eq!(args.run_minutes, None);
@@ -1376,7 +1619,7 @@ mod repository_input_tests {
             "--satori-sync",
             "--learn-fixes",
             "--ai-model",
-            "claude-sonnet-5-5",
+            "claude-sonnet-5-6",
             "--fix-model",
             "--parallel-ai",
             "--target-utilization",
@@ -1388,7 +1631,7 @@ mod repository_input_tests {
             "--peer-review",
             "--peer-review-timeout",
             "--parallel-peer-review",
-            "claude-opus-5-5",
+            "claude-sonnet-5-6",
             "medium",
         ] {
             assert!(
@@ -1396,7 +1639,7 @@ mod repository_input_tests {
                 "{expected}"
             );
         }
-        // No account is named in code: without the flag, satori-v2 picks the profile itself.
+        // No account is named in code: without the flag, satori picks the profile itself.
         assert!(!arguments.iter().any(|value| value == "--satori-profile"));
         let cli =
             Cli::try_parse_from(["jsspector", "online", "--satori-profile", "scanner"]).unwrap();
@@ -1522,6 +1765,31 @@ mod repository_input_tests {
     }
 
     #[test]
+    fn online_can_learn_into_a_folder_of_its_own() {
+        let cli = Cli::try_parse_from(["jsspector", "online", "--learn-locally", "/tmp/learned"])
+            .unwrap();
+        let Command::Online(args) = cli.command else {
+            panic!("online did not parse as the online command");
+        };
+        let arguments = online_arguments(&args, Path::new("/tmp/jsspector"));
+        assert!(arguments.iter().any(|value| value == "--learn-fixes"));
+        let settings = local_recipes(args.learn_locally.as_deref().unwrap());
+        assert_eq!(settings[1].1, Path::new("/tmp/learned/fix-recipes"));
+        assert_eq!(settings[2].1, Path::new("/tmp/learned/exploit-recipes"));
+        assert!(
+            settings
+                .iter()
+                .all(|(name, _)| *name != "JSSPECTOR_PUBLISH_FIXES")
+        );
+        for other in ["--no-learn", "--no-evolve"] {
+            assert!(
+                Cli::try_parse_from(["jsspector", "online", "--learn-locally", "x", other])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn online_without_peer_review_is_local_diagnostics_only() {
         let cli = Cli::try_parse_from(["jsspector", "online", "--no-peer-review"]).unwrap();
         let Command::Online(args) = cli.command else {
@@ -1639,6 +1907,8 @@ mod repository_input_tests {
             "resources.py",
             "experiment.py",
             "peer_review.py",
+            "awaiting.py",
+            "bydesign.py",
             "preflight.py",
             "recipe_governance.py",
         ] {
@@ -1747,6 +2017,16 @@ mod repository_input_tests {
             ))
         );
         assert!(Cli::try_parse_from(["jsspector", "scan", ".", "--verify-until-first"]).is_err());
+        let more = |rest: &[&str]| {
+            let args = ["jsspector", "scan", ".", "--verify", "--verify-proofs", "3"];
+            Cli::try_parse_from(args.iter().chain(rest))
+        };
+        assert!(more(&["--verify-seconds", "60"]).is_ok_and(|cli| matches!(
+            cli.command,
+            Command::Scan(ref scan) if scan.verify_proofs.is_some_and(|most| most.get() == 3)
+                && scan.verify_seconds == Some(60)
+        )));
+        assert!(more(&["--verify-until-first"]).is_err());
     }
 
     #[test]
@@ -2189,12 +2469,32 @@ const ONLINE_CONTROLLER: &[(&str, &str)] = &[
         include_str!("../../../scripts/online/resources.py"),
     ),
     (
+        "promise.py",
+        include_str!("../../../scripts/online/promise.py"),
+    ),
+    (
+        "promise.json",
+        include_str!("../../../scripts/online/promise.json"),
+    ),
+    (
         "experiment.py",
         include_str!("../../../scripts/online/experiment.py"),
     ),
     (
+        "finder.py",
+        include_str!("../../../scripts/online/finder.py"),
+    ),
+    (
         "peer_review.py",
         include_str!("../../../scripts/online/peer_review.py"),
+    ),
+    (
+        "bydesign.py",
+        include_str!("../../../scripts/online/bydesign.py"),
+    ),
+    (
+        "awaiting.py",
+        include_str!("../../../scripts/online/awaiting.py"),
     ),
     (
         "preflight.py",
@@ -2258,6 +2558,15 @@ fn online_evolves(args: &OnlineArgs) -> bool {
     online_fixes(args) && online_publishes(args) && !args.no_learn
 }
 
+/// The settings with which a pass learns into `folder` and publishes nothing.
+fn local_recipes(folder: &Path) -> [(&'static str, PathBuf); 3] {
+    [
+        ("JSSPECTOR_LEARN_LOCALLY", folder.to_path_buf()),
+        ("JSSPECTOR_FIX_RECIPES", folder.join("fix-recipes")),
+        ("JSSPECTOR_EXPLOIT_RECIPES", folder.join("exploit-recipes")),
+    ]
+}
+
 fn online_arguments(args: &OnlineArgs, scanner: &Path) -> Vec<OsString> {
     let mut command = vec![
         OsString::from("--scanner"),
@@ -2303,7 +2612,7 @@ fn online_arguments(args: &OnlineArgs, scanner: &Path) -> Vec<OsString> {
         OsString::from("--ai-attempts"),
         OsString::from("1"),
         OsString::from("--ai-model"),
-        OsString::from("claude-sonnet-5-5"),
+        OsString::from("claude-sonnet-5-6"),
         OsString::from("--ai-timeout"),
         OsString::from(args.ai_timeout.to_string()),
         OsString::from("--peer-review-timeout"),
@@ -2353,6 +2662,14 @@ fn online_arguments(args: &OnlineArgs, scanner: &Path) -> Vec<OsString> {
             command.push(OsString::from(value.to_string()));
         }
     }
+    if let Some(when) = &args.find_by_model {
+        command.push(OsString::from("--find-by-model"));
+        command.push(OsString::from(when));
+    }
+    if let Some(most) = args.find_by_model_most {
+        command.push(OsString::from("--find-by-model-most"));
+        command.push(OsString::from(most.to_string()));
+    }
     if let Some(profile) = &args.satori_profile {
         command.push(OsString::from("--satori-profile"));
         command.push(OsString::from(profile));
@@ -2389,7 +2706,7 @@ fn online_arguments(args: &OnlineArgs, scanner: &Path) -> Vec<OsString> {
             OsString::from("--fix-orchestrated-timeout"),
             OsString::from(args.fix_orchestrated_timeout.to_string()),
             OsString::from("--fix-model"),
-            OsString::from("claude-sonnet-5-5"),
+            OsString::from("claude-sonnet-5-6"),
         ]);
         if online_evolves(args) {
             command.push(OsString::from("--learn-fixes"));
@@ -2441,7 +2758,18 @@ fn online(args: &OnlineArgs) -> ExitCode {
     command
         .arg(&controller.runner)
         .args(online_arguments(args, &scanner));
-    if online_evolves(args) {
+    if let Some(folder) = &args.learn_locally {
+        for (name, value) in local_recipes(folder) {
+            command.env(name, value);
+        }
+        for name in [
+            "JSSPECTOR_PUBLISH_FIXES",
+            "JSSPECTOR_EVOLVE_ROOT",
+            "JSSPECTOR_EVOLVE_UNAVAILABLE",
+        ] {
+            command.env_remove(name);
+        }
+    } else if online_evolves(args) {
         let source_root = self_heal_source_root();
         if let Some(source_root) = source_root.as_deref()
             && pending_public_recipe_evolution(source_root)
@@ -2668,7 +2996,16 @@ fn scan(args: &ScanArgs) -> ExitCode {
         Ok(include) => include,
         Err(code) => return code,
     };
-    let analysis = match analyze(path, args.threads, include, &excludes) {
+    let proposed = match args.proposals.as_deref().map(proposals::read).transpose() {
+        Ok(proposed) => proposed.unwrap_or_default(),
+        Err(err) => return fail(EXIT_USAGE, err),
+    };
+    let drivable = |root: &Path, finding: &Finding| {
+        verify::undrivable(root, std::slice::from_ref(finding), &exploit_options(args))
+            .iter()
+            .all(Option::is_none)
+    };
+    let analysis = match analyze(path, args.threads, include, &excludes, &proposed, drivable) {
         Ok(analysis) => analysis,
         Err(code) => return code,
     };
@@ -2717,7 +3054,7 @@ fn scan(args: &ScanArgs) -> ExitCode {
             };
             let selected: Vec<Finding> = if args.verify_fingerprint.is_empty() {
                 findings.clone()
-            } else if args.verify_until_first {
+            } else if args.verify_until_first || args.verify_proofs.is_some() {
                 args.verify_fingerprint
                     .iter()
                     .filter_map(|fingerprint| {
@@ -2769,32 +3106,30 @@ fn scan(args: &ScanArgs) -> ExitCode {
                 review_feedback: std::env::var("JSSPECTOR_FIX_REVIEW_FEEDBACK")
                     .ok()
                     .filter(|value| !value.trim().is_empty()),
+                project_tests: std::sync::Arc::new(verify::TestRuns::new(
+                    args.project_tests_timeout
+                        .map(std::time::Duration::from_secs)
+                        .or(defaults.project_tests.limit())
+                        .filter(|_| !args.no_project_tests),
+                )),
             };
-            let exploit_options = verify::ExploitOptions {
-                recipes: std::env::var_os("JSSPECTOR_EXPLOIT_RECIPES").map(PathBuf::from),
-                // Online promotion writes only an anonymous, SHA-bound, peer-attested recipe.
-                // Reading that local corpus lets the next repository benefit deterministically
-                // in the same pass; every attempt still has to satisfy the normal runtime oracle.
-                allow_unpublished_recipes: true,
-                stage: args.stage_exploits.clone(),
+            let mut exploit_options = exploit_options(args);
+            exploit_options.scanned.clone_from(&findings);
+            let until = verify::Until {
+                proofs: args
+                    .verify_proofs
+                    .map(std::num::NonZeroUsize::get)
+                    .or(args.verify_until_first.then_some(1)),
+                time: args.verify_seconds.map(std::time::Duration::from_secs),
             };
-            let result = if args.verify_until_first {
-                verify::run_until_first_configured(
-                    &analysis.root,
-                    &selected,
-                    missing,
-                    &fix_options,
-                    &exploit_options,
-                )
-            } else {
-                verify::run_configured(
-                    &analysis.root,
-                    &selected,
-                    missing,
-                    &fix_options,
-                    &exploit_options,
-                )
-            };
+            let result = verify::run_until(
+                &analysis.root,
+                &selected,
+                missing,
+                &fix_options,
+                &exploit_options,
+                until,
+            );
             match result {
                 Ok(verdicts) => verdicts,
                 Err(err) => return fail(EXIT_USAGE, err),
@@ -2814,6 +3149,10 @@ fn scan(args: &ScanArgs) -> ExitCode {
                 .as_ref()
                 .map_or("", |info| info.path.as_str())
                 .to_owned();
+            // Whoever verifies only a few findings of this report picks those that can be driven.
+            let drives = verify::drives(&analysis.root, &findings, &exploit_options(args));
+            let fingerprints = findings.iter().map(|finding| finding.fingerprint.clone());
+            let mut drives: std::collections::BTreeMap<_, _> = fingerprints.zip(drives).collect();
             let output = ScanOutput {
                 tool: ToolInfo::default(),
                 root: root_label,
@@ -2823,18 +3162,35 @@ fn scan(args: &ScanArgs) -> ExitCode {
                 findings: findings
                     .iter()
                     .map(|finding| {
-                        ReportedFinding::new(
+                        let (installs, undrivable) = match drives.remove(&finding.fingerprint) {
+                            Some(Ok(installs)) => (installs, None),
+                            Some(Err(reason)) => (verify::Installs::default(), Some(reason)),
+                            None => (verify::Installs::default(), None),
+                        };
+                        let mut reported = ReportedFinding::new(
                             finding,
                             &mut sources,
                             verdicts.get(finding.fingerprint.as_str()).copied(),
+                            undrivable,
                             &repository_path,
-                        )
+                        );
+                        reported.installs = installs.folders;
+                        reported.installs_only = installs.only;
+                        let proposed = analysis.proposals.iter().find(|proposal| {
+                            proposal.fingerprint.as_deref() == Some(&finding.fingerprint)
+                        });
+                        if let Some(proposal) = proposed {
+                            reported.origin = "model";
+                            reported.missed = proposal.missed;
+                        }
+                        reported
                     })
                     .collect(),
                 baselined: baselined.len(),
                 ignored,
                 skipped: &analysis.skipped,
                 truncated: &analysis.truncated,
+                proposals: &analysis.proposals,
             };
             serde_json::to_writer_pretty(&mut *out, &output)
                 .map_err(io::Error::from)
@@ -2960,7 +3316,9 @@ fn explain(args: &ExplainArgs) -> ExitCode {
         Ok(excludes) => excludes,
         Err(err) => return fail(EXIT_USAGE, err),
     };
-    let analysis = match analyze(&args.path, args.threads, include, &excludes) {
+    let analysis = match analyze(&args.path, args.threads, include, &excludes, &[], |_, _| {
+        true
+    }) {
         Ok(analysis) => analysis,
         Err(code) => return code,
     };
@@ -3274,6 +3632,35 @@ fn private_fix_recipes() -> Option<PathBuf> {
         std::env::var_os("XDG_DATA_HOME").as_deref().map(Path::new),
         std::env::var_os("HOME").as_deref().map(Path::new),
     )
+}
+
+fn exploit_options(args: &ScanArgs) -> verify::ExploitOptions {
+    verify::ExploitOptions {
+        recipes: std::env::var_os("JSSPECTOR_EXPLOIT_RECIPES").map(PathBuf::from),
+        library_recipes: private_library_recipes(),
+        // Online promotion writes only an anonymous, SHA-bound, peer-attested recipe.
+        // Reading that local corpus lets the next repository benefit deterministically
+        // in the same pass; every attempt still has to satisfy the normal runtime oracle.
+        allow_unpublished_recipes: true,
+        stage: args.stage_exploits.clone(),
+        scanned: Vec::new(),
+    }
+}
+
+/// Verified input maps are exact exploit examples. Learn and reuse them only from private user
+/// data; the public exploit recipe corpus deliberately contains no concrete payloads.
+fn private_library_recipes() -> Option<PathBuf> {
+    std::env::var_os("JSSPECTOR_LIBRARY_RECIPES")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("XDG_DATA_HOME")
+                .map(|path| PathBuf::from(path).join("jsspector/library-recipes"))
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(|path| PathBuf::from(path).join(".local/share/jsspector/library-recipes"))
+        })
 }
 
 fn recipe_store_path(

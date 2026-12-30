@@ -6,11 +6,8 @@ use crate::verify::{browser as browser_payload, plan, sink_binding};
 pub(super) fn ensure_xss_browser_image() -> Result<String, String> {
     use std::hash::{Hash, Hasher};
     let dockerfile = format!(
-        "FROM {BROWSER_IMAGE}\n\
-         RUN mkdir -p /opt/pw && cd /opt/pw && npm init -y >/dev/null 2>&1 && \
-             PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install playwright@1.49.1 --no-audit --no-fund\n\
-         RUN echo {} | base64 -d > /jss-browser.js\n\
-         ENV NODE_PATH=/opt/pw/node_modules\n",
+        "{}RUN echo {} | base64 -d > /jss-browser.js\n",
+        browser_stage(PackageStore::configured()),
         base64(BROWSER_JS.as_bytes()),
     );
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -26,6 +23,25 @@ pub(super) fn ensure_xss_browser_image() -> Result<String, String> {
         .ok_or_else(|| "the build context path is not valid UTF-8".to_owned())?;
     build_from_dockerfile(&dockerfile, &tag, context_path)?;
     Ok(tag)
+}
+
+/// The Playwright image with the `playwright` package, whose browser it has already. These layers are
+/// the same for all projects, so they are made once.
+fn browser_stage(packages: PackageStore) -> String {
+    let store = if packages == PackageStore::Stock {
+        packages.alone(&file_line(
+            PACKAGE_STORE_SCRIPT,
+            PACKAGE_STORE_JS.as_bytes(),
+        ))
+    } else {
+        String::new()
+    };
+    let install = packages.fetching(
+        "",
+        "mkdir -p /opt/pw && cd /opt/pw && npm init -y >/dev/null 2>&1 && \
+         PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install playwright@1.49.1 --no-audit --no-fund",
+    );
+    format!("FROM {BROWSER_IMAGE}\n{store}{install}ENV NODE_PATH=/opt/pw/node_modules\n")
 }
 
 /// The framed page's DOM a harness load mirrored into its own (`m=1`), if it did.
@@ -103,6 +119,21 @@ impl BrowserSession {
     /// the next load.
     pub fn can_relaunch(&self) -> bool {
         !self.torn_down
+    }
+
+    /// Where the project's own tests run. A page needs none of the project's packages, so none are
+    /// installed here yet.
+    pub fn test_bench(&self) -> Bench {
+        match &self.runtime {
+            BrowserRuntime::Docker => Bench::in_image(&base_image(&self.root), "none"),
+            BrowserRuntime::Local { helper_dir, .. } => Bench::Local {
+                packages: self.root.clone(),
+                home: helper_dir.join("home"),
+                tool_dir: None,
+                env: Vec::new(),
+                build: None,
+            },
+        }
     }
 
     /// Source content before the browser session added its exact-sink marker or tried a fix.
@@ -462,7 +493,7 @@ impl BrowserSession {
         }
         let id = run_id();
         let canary = Canary::new(format!("{id}{}", short_rand()));
-        let (served_root, web_build, build_tempdir) = prepare_web_root(root)?;
+        let (served_root, web_build, build_tempdir) = prepare_web_root(root, false)?;
         let session = Self {
             tag: format!("jsspector-verify-browser:{id}"),
             network: format!("jss-verifyb-net-{id}"),
@@ -484,8 +515,7 @@ impl BrowserSession {
             build_tempdir,
         };
         build_browser_image(&session.root, &session.tag, session.port)?;
-        docker(&["network", "create", "--internal", &session.network])
-            .map_err(|e| format!("could not create the private network: {e}"))?;
+        create_private_network(&session.network)?;
         if let Err(err) = session.boot() {
             let mut session = session;
             session.teardown();
@@ -498,7 +528,7 @@ impl BrowserSession {
         let executable = local_browser_executable().ok_or_else(|| {
             "no Chromium/Chrome executable is available for local browser verification".to_owned()
         })?;
-        let (served_root, web_build, build_tempdir) = prepare_web_root(root)?;
+        let (served_root, web_build, build_tempdir) = prepare_web_root(root, true)?;
         let root = served_root.as_path();
         let id = run_id();
         let app_port = available_local_port()?;
@@ -1300,19 +1330,16 @@ fn build_browser_image(root: &std::path::Path, tag: &str, _port: u16) -> Result<
     let context = root
         .to_str()
         .ok_or_else(|| "the repository path is not valid UTF-8".to_owned())?;
-    // The Playwright image ships the browsers but not the `playwright` npm package; install the
-    // matching version (browsers already present, so skip their download) into a fixed path and
-    // point NODE_PATH at it. This is the only step that needs the network.
+    // The Playwright image ships the browsers but not the `playwright` npm package. This is the only
+    // step that needs the network, and it comes before the project: behind it, every project
+    // downloaded the package again.
     let dockerfile = format!(
-        "FROM {BROWSER_IMAGE}\n\
-         WORKDIR /app\n\
-         COPY . /app\n\
-         RUN mkdir -p /opt/pw && cd /opt/pw && npm init -y >/dev/null 2>&1 && \
-             PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 npm install playwright@1.49.1 --no-audit --no-fund\n\
-         RUN echo {} | base64 -d > /jss-serve.js\n\
+        "{}RUN echo {} | base64 -d > /jss-serve.js\n\
          RUN echo {} | base64 -d > /jss-marker.js\n\
          RUN echo {} | base64 -d > /jss-browser.js\n\
-         ENV NODE_PATH=/opt/pw/node_modules\n",
+         WORKDIR /app\n\
+         COPY . /app\n",
+        browser_stage(PackageStore::configured()),
         base64(SERVE_JS.as_bytes()),
         base64(MARKER_JS.as_bytes()),
         base64(BROWSER_JS.as_bytes()),
@@ -1379,8 +1406,13 @@ struct SourceMap {
 /// repository is copied into a disposable working directory, its dependencies installed and the
 /// build run, so the served tree holds the bundle and its source map. Otherwise the checkout is
 /// served unchanged. The original target is never written.
+///
+/// An install and a build run the project's own code. `here` says that this computer is a disposable
+/// one (`--local`). Without that they are not run: all else is in Docker then, and this one step was
+/// not, with the rights of whoever started the scan.
 fn prepare_web_root(
     root: &std::path::Path,
+    here: bool,
 ) -> Result<
     (
         std::path::PathBuf,
@@ -1392,6 +1424,13 @@ fn prepare_web_root(
     let Some(cmd) = front_end_build_spec(root) else {
         return Ok((root.to_path_buf(), None, None));
     };
+    if !here {
+        return Err(
+            "the page loads a bundle that has to be built first, and the project's own code runs \
+             in containers only; there is none for this step yet"
+                .to_owned(),
+        );
+    }
     let tempdir = tempfile::Builder::new()
         .prefix("jss-webbuild-")
         .tempdir()

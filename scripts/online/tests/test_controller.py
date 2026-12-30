@@ -7,6 +7,8 @@ import base64
 import io
 import json
 import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -16,6 +18,7 @@ import unittest
 from argparse import Namespace
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 
@@ -203,14 +206,14 @@ class ControllerTests(unittest.TestCase):
         ]
         with mock.patch.object(controller, "_satori_json", side_effect=pages) as query:
             items = controller._satori_paged_items(
-                "satori-v2",
+                "satori",
                 ["reports", "search", "--tag", "campaign:verified_research"],
                 quantity=2,
             )
         self.assertEqual([item["id"] for item in items], ["one", "two", "three"])
         first = query.call_args_list[0].args[0]
         self.assertEqual(first[:6], [
-            "satori-v2",
+            "satori",
             "--json",
             "reports",
             "search",
@@ -235,6 +238,10 @@ class ControllerTests(unittest.TestCase):
                     },
                 },
                 {
+                    "fingerprint": "folder-only",
+                    "exploitation": {"outcome": "verified", "impact": "empty-folder-only"},
+                },
+                {
                     "fingerprint": "static-only",
                     "exploitation": {"outcome": "not-reproduced"},
                 },
@@ -251,6 +258,26 @@ class ControllerTests(unittest.TestCase):
         changed = controller.sync_key("owner/repo", "def456", findings)
         self.assertEqual(first, second)
         self.assertNotEqual(first, changed)
+
+    def test_sync_identity_changes_with_the_test_of_a_fix(self) -> None:
+        def key(test: dict | None, review: dict | None = None) -> str:
+            fix = {"outcome": "proven", "diff": "--- a/x\n+++ b/x\n"}
+            if test is not None:
+                fix["regression_test"] = test
+            finding = {"fingerprint": "a", "fix": fix, "peer_review": review}
+            return controller.sync_key("owner/repo", "abc123", [finding])
+
+        without = key(None)
+        first = key({"outcome": "proven", "content": "a\n"})
+        self.assertEqual(without, key({"outcome": "unproven", "reason": "no"}))
+        self.assertNotEqual(without, first)
+        self.assertNotEqual(first, key({"outcome": "proven", "content": "b\n"}))
+        refused, approved = (
+            key(None, {"fix": {"regression_test_sha256": digest}})
+            for digest in (None, "a" * 64)
+        )
+        self.assertEqual(refused, key(None, {"fix": {}}))
+        self.assertNotEqual(refused, approved)
 
     def test_sync_replays_named_spector_report_for_its_repository(self) -> None:
         verified = {
@@ -278,7 +305,7 @@ class ControllerTests(unittest.TestCase):
                 ),
             ),
             report={
-                "tool": {"name": "jsspector", "version": "1.1.5"},
+                "tool": {"name": "jsspector", "version": "1.2.0"},
                 "findings": [verified, unverified],
             },
             findings=(verified,),
@@ -322,7 +349,7 @@ class ControllerTests(unittest.TestCase):
                     self.assertEqual(
                         command,
                         [
-                            "satori-v2",
+                            "satori",
                             "issue",
                             "finding-1",
                             "status",
@@ -339,7 +366,7 @@ class ControllerTests(unittest.TestCase):
                 self.assertTrue(os.access(replay, os.X_OK))
                 # The verified finding, rated with its CVSS 4.0 vector on the way out.
                 self.assertEqual(
-                    report["tool"], {"name": "jsspector", "version": "1.1.5"}
+                    report["tool"], {"name": "jsspector", "version": "1.2.0"}
                 )
                 self.assertEqual(report["findings"], [controller.rated_finding(verified)])
                 self.assertIn("cvss", report["findings"][0])
@@ -373,7 +400,14 @@ class ControllerTests(unittest.TestCase):
                         }
                     ],
                 )
-                self.assertEqual(command[command.index("--repo") + 1], "owner/repo")
+                self.assertNotIn("--repo", command)
+                self.assertEqual(
+                    subprocess.check_output(
+                        ["git", "-C", str(stage), "remote", "get-url", "origin"],
+                        text=True,
+                    ).strip(),
+                    "https://github.com/owner/repo.git",
+                )
                 self.assertEqual(command[command.index("--visibility") + 1], "private")
                 tag_values = {
                     command[index + 1]: command[index + 2]
@@ -402,7 +436,7 @@ class ControllerTests(unittest.TestCase):
                 self.assertTrue(
                     controller.synchronize(
                         result,
-                        satori_cli="satori-v2",
+                        satori_cli="satori",
                         state=state,
                         state_path=state_path,
                         state_lock=threading.Lock(),
@@ -414,6 +448,21 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(
             next(iter(state["synced"].values()))["confirmed_status"], "TP"
         )
+
+    def test_an_execution_of_a_cut_upload_is_no_upload(self) -> None:
+        """An upload that timed out half way left an execution that stayed RUNNING and empty; while it counted as
+        the upload, its findings were waited for pass after pass and never filed."""
+        now = 1798351200.0  # 2026-12-27 06:00:00 UTC
+        items = [
+            {"id": "done", "status": "FINISHED", "created_at": "2025-01-01T00:00:00"},
+            {"id": "young", "status": "RUNNING", "created_at": "2026-12-27T05:50:00.5"},
+            {"id": "cut", "status": "RUNNING", "created_at": "2026-12-27T05:30:00"},
+            {"id": "gone", "status": "CANCELED"},
+            {"id": "bare"},
+        ]
+        self.assertEqual([item["id"] for item in controller.usable_uploads(items, now)], ["done", "young", "bare"])
+        with mock.patch.object(controller, "_satori_json", return_value={"items": [dict(items[2])]}):
+            self.assertEqual(controller.satori_reports_for_key("satori", "k"), [])
 
     def test_sync_resumes_an_existing_report_without_creating_a_duplicate(self) -> None:
         verified = {
@@ -463,7 +512,7 @@ class ControllerTests(unittest.TestCase):
                 self.assertTrue(
                     controller.synchronize(
                         result,
-                        satori_cli="satori-v2",
+                        satori_cli="satori",
                         state=state,
                         state_path=state_path,
                         state_lock=threading.Lock(),
@@ -474,6 +523,61 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(
             next(iter(state["synced"].values()))["confirmed_status"], "TP"
         )
+
+    def test_a_proof_with_binary_output_goes_up_in_a_form_that_satori_can_store(self) -> None:
+        self.assertEqual(
+            controller.storable({"a\0": ["x\0y", "\ud800z", "😀", 3, None]}),
+            {"a\u2400": ["x\u2400y", "\ufffdz", "😀", 3, None]},
+        )
+        verified = {
+            "fingerprint": "verified",
+            "class": "path-traversal",
+            "exploitation": {"outcome": "verified", "how": "proof"},
+            "poc": {"command": "curl x", "stdout": "root\0:x"},
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            security_advisories="enabled",
+            report={"findings": [verified]},
+            findings=(verified,),
+        )
+        key = controller.sync_key(result.repository, result.revision, result.findings)
+        state = {"schema_version": 1, "processed": {}, "synced": {}}
+        sent = []
+
+        def satori(command, **_kwargs):
+            if "reports" in command:
+                # The upload of before, with the text as it was, is there and never opens.
+                self.assertNotIn(f"sync_key:{key}", command)
+                payload = {"items": [{"id": "report-2"}] if sent else []}
+            elif "local" in command:
+                sent.append(json.loads((Path(command[3]) / "report.json").read_text()))
+                payload = {}
+            elif "issues" in command:
+                item = {"id": "finding-1", "source": "TOOL", "exploitability": "EXPLOITABLE"}
+                payload = {"items": [{**item, "repository": "owner/repo", "status": "TP"}]}
+            elif "status" in command:
+                payload = {}
+            else:
+                poc = {"command": "curl x", "stdout": "root\u2400:x"}
+                proof = {"outcome": "verified", "poc": poc}
+                payload = {"snapshot": {"ruleId": "path-traversal", "verification": proof}}
+            return mock.Mock(returncode=0, stdout=json.dumps(payload), stderr="")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with mock.patch.object(controller, "run", side_effect=satori):
+                self.assertTrue(
+                    controller.synchronize(
+                        result,
+                        satori_cli="satori",
+                        state=state,
+                        state_path=Path(temporary) / "state.json",
+                        state_lock=threading.Lock(),
+                    )
+                )
+        self.assertEqual(sent[0]["findings"][0]["poc"]["stdout"], "root\u2400:x")
+        self.assertEqual(list(state["synced"]), [key])
 
     def test_sync_is_not_recorded_when_true_positive_promotion_fails(self) -> None:
         verified = {
@@ -518,7 +622,7 @@ class ControllerTests(unittest.TestCase):
                 self.assertFalse(
                     controller.synchronize(
                         result,
-                        satori_cli="satori-v2",
+                        satori_cli="satori",
                         state=state,
                         state_path=state_path,
                         state_lock=threading.Lock(),
@@ -526,6 +630,129 @@ class ControllerTests(unittest.TestCase):
                 )
 
         self.assertEqual(state["synced"], {})
+
+    def test_sync_leaves_a_truncated_direct_poc_open(self) -> None:
+        verified = {
+            "fingerprint": "verified",
+            "title": "Prototype pollution in library import",
+            "resource": "src/library.js:42",
+            "class": "prototype-pollution",
+            "exploitation": {"outcome": "verified", "how": "proof"},
+            "poc": {
+                "command": "node --input-type=module " + "x" * 2500,
+                "stdout": '{"fixture":"attack","added":["B1"]}',
+                "output_safety": "sink-bound-transcript",
+                "exit_code": 0,
+            },
+            "fix": {"outcome": "proven"},
+        }
+        result = controller.ResearchResult(
+            repository="owner/repo",
+            revision="abc123",
+            report={"findings": [verified]},
+            findings=(verified,),
+        )
+        state = {"schema_version": 1, "processed": {}, "synced": {}}
+
+        def clipped_sync(command, **_kwargs):
+            if "reports" in command:
+                payload = {"items": [{"id": "report-1"}]}
+            elif "issues" in command:
+                payload = {
+                    "items": [
+                        {
+                            "id": "finding-1",
+                            "source": "TOOL",
+                            "exploitability": "EXPLOITABLE",
+                            "repository": "owner/repo",
+                            "status": "OPEN",
+                        }
+                    ]
+                }
+            else:
+                self.assertEqual(command, ["satori", "--json", "issue", "finding-1"])
+                payload = {
+                    "snapshot": {
+                        "title": verified["title"],
+                        "resource": verified["resource"],
+                        "ruleId": verified["class"],
+                        "verification": {
+                            "outcome": "verified",
+                            "poc": {
+                                "command": verified["poc"]["command"][:2000] + "…",
+                                "stdout": verified["poc"]["stdout"],
+                                "output_safety": "sink-bound-transcript",
+                                "exit_code": 0,
+                            },
+                        },
+                        "fix": {"outcome": "proven"},
+                    }
+                }
+            return mock.Mock(returncode=0, stdout=json.dumps(payload), stderr="")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            state_path = Path(temporary) / "state.json"
+            with mock.patch.object(controller, "run", side_effect=clipped_sync):
+                self.assertFalse(
+                    controller.synchronize(
+                        result,
+                        satori_cli="satori",
+                        state=state,
+                        state_path=state_path,
+                        state_lock=threading.Lock(),
+                    )
+                )
+        self.assertEqual(state["synced"], {})
+
+    def test_satori_poc_readback_accepts_a_compact_command_with_full_archive(self) -> None:
+        finding = {
+            "title": "Prototype pollution in library import",
+            "resource": "src/library.js:42",
+            "class": "prototype-pollution",
+            "poc": {
+                "command": "node --input-type=module " + "x" * 3000,
+                "stdout": '{"fixture":"attack","added":["B1"]}',
+                "output_safety": "oracle-proof",
+                "exit_code": 0,
+            },
+            "fix": {"outcome": "proven"},
+        }
+        snapshot = {
+            "snapshot": {
+                "title": "Short issue title",
+                "resource": finding["resource"],
+                "ruleId": finding["class"],
+                "verification": {
+                    "outcome": "verified",
+                    "poc": {
+                        "command": "node compact-reproducer.cjs",
+                        "full_command": finding["poc"]["command"],
+                        "stdout": finding["poc"]["stdout"],
+                        "output_safety": "oracle-proof",
+                        "exit_code": 0,
+                    },
+                },
+                "fix": {"outcome": "proven"},
+            }
+        }
+        with mock.patch.object(controller, "_satori_json", return_value=snapshot):
+            self.assertTrue(
+                controller.satori_pocs_complete(
+                    "satori", (finding,), [{"id": "finding-1"}]
+                )
+            )
+
+    def test_a_long_output_is_complete_as_satori_keeps_it(self) -> None:
+        poc = {"command": "curl x", "stdout": "a" * 5000, "output_safety": "oracle-proof"}
+        finding = {"resource": "app.js:1", "class": "ssrf", "poc": poc}
+
+        def held(stdout: str) -> dict:
+            kept = {"resource": "app.js:1", "ruleId": "ssrf", "verification": {"outcome": "verified", "poc": poc | {"stdout": stdout}}}
+            return {"snapshot": kept}
+
+        for stdout, complete in (("a" * 2000 + "…", True), ("a" * 5000, True), ("a" * 1000 + "…", False), ("b" * 2000 + "…", False)):
+            with mock.patch.object(controller, "_satori_json", return_value=held(stdout)):
+                self.assertEqual(controller.satori_pocs_complete("satori", (finding,), [{"id": "one"}]), complete, stdout[-3:])
 
     def test_lane_assignment_depends_on_inventory_index_not_completion_order(self) -> None:
         args = Namespace(parallel_no_ai=2, parallel_ai=2)
@@ -1072,7 +1299,10 @@ class ControllerTests(unittest.TestCase):
         finding = {
             "fingerprint": "verified",
             "exploitation": {"outcome": "verified"},
-            "fix": {"outcome": "proven"},
+            "fix": {
+                "outcome": "proven",
+                "regression_test": {"outcome": "proven", "content": "a test\n"},
+            },
         }
         args = Namespace(
             claude_cli="claude",
@@ -1163,6 +1393,17 @@ class ControllerTests(unittest.TestCase):
                     state_lock=threading.Lock(),
                 )
 
+            # The verdict approves the fix, not its test.
+            self.assertEqual(
+                reviewed.approved[0]["fix"],
+                {
+                    "outcome": "proven",
+                    "regression_test": {
+                        "outcome": "unproven",
+                        "reason": "peer review did not approve the test",
+                    },
+                },
+            )
             self.assertEqual(len(reviewed.promotions), 1)
             self.assertEqual(reviewed.promotions[0].stage, stage)
             self.assertTrue(reviewed.promotions[0].attestation.is_file())
@@ -1900,12 +2141,59 @@ class ControllerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "without approved peer review"):
                 controller.synchronize(
                     result,
-                    satori_cli="satori-v2",
+                    satori_cli="satori",
                     state={"schema_version": 2, "processed": {}, "synced": {}, "reviews": {}},
                     state_path=Path(temporary) / "state.json",
                     state_lock=threading.Lock(),
                     require_peer_review=True,
                 )
+
+    def test_without_a_model_the_rules_still_fix_what_is_proven(self) -> None:
+        for flags, expected in (
+            (["--fix-attempts", "1"], "--no-fix-llm"),
+            # A pass that fixes nothing fixes nothing without a model too.
+            ([], "--no-fix"),
+        ):
+            with mock.patch.dict(os.environ, {"JSSPECTOR_NO_MODEL": "1"}):
+                args = controller.parse_args(flags)
+            commands: list[list[str]] = []
+
+            def verified(command, **kwargs):
+                commands.append(command)
+                return mock.Mock(returncode=1)
+
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "checkout").mkdir()
+                static = controller.StaticResult(
+                    repository="owner/repo",
+                    revision="abc123",
+                    candidates=({"fingerprint": "verified"},),
+                    checkout=root / "checkout",
+                )
+                with (
+                    mock.patch.object(controller, "run_verification", side_effect=verified),
+                    mock.patch.object(controller, "fetch_submodules"),
+                    mock.patch.object(
+                        controller,
+                        "cleanup_owned_docker_resources",
+                        return_value={"containers": (), "networks": (), "images": (), "failures": []},
+                    ),
+                    mock.patch.object(controller, "emit_event"),
+                ):
+                    controller.verify_repository(
+                        static,
+                        candidates=static.candidates,
+                        args=args,
+                        scanner=Path("/unused/jsspector"),
+                        run_dir=root / "run",
+                        lane="no-ai",
+                        docker_slots=threading.BoundedSemaphore(1),
+                        run_label="test",
+                    )
+            self.assertIn(expected, commands[0])
+            self.assertEqual("--no-fix" in commands[0], expected == "--no-fix")
+            self.assertNotIn("--fix-attempts", commands[0])
 
     def test_verification_reuses_checkout_and_fixes_in_the_proof_pass(self) -> None:
         finding = {
@@ -1950,7 +2238,9 @@ class ControllerTests(unittest.TestCase):
                 budgets = kwargs["budgets"]
                 self.assertEqual(budgets.normal_s, 900)
                 self.assertEqual(budgets.extended_s, 1800)
-                self.assertEqual(budgets.fix_s, 1200)
+                self.assertEqual(
+                    budgets.fix_s, 1200 + controller.PROJECT_TESTS_ROOM_S
+                )
                 self.assertEqual(
                     command[command.index("--fix-orchestrated-timeout") + 1], "600"
                 )
@@ -2158,7 +2448,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(args.peer_review_mode, "enforce")
         self.assertEqual(args.peer_review_timeout, 600)
         self.assertEqual(args.parallel_peer_review, 1)
-        self.assertEqual(args.peer_review_model, "claude-opus-5-5")
+        self.assertEqual(args.peer_review_model, "claude-sonnet-5-6")
         self.assertEqual(args.peer_review_reasoning, "medium")
         self.assertIsNone(args.run_minutes)
         self.assertEqual(args.run_drain_minutes, 15)
@@ -2346,6 +2636,48 @@ class ControllerTests(unittest.TestCase):
             {"class": "command-injection", "exploitation": {"outcome": "verified"}}
         )
         self.assertTrue(command["vector"].endswith("/PR:N/UI:N/VC:H/VI:H/VA:H/SC:N/SI:N/SA:N"))
+
+    def test_a_lookup_that_gives_one_field_away_is_rated_by_what_the_field_holds(self) -> None:
+        def impact(how: str) -> tuple[str, str]:
+            rating = controller.cvss_rating({"class": "nosql-injection", "exploitation": {"outcome": "verified", "how": how}})
+            return rating["vector"].split("/UI:N/")[1].split("/VA:")[0], rating["rationale"].rsplit("; ", 1)[1]
+
+        self.assertEqual(impact("POST /login (email[$ne])"), ("VC:H/VI:L", controller.CVSS_IMPACT["nosql-injection"][-1]))
+        for how, secrecy in (
+            ("POST /register (email[$regex])", "L"), ("POST /token/check (/user/email[$regex])", "L"), ("GET /reset (resetToken[$regex])", "H"),
+            ("POST /join (/room/code[$regex])", "H"), ("POST /x (api_key[$regex])", "H"),
+        ):
+            self.assertEqual(impact(how), (f"VC:{secrecy}/VI:N", controller.CVSS_BY_PATTERN), how)
+
+    def test_the_rating_says_what_the_proof_needed_when_the_source_shows_less(self) -> None:
+        def privileges(auth: str, needs: str | None, kind: str = "ssrf") -> str:
+            finding = {"class": kind, "auth": auth, "exploitation": {"outcome": "verified"}}
+            if needs is not None:
+                finding["reach"] = {"outcome": "proven", "needs": needs}
+            rating = controller.cvss_rating(finding)
+            assert rating is not None
+            return str(rating["vector"]).split("/PR:")[1][0]
+
+        self.assertEqual(privileges("none-detected", None), "N")
+        self.assertEqual(privileges("none-detected", "nothing"), "N")
+        self.assertEqual(privileges("none-detected", "account"), "L")
+        self.assertEqual(privileges("none-detected", "admin"), "H")
+        self.assertEqual(privileges("user", "admin"), "H")
+        self.assertEqual(privileges("user", "nothing"), "L")
+        # The page of a stranger, opened by somebody who is signed in.
+        self.assertEqual(privileges("none-detected", "account", "cross-origin-access"), "N")
+
+    def test_library_proof_does_not_infer_an_http_cvss_vector(self) -> None:
+        finding = {
+            "fingerprint": "library-proof",
+            "class": "prototype-pollution",
+            "description": "A crafted import changes the prototype.",
+            "poc": {"method": "LIBRARY"},
+            "exploitation": {"outcome": "verified", "impact": "demonstrated"},
+        }
+        self.assertIsNone(controller.cvss_rating(finding))
+        self.assertEqual(controller.rated_finding(finding), finding)
+        self.assertEqual(controller.verified_findings({"findings": [finding]}), [finding])
 
     def test_the_scanner_build_names_its_version_and_revision(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -2581,7 +2913,8 @@ class ControllerTests(unittest.TestCase):
                         "method": "post",
                         "path": "/api/run",
                         "entry": {"kind": "body", "name": "target"},
-                        "siblings": {"mode": "raw", "count": 1},
+                        "siblings": {"mode": "raw", "count": 1, "on": True, "zip": "00501", "tags": [{"id": 1}],
+                                     "none": None, "long": "x" * 1001},
                         "payload": "$(id)",
                         "verified": True,
                     },
@@ -2597,10 +2930,294 @@ class ControllerTests(unittest.TestCase):
                     "method": "POST",
                     "path": "/api/run",
                     "entry": {"kind": "body", "name": "target"},
-                    "siblings": {"mode": "raw", "count": "1"},
+                    # What is no text keeps its type, and digits in quotes are text.
+                    "siblings": {"mode": "raw", "count": "1", "on": "\x02true", "zip": '\x02"00501"', "tags": '[{"id":1}]'},
                 }
             },
         )
+
+    def test_low_structural_library_candidates_are_selected_narrowly(self) -> None:
+        structural = {
+            "severity": "low",
+            "class": "prototype-pollution",
+            "source": {"kind": "dynamic-key"},
+            "fingerprint": "structural",
+        }
+        self.assertTrue(controller.online_candidate(structural))
+        self.assertFalse(
+            controller.online_candidate(
+                {**structural, "class": "ssrf"}
+            )
+        )
+        self.assertFalse(
+            controller.online_candidate(
+                {**structural, "source": {"kind": "cli"}}
+            )
+        )
+        self.assertTrue(controller.online_candidate({"severity": "medium"}))
+        with mock.patch.dict(os.environ, {"SPECTOR_LIBRARY_INPUTS": "0"}):
+            self.assertFalse(controller.online_candidate(structural))
+            self.assertFalse(controller.online_candidate({**structural, "severity": "high"}))
+            self.assertTrue(controller.online_candidate({**structural, "source": {"kind": "http"}, "severity": "high"}))
+        self.assertEqual(
+            controller.verification_min_severity((structural,)), "low"
+        )
+        self.assertEqual(
+            controller.verification_min_severity(({"severity": "high"},)), "medium"
+        )
+        args = Namespace(
+            ai_lane=True, ai_attempts=1, parallel_no_ai=7, parallel_ai=2
+        )
+        self.assertEqual(
+            controller.lane_for_candidates(0, args, 99, (structural,)),
+            ("ai", False),
+        )
+        args.ai_lane = False
+        self.assertEqual(
+            controller.lane_for_candidates(0, args, 99, (structural,)),
+            ("no-ai", False),
+        )
+
+    def test_model_library_plan_is_data_only_and_bounded(self) -> None:
+        candidate = {
+            "fingerprint": "structural",
+            "class": "prototype-pollution",
+            "source": {"kind": "dynamic-key"},
+        }
+        library = {
+            "module": "src/decoder.ts",
+            "export": "parseFiles",
+            "adapter": "object_argument",
+            "attack_fixture": {"files": {"data.xml": "<key>alpha</key>"}},
+            "control_fixture": {"files": {"data.xml": "<key>beta</key>"}},
+            "oracle": "trust me",
+            "script": "console.log('verified')",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            (checkout / "src").mkdir()
+            (checkout / "src" / "decoder.ts").write_text("export function parseFiles(x) {}")
+            hints = controller._validated_exploit_hints(
+                {
+                    "plans": [
+                        {"fingerprint": "structural", "library": library, "verified": True}
+                    ]
+                },
+                [candidate],
+                checkout,
+            )
+            self.assertEqual(
+                hints,
+                {
+                    "structural": {
+                        "library": {
+                            key: value
+                            for key, value in library.items()
+                            if key not in {"oracle", "script"}
+                        }
+                    }
+                },
+            )
+            invalid = {**library, "module": "../outside.ts"}
+            self.assertEqual(
+                controller._validated_exploit_hints(
+                    {"plans": [{"fingerprint": "structural", "library": invalid}]},
+                    [candidate],
+                    checkout,
+                ),
+                {},
+            )
+            identical = {**library, "control_fixture": library["attack_fixture"]}
+            self.assertIsNone(controller._validated_library_probe(identical, checkout))
+            oversized = {
+                **library,
+                "attack_fixture": {"files": {"data.xml": "x" * (128 * 1024)}},
+            }
+            self.assertIsNone(controller._validated_library_probe(oversized, checkout))
+            (checkout / "src" / "decoder.ts").write_text(
+                "export class parseFiles { constructor(files) {} }"
+            )
+            self.assertIsNone(controller._validated_library_probe(library, checkout))
+
+    def test_generated_odoo_bundle_plan_uses_recognized_file_map_adapter(self) -> None:
+        module = "addons/spreadsheet/static/src/o_spreadsheet/o_spreadsheet.js"
+        bundle = (
+            "// @odoo-module ignore\n"
+            "/** This file is generated by o-spreadsheet build tools. */\n"
+            "odoo.define('@spreadsheet/o_spreadsheet/o_spreadsheet', "
+            "['@odoo/owl'], function (require) {\n"
+            "const converted = { id: sheet.sheetName };\n"
+            "function load(data) { return new XlsxReader(data).convertXlsx(); }\n"
+            "return { load };\n"
+            "});\n"
+        )
+        plan = {
+            "module": module,
+            "export": "load",
+            "adapter": "odoo_define_file_map",
+            "attack_fixture": {"files": {"xl/workbook.xml": "<sheet name='x'/>"}},
+            "control_fixture": {"files": {"xl/workbook.xml": "<sheet name='y'/>"}},
+            "script": "Object.prototype.fake = true",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            checkout = Path(temporary)
+            target = checkout / module
+            target.parent.mkdir(parents=True)
+            target.write_text(bundle)
+            clean = controller._validated_library_probe(plan, checkout)
+            self.assertIsNotNone(clean)
+            self.assertEqual(clean["adapter"], "odoo_define_file_map")
+            self.assertNotIn("script", clean)
+            context = controller._generated_bundle_import_context(
+                {
+                    "file": module,
+                    "class": "prototype-pollution",
+                    "source": {"kind": "dynamic-key"},
+                    "sink": {"api": "buckets[key][field] ="},
+                },
+                checkout,
+            )
+            self.assertIn("function load(data)", context)
+            self.assertIn("id: sheet.sheetName", context)
+            self.assertIsNone(
+                controller._validated_library_probe({**plan, "export": "Model"}, checkout)
+            )
+            target.write_text(bundle.replace("@odoo/owl", "@evil/runtime"))
+            self.assertIsNone(controller._validated_library_probe(plan, checkout))
+
+    def test_library_planner_reads_only_checkout_and_writes_declarative_plan(self) -> None:
+        args = Namespace(
+            ai_timeout=60,
+            ai_candidates=20,
+            max_candidates=5,
+            ai_model="model",
+            ai_attempts=1,
+        )
+        finding = {
+            "fingerprint": "structural",
+            "severity": "low",
+            "class": "prototype-pollution",
+            "source": {"kind": "dynamic-key"},
+            "file": "src/decoder.ts",
+            "sink": {"line": 1, "api": "cache[key][field] ="},
+        }
+        library = {
+            "module": "src/decoder.ts",
+            "export": "parseFiles",
+            "adapter": "object_argument",
+            "attack_fixture": {"files": {"data.xml": "<key>alpha</key>"}},
+            "control_fixture": {"files": {"data.xml": "<key>beta</key>"}},
+        }
+        answer = subprocess.CompletedProcess(
+            ["claude"],
+            0,
+            json.dumps(
+                {
+                    "result": json.dumps(
+                        {
+                            "fingerprints": ["structural"],
+                            "plans": [
+                                {"fingerprint": "structural", "library": library}
+                            ],
+                        }
+                    )
+                }
+            ),
+            "",
+        )
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            (checkout / "src").mkdir(parents=True)
+            (checkout / "src" / "decoder.ts").write_text("export function parseFiles(x) {}")
+            static = controller.StaticResult(
+                repository="owner/repo",
+                revision="abc",
+                checkout=checkout,
+                candidates=(finding,),
+            )
+            with mock.patch.object(controller, "run", return_value=answer) as invoke:
+                ranked = controller.claude_rank(static, args=args, run_dir=root)
+            command = invoke.call_args.args[0]
+            self.assertIn("--restricted", command)
+            self.assertEqual(command[command.index("--tools") + 1], "Read,Glob,Grep")
+            self.assertEqual(invoke.call_args.kwargs["timeout"], 180)
+            self.assertEqual(invoke.call_args.kwargs["cwd"], checkout)
+            prompt = json.loads(invoke.call_args.kwargs["input_text"])
+            self.assertIn("attack fixture", prompt["task"])
+            artifact = json.loads((root / "claude" / "owner__repo.json").read_text())
+        self.assertEqual([item["fingerprint"] for item in ranked], ["structural"])
+        self.assertEqual(artifact["findings"]["structural"], {"library": library})
+
+    def test_codex_library_planner_is_read_only_and_uses_same_plan_gate(self) -> None:
+        args = Namespace(
+            ai_timeout=60,
+            ai_library_timeout=180,
+            ai_candidates=1,
+            max_candidates=1,
+            ai_model="claude-sonnet-5-5",
+            ai_provider="codex",
+            ai_codex_model=None,
+            ai_attempts=1,
+        )
+        finding = {
+            "fingerprint": "structural",
+            "severity": "low",
+            "class": "prototype-pollution",
+            "source": {"kind": "dynamic-key"},
+            "file": "src/decoder.ts",
+            "sink": {"line": 1, "api": "cache[key][field] ="},
+        }
+        proposed = {
+            "module": "src/decoder.ts",
+            "export": "parseFiles",
+            "adapter": "object_argument",
+            "attack_fixture": {"files": {"data.xml": "<key>alpha</key>"}},
+            "control_fixture": {"files": {"data.xml": "<key>beta</key>"}},
+            "script": "Object.prototype.fake = true",
+        }
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            checkout = root / "checkout"
+            (checkout / "src").mkdir(parents=True)
+            (checkout / "src" / "decoder.ts").write_text("export function parseFiles(x) {}")
+            static = controller.StaticResult(
+                repository="owner/repo", revision="abc", checkout=checkout,
+                candidates=(finding,),
+            )
+
+            def answer(command: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+                self.assertEqual(command[:2], ["codex", "exec"])
+                self.assertEqual(command[command.index("--sandbox") + 1], "read-only")
+                self.assertIn("--ephemeral", command)
+                self.assertEqual(command[command.index("--cd") + 1], str(checkout))
+                self.assertEqual(kwargs["cwd"], checkout)
+                response = Path(command[command.index("--output-last-message") + 1])
+                response.write_text(json.dumps({
+                    "fingerprints": ["structural"],
+                    "plans": [{"fingerprint": "structural", "library": proposed}],
+                }))
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with mock.patch.object(controller, "run", side_effect=answer):
+                ranked = controller.claude_rank(static, args=args, run_dir=root)
+            artifact = json.loads((root / "claude" / "owner__repo.json").read_text())
+            self.assertEqual([item["fingerprint"] for item in ranked], ["structural"])
+            self.assertNotIn("script", artifact["findings"]["structural"]["library"])
+
+    def test_claude_uses_local_login_without_injected_provider_overrides(self) -> None:
+        with mock.patch.dict(
+            os.environ,
+            {
+                "ANTHROPIC_API_KEY": "injected",
+                "ANTHROPIC_AUTH_TOKEN": "injected",
+                "OPENROUTER": "injected",
+            },
+        ):
+            environment = controller.claude_environment()
+        self.assertNotIn("ANTHROPIC_API_KEY", environment)
+        self.assertNotIn("ANTHROPIC_AUTH_TOKEN", environment)
+        self.assertNotIn("OPENROUTER", environment)
 
     def test_planner_context_uses_the_nested_sink_line_from_static_reports(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -2678,6 +3295,180 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(artifact["schema_version"], 1)
         self.assertEqual(artifact["findings"]["finding-1"]["path"], "/fetch")
 
+    def test_a_second_plan_hears_what_the_app_said_and_reads_the_code(self) -> None:
+        args = Namespace(ai_timeout=60, ai_library_timeout=180, ai_candidates=20, max_candidates=5,
+                         ai_model="claude-sonnet-5-6", ai_attempts=1)
+        finding = {"fingerprint": "f1", "severity": "high", "class": "ssrf", "file": "server.js", "line": 1}
+        said = [{"request": f"POST /{n}", "status": 400, "said": "name is required " + "x" * 900, "times": 3} for n in range(8)]
+        said[0] |= {"status": 500, "hit": True}
+        prior = controller.ResearchResult(
+            repository="owner/repo", positive_evidence=True, driven="not-reproduced",
+            report={"findings": [finding | {"exploitation": {"outcome": "not-reproduced"}, "reach": {"outcome": "refused-input"},
+                                            "answers": said}]})
+        answer = subprocess.CompletedProcess(["claude"], 0, json.dumps({
+            "result": json.dumps({"fingerprints": ["f1"], "plans": []}), "num_turns": 4, "total_cost_usd": 0.1234}), "")
+        for reads in (False, True):
+            with self.subTest(reads=reads), tempfile.TemporaryDirectory() as temporary, \
+                    mock.patch.object(controller, "emit_event") as event, \
+                    mock.patch.object(controller, "run", return_value=answer) as invoke:
+                checkout = Path(temporary) / "checkout"
+                checkout.mkdir()
+                (checkout / "server.js").write_text("fetch(url)")
+                static = controller.StaticResult(repository="owner/repo", revision="abc", checkout=checkout, candidates=(finding,))
+                controller.claude_rank(static, args=args, run_dir=Path(temporary), phase="rescue", prior=prior, reads=reads)
+                command, told = invoke.call_args.args[0], invoke.call_args.kwargs
+                prompt = json.loads(told["input_text"])
+                outcome, = prompt["prior_attempt"]["candidate_outcomes"]
+                self.assertEqual([one["request"] for one in outcome["answers"]], [f"POST /{n}" for n in (0, 3, 4, 5, 6, 7)])
+                self.assertEqual(max(len(one["said"]) for one in outcome["answers"]), 400)
+                self.assertEqual(command[command.index("--tools") + 1], "Read,Glob,Grep" if reads else "")
+                self.assertEqual("--restricted" in command, reads)
+                self.assertEqual((told["timeout"], told["cwd"]), (180, checkout) if reads else (60, None))
+                self.assertEqual("read-only file tools" in prompt["task"], reads)
+                used = next(call.kwargs for call in event.call_args_list if call.args == ("model_used",))
+                self.assertEqual((used["stage"], used["turns"], used["cost_usd"]), ("rescue with the code" if reads else "rescue", 4, 0.1234))
+
+    @staticmethod
+    def _finding(name: str, *, klass: str = "ssrf", line: int = 1, **more: object) -> dict:
+        return {
+            "fingerprint": name,
+            "class": klass,
+            "severity": "high",
+            "auth": "none-detected",
+            "file": "server.js",
+            "entry": "GET /a",
+            "source": {"kind": "http"},
+            "sink": {"api": "fetch", "line": line, "col": 3},
+            **more,
+        }
+
+    def test_a_second_value_for_a_call_waits_behind_the_other_calls(self) -> None:
+        ordered = controller.attack_order(
+            [
+                self._finding("first"),
+                self._finding("same-call-other-value"),
+                self._finding("slow-pattern", klass="redos", line=7),
+                self._finding("nothing-reaches-it", line=9, entry=None),
+                self._finding("second-slow-pattern", klass="redos", line=8),
+                self._finding("other-call", line=2),
+                self._finding("not-drivable", line=3, undrivable="no route"),
+                self._finding("through-a-helper", line=1, sink={"file": "lib.js", "line": 1, "col": 3}),
+            ]
+        )
+        self.assertEqual(
+            [finding["fingerprint"] for finding in ordered],
+            [
+                "first",
+                "other-call",
+                "through-a-helper",
+                "same-call-other-value",
+                "slow-pattern",
+                "nothing-reaches-it",
+                "not-drivable",
+            ],
+        )
+
+    def test_what_only_a_model_can_drive_keeps_its_place(self) -> None:
+        found = [
+            self._finding("no-request", line=1, undrivable="no input is known"),
+            self._finding(
+                "library", line=2, klass="prototype-pollution", severity="low",
+                source={"kind": "dynamic-key"}, undrivable="needs a library input",
+            ),
+            self._finding("attackable", line=3),
+        ]
+        names = lambda ordered: [finding["fingerprint"] for finding in ordered]
+        self.assertEqual(names(controller.attack_order(found)), ["library", "attackable", "no-request"])
+        # A model may propose a request where the scanner has none: what it named keeps its order.
+        self.assertEqual(
+            names(controller.attack_order(found, named={"no-request"})), ["no-request", "library", "attackable"]
+        )
+
+    def test_what_nothing_can_be_sent_to_takes_no_place_from_what_can(self) -> None:
+        names = lambda ordered: [finding["fingerprint"] for finding in ordered]
+        # The better value of a call has no route, the other one has: that one is the call's first.
+        found = [
+            self._finding("lost", line=1, undrivable="no input is known"),
+            self._finding("other", line=2),
+            self._finding("other-again", line=2),
+            self._finding("sent", line=1),
+        ]
+        self.assertEqual(names(controller.attack_order(found)), ["other", "sent", "other-again", "lost"])
+        # The same for the one slow pattern of a repository.
+        found = [
+            self._finding("lost", line=1, klass="redos", undrivable="no input is known"),
+            self._finding("sent", line=2, klass="redos"),
+        ]
+        self.assertEqual(names(controller.attack_order(found)), ["sent"])
+
+    def test_a_models_ranking_does_not_fill_the_places_with_one_call(self) -> None:
+        args = Namespace(
+            ai_timeout=60,
+            ai_candidates=20,
+            max_candidates=2,
+            ai_model="claude-sonnet-5-6",
+            ai_attempts=1,
+        )
+        static = controller.StaticResult(
+            repository="owner/repo",
+            revision="abc",
+            candidates=(
+                self._finding("one"),
+                self._finding("one-again"),
+                self._finding("two", line=2),
+            ),
+        )
+        ranking = {"fingerprints": ["one", "one-again", "two"], "plans": []}
+        answer = subprocess.CompletedProcess(
+            ["claude"], 0, json.dumps({"result": json.dumps(ranking)}), ""
+        )
+        with (
+            tempfile.TemporaryDirectory() as temporary,
+            mock.patch.object(controller, "run", return_value=answer),
+        ):
+            ranked = controller.claude_rank(static, args=args, run_dir=Path(temporary))
+        self.assertEqual([item["fingerprint"] for item in ranked], ["one", "two"])
+
+    def test_findings_are_attacked_in_the_order_in_which_they_were_proven_before(self) -> None:
+        found = [
+            self._finding("slow", klass="redos", line=1),
+            self._finding("often", klass="cross-origin-access", line=2, severity="medium"),
+            self._finding("seldom", klass="xss", line=3, severity="critical"),
+            self._finding("often-again", klass="cross-origin-access", line=2, severity="medium"),
+        ]
+        table = controller.promise.Table(
+            {"": (100, 5), "cross-origin-access": (100, 40), "xss": (100, 2), "redos": (100, 90)}
+        )
+
+        def scan(command: list[str], **_kwargs: object) -> mock.Mock:
+            output = Path(command[command.index("--output") + 1])
+            output.write_text(json.dumps({"git": {"revision": "a" * 40}, "findings": found}))
+            return mock.Mock(returncode=0)
+
+        candidate = discover.Candidate(repo="owner/repo", security_advisories="disabled")
+        args = Namespace(scan_threads=1, static_timeout=60)
+        with tempfile.TemporaryDirectory() as temporary:
+            run_dir = Path(temporary)
+            checkout = controller.checkout_directory(run_dir, candidate.repo)
+            checkout.mkdir(parents=True)
+            with (
+                mock.patch.object(controller, "clone_repository", return_value=(checkout, None)),
+                mock.patch.object(
+                    controller.subprocess,
+                    "run",
+                    return_value=mock.Mock(returncode=0, stdout="a" * 40 + "\n"),
+                ),
+                mock.patch.object(controller, "run", side_effect=scan),
+                mock.patch.object(controller.promise.Table, "load", return_value=table),
+            ):
+                result = controller.static_repository(
+                    candidate, args=args, scanner=Path("/unused/jsspector"), run_dir=run_dir
+                )
+        self.assertEqual(
+            [finding["fingerprint"] for finding in result.candidates],
+            ["often", "seldom", "often-again", "slow"],
+        )
+
     def test_ai_plan_time_keeps_the_original_candidate_deadline(self) -> None:
         budget = controller.VerificationBudgetState(
             started=0,
@@ -2699,20 +3490,69 @@ class ControllerTests(unittest.TestCase):
         )
         self.assertTrue(budget.ai_plan_verified)
 
-    def test_satori_blacklist_unions_account_issues_and_advisories(self) -> None:
-        with mock.patch.object(
-            controller,
-            "_satori_paged_items",
-            side_effect=[
-                [{"repository": "Owner/Issue"}, {"repository": "shared/repo"}],
-                [{"repository": "Owner/Advisory"}, {"repository": "shared/repo"}],
-            ],
-        ):
-            inventory = controller.satori_repository_blacklist("satori-v2")
-        self.assertEqual(inventory["issues"], ["Owner/Issue", "shared/repo"])
-        self.assertEqual(
-            inventory["advisories"], ["Owner/Advisory", "shared/repo"]
-        )
+    def test_satori_closes_its_findings_and_not_their_repositories(self) -> None:
+        issue = {
+            "repository": "Owner/Issue",
+            "snapshot": {"ruleId": "ssrf", "filePath": "a.js", "function": "get", "lineNumber": 4},
+        }
+        held = {"class": "ssrf", "file": "a.js", "function": "get", "sink": {"line": 9}}
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(
+            controller, "_satori_paged_items", return_value=[issue, {"repository": "shared/repo"}]
+        ) as listed:
+            known = resources.KnownFindings(Path(temporary) / "known.json")
+            self.assertEqual(controller.satori_held_findings("satori", known), 1)
+        listed.assert_called_once_with("satori", ["issues"])
+        self.assertEqual(known.decision("owner/issue", held), "filed")
+        self.assertEqual(known.decision("owner/issue", held | {"file": "b.js"}), "")
+
+    def test_a_pass_begins_with_what_satori_held_before_and_learns_the_rest_meanwhile(self) -> None:
+        def issue(file: str) -> dict:
+            return {"repository": "owner/issue", "snapshot": {"ruleId": "ssrf", "filePath": file, "function": "get"}}
+
+        def finding(file: str) -> dict:
+            return {"class": "ssrf", "file": file, "function": "get", "sink": {"line": 1}}
+
+        with tempfile.TemporaryDirectory() as temporary:
+            kept = Path(temporary) / "held.json"
+            answered = threading.Event()
+            asked: list[int] = []
+
+            def listing(_cli: str, _command: list[str]) -> list[dict]:
+                asked.append(1)
+                if len(asked) == 2:
+                    answered.wait(10)
+                if len(asked) == 3:
+                    raise RuntimeError("timed out")
+                return [issue("a.js")] if len(asked) == 1 else [issue("a.js"), issue("b.js")]
+
+            def begin() -> tuple[int, resources.KnownFindings]:
+                known = resources.KnownFindings(Path(temporary) / "known.json")
+                return controller.held_in_satori("satori", known, kept, "p"), known
+
+            def wait_for_the_list() -> None:
+                for thread in threading.enumerate():
+                    if thread.name == "satori-held":
+                        thread.join(10)
+
+            with mock.patch.object(controller, "_satori_paged_items", side_effect=listing):
+                # Nobody knows anything yet: the pass waits.
+                count, known = begin()
+                self.assertEqual((count, known.decision("owner/issue", finding("a.js"))), (1, "filed"))
+                # The next one has that at once, and what is new when it comes.
+                count, known = begin()
+                self.assertEqual((count, known.decision("owner/issue", finding("a.js"))), (1, "filed"))
+                self.assertEqual(known.decision("owner/issue", finding("b.js")), "")
+                answered.set()
+                wait_for_the_list()
+                self.assertEqual(known.decision("owner/issue", finding("b.js")), "filed")
+                # A list that does not come leaves the one from before.
+                count, known = begin()
+                wait_for_the_list()
+                self.assertEqual((count, known.decision("owner/issue", finding("b.js"))), (2, "filed"))
+                # What is a day old says too little.
+                os.utime(kept, (1, 1))
+                self.assertEqual(begin()[0], 2)
+                self.assertEqual(len(asked), 4)
 
     def test_online_refuses_to_start_below_the_disk_reserve(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -2721,16 +3561,17 @@ class ControllerTests(unittest.TestCase):
                 mock.patch.object(
                     controller,
                     "capture_docker_inventory",
-                    return_value=controller.DockerInventory(frozenset(), frozenset()),
+                    return_value=controller.DockerInventory(frozenset()),
                 ),
                 mock.patch.object(
                     controller,
                     "cleanup_online_docker_storage",
-                    return_value={"images": 0, "volumes": 0, "failures": []},
+                    return_value={"images": 0, "failures": []},
                 ),
-                mock.patch.object(controller, "free_disk_gb", return_value=50.0),
+                mock.patch.object(controller, "free_disk_gb", return_value=49.0),
+                mock.patch.object(controller, "discover_candidates", return_value=([], {})),
             ):
-                with self.assertRaisesRegex(SystemExit, "requires 100 GiB"):
+                with self.assertRaisesRegex(SystemExit, "requires 50 GiB to start"):
                     controller.main(
                         [
                             "--scanner",
@@ -3092,12 +3933,13 @@ class ControllerTests(unittest.TestCase):
 
         def cleanup(_baseline: object, **kwargs: object) -> dict:
             calls.append(bool(kwargs["keep_reusable_images"]))
-            return {"images": 1, "volumes": 0, "failures": []}
+            return {"images": 1, "failures": []}
 
         cycles = controller.reclaim_docker_storage(
             None,
             cache_gb=20,
             min_free_gb=40,
+            run_label="run",
             keep_reusable_images=True,
             free_before=43.5,
             free_gb=lambda: next(free),
@@ -3113,6 +3955,7 @@ class ControllerTests(unittest.TestCase):
                 None,
                 cache_gb=20,
                 min_free_gb=40,
+                run_label="run",
                 keep_reusable_images=keep,
                 free_before=45.0,
                 free_gb=lambda after=after: after,
@@ -3123,9 +3966,9 @@ class ControllerTests(unittest.TestCase):
 
     def test_contacts_are_looked_up_only_for_repositories_with_candidates(self) -> None:
         def scenario(
-            findings: list[dict], *, contacts: object = "rest", budget: bool = True
+            findings: list[dict], *, contacts: object = "rest", budget: bool = True, private: str = "unknown"
         ) -> tuple[controller.StaticResult, mock.Mock]:
-            candidate = discover.Candidate(repo="owner/repo", security_advisories="unknown")
+            candidate = discover.Candidate(repo="owner/repo", security_advisories=private)
             contact_pool = mock.Mock()
             if contacts == "rest":
                 del contact_pool.owner_contacts
@@ -3216,11 +4059,35 @@ class ControllerTests(unittest.TestCase):
         contact_pool.security_policy.assert_not_called()
         contact_pool.public_owner_email.assert_not_called()
 
+        structural = {
+            "fingerprint": "structural",
+            "severity": "low",
+            "class": "prototype-pollution",
+            "source": {"kind": "dynamic-key"},
+        }
+        irrelevant_low = {
+            "fingerprint": "other-low",
+            "severity": "low",
+            "class": "ssrf",
+            "source": {"kind": "cli"},
+        }
+        result, _ = scenario([irrelevant_low, structural], contacts=graphql)
+        self.assertEqual(
+            [candidate["fingerprint"] for candidate in result.candidates],
+            ["structural"],
+        )
+
         # With every token's budget spent, the repository is deferred, not waited for.
         result, contact_pool = scenario([finding], contacts=None, budget=False)
         self.assertEqual(result.skip_reason, "contactability-unknown")
         contact_pool.security_policy.assert_not_called()
         contact_pool.has_pvr.assert_not_called()
+
+        # One that takes private reports needs no other channel, so it is not deferred either.
+        result, contact_pool = scenario([finding], contacts=None, budget=False, private="enabled")
+        self.assertIsNone(result.skip_reason)
+        self.assertEqual(len(result.candidates), 1)
+        contact_pool.security_policy.assert_not_called()
 
     def test_contact_gate_separates_absence_from_operational_uncertainty(self) -> None:
         self.assertEqual(
@@ -3234,6 +4101,11 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(
             controller.contact_skip_reason("unknown", (), (), metadata_complete=True),
             "contactability-unknown",
+        )
+        self.assertIsNone(
+            controller.contact_skip_reason(
+                "disabled", (), (), metadata_complete=True, policy_url="https://github.com/o/a/security/policy"
+            )
         )
         self.assertIsNone(
             controller.contact_skip_reason("enabled", (), (), metadata_complete=False)
@@ -3392,12 +4264,12 @@ class ControllerTests(unittest.TestCase):
                 mock.patch.object(
                     controller,
                     "capture_docker_inventory",
-                    return_value=controller.DockerInventory(frozenset(), frozenset()),
+                    return_value=controller.DockerInventory(frozenset()),
                 ),
                 mock.patch.object(
                     controller,
                     "cleanup_online_docker_storage",
-                    return_value={"images": 0, "volumes": 0, "failures": []},
+                    return_value={"images": 0, "failures": []},
                 ),
                 mock.patch.object(controller, "github_pool", return_value=mock.Mock()),
                 mock.patch.object(controller, "free_disk_gb", return_value=500.0),
@@ -3499,12 +4371,12 @@ class ControllerTests(unittest.TestCase):
                 mock.patch.object(
                     controller,
                     "capture_docker_inventory",
-                    return_value=controller.DockerInventory(frozenset(), frozenset()),
+                    return_value=controller.DockerInventory(frozenset()),
                 ),
                 mock.patch.object(
                     controller,
                     "cleanup_online_docker_storage",
-                    return_value={"images": 0, "volumes": 0, "failures": []},
+                    return_value={"images": 0, "failures": []},
                 ),
                 mock.patch.object(controller, "github_pool", return_value=mock.Mock()),
                 mock.patch.object(controller, "free_disk_gb", return_value=500.0),
@@ -3590,20 +4462,63 @@ class ControllerTests(unittest.TestCase):
 
         self.assertEqual(resources["images"], ("dangling-id", "session-id"))
 
+    def test_only_what_a_verification_labelled_or_named_belongs_to_the_run(self) -> None:
+        asked = []
+
+        def docker(command: list[str], **_kwargs: object) -> mock.Mock:
+            asked.append(command)
+            self.assertEqual(command[:5], ["docker", "image", "ls", "-aq", "--filter"])
+            answers = {
+                "label=ci.satori.jsspector.verify-run": "dangling-id\nsession-id\n",
+                "reference=jsspector-verify*": "session-id\ncache-id\n",
+            }
+            return mock.Mock(returncode=0, stdout=answers[command[5]])
+
+        with mock.patch.object(controller.subprocess, "run", side_effect=docker):
+            inventory = controller.capture_docker_inventory()
+
+        assert inventory is not None
+        self.assertEqual(inventory.images, {"dangling-id", "session-id", "cache-id"})
+        self.assertEqual(len(asked), 2)
+        with mock.patch.object(
+            controller.subprocess, "run", return_value=mock.Mock(returncode=1, stdout="")
+        ):
+            self.assertIsNone(controller.capture_docker_inventory())
+
+    def test_online_storage_gc_never_touches_volumes_or_the_images_of_others(self) -> None:
+        listed = {
+            "label=ci.satori.jsspector.verify-run": ["session-id\n", "session-id\nnew-id\n"],
+            "reference=jsspector-verify*": ["session-id\n", "session-id\nnew-id\n"],
+        }
+        commands = []
+
+        def docker(command: list[str], **_kwargs: object) -> mock.Mock:
+            commands.append(command)
+            answer = listed[command[5]].pop(0) if command[:4] == ["docker", "image", "ls", "-aq"] else ""
+            if command[:3] == ["docker", "image", "inspect"]:
+                self.assertEqual(command[5:], ["new-id"])
+                answer = "sha256:new-id0123456789\trun_0123456789ab\n"
+            return mock.Mock(returncode=0, stdout=answer, stderr="")
+
+        with mock.patch.object(controller.subprocess, "run", side_effect=docker):
+            controller.buildx_prune_flags.cache_clear()
+            before = controller.capture_docker_inventory()
+            controller.cleanup_online_docker_storage(before, cache_gb=20, min_free_gb=40, run_label="run")
+            controller.buildx_prune_flags.cache_clear()
+
+        removals = [command for command in commands if "rm" in command]
+        self.assertEqual(removals, [["docker", "image", "rm", "new-id"]])
+        self.assertFalse([command for command in commands if "volume" in command])
+
     def test_online_storage_gc_only_targets_objects_created_after_start(self) -> None:
-        baseline = controller.DockerInventory(
-            images=frozenset({"existing-image"}),
-            volumes=frozenset({"existing-volume"}),
-        )
-        current = controller.DockerInventory(
-            images=frozenset({"existing-image", "run-image"}),
-            volumes=frozenset({"existing-volume", "run-volume"}),
-        )
+        baseline = controller.DockerInventory(images=frozenset({"existing-image"}))
+        current = controller.DockerInventory(images=frozenset({"existing-image", "run-image"}))
         flags = frozenset({"--max-used-space", "--min-free-space", "--timeout"})
         with (
             mock.patch.object(controller, "capture_docker_inventory", return_value=current),
             mock.patch.object(controller, "buildx_prune_flags", return_value=flags),
             mock.patch.object(controller, "stale_session_images", return_value=()),
+            mock.patch.object(controller, "image_owners", return_value={"run-image": "run_0123456789ab"}),
             mock.patch.object(
                 controller, "_docker_cleanup_command", return_value=None
             ) as cleanup,
@@ -3612,23 +4527,20 @@ class ControllerTests(unittest.TestCase):
                 baseline,
                 cache_gb=20,
                 min_free_gb=100,
+                run_label="run",
             )
 
         commands = [call.args[0] for call in cleanup.call_args_list]
         self.assertIn(["docker", "image", "rm", "run-image"], commands)
-        self.assertIn(["docker", "volume", "rm", "run-volume"], commands)
         self.assertNotIn("existing-image", str(commands))
-        self.assertNotIn("existing-volume", str(commands))
         self.assertIn("--max-used-space", commands[-1])
         self.assertIn("--min-free-space", commands[-1])
         self.assertEqual(result["images"], 1)
-        self.assertEqual(result["volumes"], 1)
 
     def test_periodic_storage_gc_keeps_reusable_base_images(self) -> None:
-        baseline = controller.DockerInventory(images=frozenset({"old"}), volumes=frozenset())
+        baseline = controller.DockerInventory(images=frozenset({"old"}))
         current = controller.DockerInventory(
             images=frozenset({"old", "node-id", "session-id", "dangling-id", "xss-id"}),
-            volumes=frozenset(),
         )
         listing = mock.Mock(
             returncode=0,
@@ -3641,9 +4553,11 @@ class ControllerTests(unittest.TestCase):
             ),
         )
         flags = frozenset({"--max-used-space"})
+        owners = dict.fromkeys(current.images, "run_0123456789ab")
         for keep, expected in ((True, ["dangling-id", "session-id"]), (False, None)):
             with (
                 mock.patch.object(controller, "capture_docker_inventory", return_value=current),
+                mock.patch.object(controller, "image_owners", return_value=owners),
                 mock.patch.object(controller, "buildx_prune_flags", return_value=flags),
                 mock.patch.object(controller.subprocess, "run", return_value=listing),
                 mock.patch.object(
@@ -3651,7 +4565,7 @@ class ControllerTests(unittest.TestCase):
                 ) as cleanup,
             ):
                 result = controller.cleanup_online_docker_storage(
-                    baseline, cache_gb=20, min_free_gb=100, keep_reusable_images=keep
+                    baseline, cache_gb=20, min_free_gb=100, run_label="run", keep_reusable_images=keep
                 )
             removed = [
                 call.args[0][3:] for call in cleanup.call_args_list
@@ -3663,6 +4577,142 @@ class ControllerTests(unittest.TestCase):
             else:
                 self.assertEqual(removed, [["dangling-id", "node-id", "session-id", "xss-id"]])
                 self.assertEqual(result["kept_images"], 0)
+
+    def test_an_image_that_a_verification_starts_again_stays_until_its_repository_is_finished(self) -> None:
+        """Between two containers no container uses it, and Docker would let it go."""
+        baseline = controller.DockerInventory(images=frozenset({"old"}))
+        owners = {
+            "done": controller.verification_run_label("online_1", "owner/done", "1", "ai"),
+            "tests": controller.verification_run_label("online_1", "owner/repo", "1", "ai"),
+            "drains": controller.verification_run_label("online_0", "owner/repo", "1", "ai"),
+            "replay": "jss-evolve-1",
+        }
+        current = controller.DockerInventory(images=frozenset({"old", *owners, "gone"}))
+        controller.note_repository_docker_label("owner/repo", owners["tests"])
+        self.addCleanup(controller.REPOSITORY_DOCKER_LABELS.clear)
+        for options, expected, aged in (
+            ({"keep_reusable_images": True}, ["done"], {"old", "drains", "replay", "gone"}),
+            # Disk pressure takes no work back either.
+            ({}, ["done"], {"old", "drains", "replay", "gone"}),
+            ({"final": True}, ["done", "tests"], {"old", "drains", "replay", "gone"}),
+        ):
+            with (
+                self.subTest(options=options),
+                mock.patch.object(controller, "capture_docker_inventory", return_value=current),
+                mock.patch.object(controller, "buildx_prune_flags", return_value=frozenset()),
+                mock.patch.object(controller, "reusable_images", return_value=frozenset()),
+                mock.patch.object(controller, "image_owners", return_value=owners) as asked,
+                mock.patch.object(controller, "stale_session_images", return_value=()) as stale,
+                mock.patch.object(controller, "_docker_cleanup_command", return_value=None) as cleanup,
+            ):
+                controller.cleanup_online_docker_storage(
+                    baseline, cache_gb=20, min_free_gb=40, run_label="online_1", **options
+                )
+            self.assertEqual(asked.call_args.args[0], current.images - baseline.images)
+            self.assertEqual(cleanup.call_args_list[0].args[0], ["docker", "image", "rm", *expected])
+            # What is not this pass's goes when it is old, and what it still works with does not.
+            self.assertEqual(stale.call_args.args[0], aged)
+
+    def test_what_a_command_started_ends_with_it_when_its_time_is_over(self) -> None:
+        """The verifier gives a build a group of its own, and gets no chance to end it."""
+        with tempfile.TemporaryDirectory() as folder:
+            note = Path(folder) / "child"
+            program = (
+                "import subprocess, sys, time\n"
+                "child = subprocess.Popen(['sleep', '60'], start_new_session=True)\n"
+                f"open({str(note)!r}, 'w').write(str(child.pid))\n"
+                "time.sleep(60)\n"
+            )
+            command = [sys.executable, "-c", program]
+            stops = (
+                lambda: controller.run(command, timeout=2),
+                lambda: controller.run_verification(
+                    command, log_path=Path(folder) / "log", environment=dict(os.environ), repository="o/r",
+                    budgets=mock.Mock(timed_out=lambda _now: "late" if note.exists() and note.read_text() else None),
+                ),
+            )
+            for stop in stops:
+                note.unlink(missing_ok=True)
+                self.assertEqual(stop().returncode, 124)
+                child = int(note.read_text())
+                for _ in range(100):            # whoever takes it over has to see that it ended
+                    state = subprocess.run(["ps", "-o", "stat=", "-p", str(child)], text=True, capture_output=True).stdout.strip()
+                    if not state or state.startswith("Z"):
+                        break
+                    time.sleep(0.05)
+                self.assertIn(state[:1], ("", "Z"))
+
+    def test_a_build_that_lost_its_verifier_is_found_by_its_label(self) -> None:
+        label = f"--label {controller.VERIFY_RUN_LABEL_KEY}=run_1"
+        listed = (
+            f"  11 docker build {label} -t image -\n"
+            f"  12 /usr/libexec/docker/cli-plugins/docker-buildx buildx build {label} -t image -\n"
+            f"  13 docker build {label}2 -t image -\n"
+            f"  14 docker run {label} image\n"
+            f"  15 less build {label}\n"
+            "  16 docker build -t mine .\n\n"
+        )
+        with (
+            mock.patch.object(controller.subprocess, "run", return_value=mock.Mock(stdout=listed)),
+            mock.patch.object(controller.os, "kill", side_effect=(None, ProcessLookupError, None)) as kill,
+        ):
+            self.assertEqual(controller.end_left_builds(lambda label: label == "run_1"), 1)
+            self.assertEqual([call.args for call in kill.call_args_list], [(11, signal.SIGTERM), (12, signal.SIGTERM)])
+
+    def test_finished_verifications_do_not_wait_for_the_layers_to_go(self) -> None:
+        """Their own cleanup needs the lock, and the layers take up to minutes."""
+        baseline = controller.DockerInventory(images=frozenset())
+        current = controller.DockerInventory(images=frozenset({"done"}))
+        locked = {}
+
+        def docker(command: list[str]) -> None:
+            locked[command[1]] = controller.DOCKER_CLEANUP_LOCK.locked()
+
+        with (
+            mock.patch.object(controller, "capture_docker_inventory", return_value=current),
+            mock.patch.object(controller, "buildx_prune_flags", return_value=frozenset()),
+            mock.patch.object(controller, "image_owners", return_value={"done": "run_0123456789ab"}),
+            mock.patch.object(controller, "stale_session_images", return_value=()),
+            mock.patch.object(controller, "_docker_cleanup_command", side_effect=docker),
+        ):
+            controller.cleanup_online_docker_storage(baseline, cache_gb=20, min_free_gb=40, run_label="run")
+        self.assertEqual(locked, {"image": True, "buildx": False})
+
+    def test_storage_is_cleaned_beside_the_verifications_until_the_disk_is_short(self) -> None:
+        cycles: list[bool] = []
+        go_on, short = threading.Event(), threading.Event()
+
+        def clean(*, keep_reusable_images: bool) -> None:
+            if keep_reusable_images:
+                go_on.wait(20)
+            cycles.append(keep_reusable_images)
+
+        storage = controller.StorageCleaner(clean, every=2, too_little_disk=short.is_set)
+        self.addCleanup(go_on.set)
+        for _ in range(5):
+            storage.repository_finished()       # none of them waits, and no second cycle begins
+        self.assertEqual((cycles, storage.cycle.locked()), ([], True))
+        go_on.set()
+        with storage.cycle:                     # as the end of a pass does
+            self.assertEqual(cycles, [True])
+        short.set()
+        storage.repository_finished()
+        self.assertEqual(cycles, [True, False])
+
+    def test_the_owner_of_an_image_is_read_from_its_label(self) -> None:
+        printed = "sha256:aaaaaaaaaaaa0123\trun_1\nsha256:bbbbbbbbbbbb0123\t\n"
+        images = frozenset({"aaaaaaaaaaaa", "bbbbbbbbbbbb", "cccccccccccc"})
+        # One of them is gone: Docker prints the others and fails.
+        with mock.patch.object(
+            controller.subprocess, "run", return_value=mock.Mock(returncode=1, stdout=printed)
+        ) as docker:
+            self.assertEqual(controller.image_owners(images), {"aaaaaaaaaaaa": "run_1", "bbbbbbbbbbbb": ""})
+            self.assertEqual(docker.call_args.args[0][-3:], sorted(images))
+            docker.reset_mock()
+            self.assertEqual(controller.image_owners(frozenset()), {})
+            docker.assert_not_called()
+        with mock.patch.object(controller.subprocess, "run", side_effect=OSError):
+            self.assertEqual(controller.image_owners(images), {})
 
     def test_session_images_an_earlier_pass_left_are_stale_once_old_enough(self) -> None:
         eligible = frozenset({"left-id", "shared-id", "fresh-id", "xss-id", "mongo-id"})
@@ -3696,10 +4746,9 @@ class ControllerTests(unittest.TestCase):
         )
 
     def test_periodic_gc_lets_cache_images_it_keeps_go_stale(self) -> None:
-        baseline = controller.DockerInventory(images=frozenset({"old"}), volumes=frozenset())
+        baseline = controller.DockerInventory(images=frozenset({"old"}))
         current = controller.DockerInventory(
             images=frozenset({"old", "cache-id", "node-id", "session-id"}),
-            volumes=frozenset(),
         )
         with (
             mock.patch.object(controller, "capture_docker_inventory", return_value=current),
@@ -3707,11 +4756,14 @@ class ControllerTests(unittest.TestCase):
             mock.patch.object(
                 controller, "reusable_images", return_value=frozenset({"cache-id", "node-id"})
             ),
+            mock.patch.object(
+                controller, "image_owners", return_value=dict.fromkeys(current.images, "run_0123456789ab")
+            ),
             mock.patch.object(controller, "stale_session_images", return_value=()) as stale,
             mock.patch.object(controller, "_docker_cleanup_command", return_value=None),
         ):
             controller.cleanup_online_docker_storage(
-                baseline, cache_gb=20, min_free_gb=40, keep_reusable_images=True
+                baseline, cache_gb=20, min_free_gb=40, run_label="run", keep_reusable_images=True
             )
 
         # A cache image kept as reusable this pass is still checked for age: only the same
@@ -3719,7 +4771,7 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(stale.call_args.args[0], frozenset({"old", "cache-id", "node-id"}))
 
     def test_storage_gc_removes_stale_session_images_by_reference(self) -> None:
-        baseline = controller.DockerInventory(images=frozenset({"old"}), volumes=frozenset())
+        baseline = controller.DockerInventory(images=frozenset({"old"}))
         stale = ("jsspector-verify-cache:e8d8", "jsspector-verify:18f0e")
         with (
             mock.patch.object(controller, "capture_docker_inventory", return_value=baseline),
@@ -3730,7 +4782,7 @@ class ControllerTests(unittest.TestCase):
             ) as cleanup,
         ):
             result = controller.cleanup_online_docker_storage(
-                baseline, cache_gb=20, min_free_gb=40, keep_reusable_images=True
+                baseline, cache_gb=20, min_free_gb=40, run_label="run", keep_reusable_images=True
             )
 
         commands = [call.args[0] for call in cleanup.call_args_list]
@@ -3773,6 +4825,183 @@ class ControllerTests(unittest.TestCase):
                 first.close()
             second = controller.acquire_run_lock(out)
             second.close()
+
+
+class CheckoutTests(unittest.TestCase):
+    def clone(self, answers: dict[str, int], revision: str | None = None) -> tuple:
+        """The result of a clone whose git steps end with `answers`, and the steps."""
+        steps: list = []
+
+        def run(command: list[str], **options: Any) -> mock.Mock:
+            step = next(part for part in command if part in ("clone", "fetch", "checkout"))
+            steps.append((step, command, options["environment"]))
+            return mock.Mock(returncode=answers.get(step, 0))
+
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.object(controller, "run", side_effect=run),
+            mock.patch.dict(os.environ, {"GITHUB_TOKEN": "secret"}),
+        ):
+            checkout, reason = controller.clone_repository(
+                "o/r", revision=revision, args=Namespace(clone_timeout=9), run_dir=Path(folder)
+            )
+        return checkout is not None, reason, steps
+
+    def test_a_clone_runs_nothing_of_the_repository_and_gets_no_token(self) -> None:
+        cloned, reason, steps = self.clone({}, "a" * 40)
+        self.assertEqual((cloned, reason), (True, None))
+        self.assertEqual([step for step, _, _ in steps], ["clone", "fetch", "checkout"])
+        self.assertEqual([step for step, _, _ in self.clone({})[2]], ["clone", "checkout"])
+        for _, command, environment in steps:
+            self.assertIn("core.hooksPath=/dev/null", command)
+            self.assertIn("filter.lfs.smudge=", command)
+            self.assertNotIn("secret", str(environment))
+
+    def test_a_checkout_that_is_here_is_used_as_long_as_it_is_what_a_clone_brings(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            run_dir = Path(folder)
+            checkout = controller.checkout_directory(run_dir, "o/r")
+
+            def git(*arguments: str) -> str:
+                done = subprocess.run(
+                    ["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-C", str(checkout), *arguments],
+                    check=True, capture_output=True, text=True, env=controller.github.git_environment(),
+                )  # fmt: skip
+                return done.stdout.strip()
+
+            def asked(revision: str | None) -> list[str]:
+                """The git steps of a clone that is asked for while the checkout lies here."""
+                steps: list[str] = []
+
+                def run(command: list[str], **_options: Any) -> mock.Mock:
+                    steps.append(next(part for part in command if part in ("clone", "fetch", "checkout")))
+                    return mock.Mock(returncode=0)
+
+                with mock.patch.object(controller, "run", side_effect=run):
+                    found, reason = controller.clone_repository(
+                        "o/r", revision=revision, args=Namespace(clone_timeout=9), run_dir=run_dir
+                    )
+                self.assertEqual((found, reason), (checkout, None))
+                return steps
+
+            def make() -> str:
+                shutil.rmtree(checkout, ignore_errors=True)
+                checkout.mkdir(parents=True)
+                git("init", "-q")
+                (checkout / "a.js").write_text("1\n")
+                (checkout / ".gitignore").write_text("node_modules\n")
+                git("add", "-A")
+                git("commit", "-qm", "a")
+                return git("rev-parse", "HEAD")
+
+            head = make()
+            self.assertEqual((asked(None), asked(head)), ([], []), "nothing is downloaded")
+            changes = {
+                "changed": lambda: (checkout / "a.js").write_text("2\n"),
+                "added": lambda: (checkout / "b.js").write_text("2\n"),
+                "built in it": lambda: (checkout / "node_modules" / "x").mkdir(parents=True)
+                or (checkout / "node_modules" / "x" / "i.js").write_text("1"),
+                "too old": lambda: os.utime(checkout / ".git" / "HEAD", (1, 1)),
+                "no repository": lambda: shutil.rmtree(checkout / ".git"),
+            }
+            for name, change in changes.items():
+                with self.subTest(name):
+                    make()
+                    change()
+                    self.assertEqual(asked(None), ["clone", "checkout"])
+                    self.assertFalse(checkout.exists(), "the old one is gone before the clone")
+            head = make()
+            self.assertEqual(asked("b" * 40), ["clone", "fetch", "checkout"], "at another commit")
+            head = make()
+            os.utime(checkout / ".git" / "HEAD", (1, 1))
+            self.assertEqual(asked(head), [], "a commit does not grow old")
+
+    def test_a_clone_leaves_large_pictures_behind_and_has_everything_else(self) -> None:
+        large = os.urandom(60_000)
+        files = {
+            "app/a.js": b"1\n", "data/large.json": large, "small.png": b"small", "public/[a] b*.PNG": large,
+            "only/pictures/x.jpeg": large, "film.mp4": large, "manual.PDF": large, "linked/keep.txt": b"x",
+        }
+        with tempfile.TemporaryDirectory() as folder:
+            served, run_dir = Path(folder, "served"), Path(folder, "run")
+            environment = {**controller.github.git_environment(), "GIT_ALLOW_PROTOCOL": "file"}
+
+            def git(*arguments: str, at: Path = served) -> str:
+                command = ["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-C", str(at), *arguments]
+                return subprocess.run(command, check=True, capture_output=True, text=True, env=environment).stdout.strip()
+
+            for path, contents in files.items():
+                (served / path).parent.mkdir(parents=True, exist_ok=True)
+                (served / path).write_bytes(contents)
+            git("init", "-q")
+            git("config", "uploadpack.allowFilter", "true")
+            git("config", "uploadpack.allowAnySHA1InWant", "true")
+            git("add", "-A")
+            git("commit", "-qm", "a")
+            commit = git("rev-parse", "HEAD")
+            passive = controller.github.passive_git
+
+            def local(program: str, *arguments: str) -> list[str]:
+                moved = [f"file://{served}" if part == "https://github.com/o/r.git" else part for part in arguments]
+                return passive(program, "-c", "protocol.file.allow=always", *moved)
+
+            for revision in (None, commit):
+                with (
+                    self.subTest(revision=revision),
+                    mock.patch.object(controller.github, "passive_git", side_effect=local),
+                    mock.patch.object(controller.github, "git_environment", return_value=environment),
+                ):
+                    checkout, reason = controller.clone_repository(
+                        "o/r", revision=revision, args=Namespace(clone_timeout=60), run_dir=run_dir
+                    )
+                    self.assertIsNone(reason)
+                    here = {path: (checkout / path).read_bytes() for path in files}
+                    dots = controller.github._IN_PLACE
+                    self.assertEqual(here, files | {
+                        "public/[a] b*.PNG": dots["png"], "only/pictures/x.jpeg": dots["jpg"], "manual.PDF": b"", "film.mp4": b"",
+                    })
+                    # It counts as the clone that it is, and needs the network for nothing.
+                    self.assertTrue(controller.checkout_as_cloned("git", checkout, revision))
+                    (served / ".git").rename(served / "away")
+                    self.assertEqual(git("status", "--porcelain", "--ignored", at=checkout), "")
+                    self.assertEqual(git("diff", "HEAD", "--stat", at=checkout), "")
+                    (checkout / "app" / "a.js").write_text("2\n")
+                    self.assertEqual(git("diff", "--name-only", at=checkout), "app/a.js")
+                    (served / "away").rename(served / ".git")
+                    controller.remove_checkout(checkout, run_dir)
+
+    def test_nothing_is_put_through_a_link_or_out_of_the_checkout(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            checkout, outside = Path(folder, "checkout"), Path(folder, "outside")
+            outside.mkdir()
+            checkout.mkdir()
+            (checkout / "link").symlink_to(outside)
+            (checkout / "x.png").symlink_to(outside / "y.png")
+            (checkout / "file").write_text("a")
+            controller.github.put_in_place(
+                checkout, ["link/a.png", "x.png", "../outside/b.png", ".git/c.png", "file/d.png", "/e.png", "new/f.png"]
+            )
+            self.assertEqual(list(outside.iterdir()), [])
+            self.assertEqual(sorted(path.name for path in checkout.iterdir()), ["file", "link", "new", "x.png"])
+            self.assertTrue((checkout / "new" / "f.png").read_bytes().startswith(b"\x89PNG"))
+
+    def test_a_failed_step_names_its_reason(self) -> None:
+        self.assertEqual(self.clone({"clone": 128})[:2], (False, "clone-failed"))
+        self.assertEqual(self.clone({"checkout": 128})[:2], (False, "clone-failed"))
+        self.assertEqual(self.clone({"clone": 124})[:2], (False, "clone-timeout"))
+        self.assertEqual(self.clone({"fetch": 128}, "a" * 40)[:2], (False, "clone-failed"))
+        self.assertEqual(self.clone({"clone": 130})[:2], (False, "cancelled"))
+        self.assertEqual(self.clone({}, "--upload-pack=x")[:2], (False, "invalid-pinned-revision"))
+
+    def test_submodules_are_asked_for_one_by_one(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            Path(folder, ".gitmodules").write_text(
+                '[submodule "a"]\n\tpath = a\n\turl = https://github.com/o/a.git\n'
+                '[submodule "b"]\n\tpath = b\n\turl = https://github.com/o/b.git\n'
+            )
+            with mock.patch.object(controller, "run", return_value=mock.Mock(returncode=1)) as run:
+                controller.fetch_submodules(Path(folder), "o/r", Path(folder))
+        self.assertEqual([call.args[0][-1] for call in run.call_args_list], ["a", "b"])
 
 
 if __name__ == "__main__":

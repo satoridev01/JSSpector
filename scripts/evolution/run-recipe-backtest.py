@@ -120,7 +120,7 @@ def environment_for(configuration: str) -> dict[str, str]:
     enabled = CONFIGURATIONS[configuration]
     environment = os.environ.copy()
     # Non-interactive SSH and CI shells often omit user-installed binaries even though both
-    # `cargo` and `satori-v2` are installed in their standard per-user locations.  The backtest
+    # `cargo` and `satori` are installed in their standard per-user locations.  The backtest
     # hydrates pinned Satori evidence, so silently measuring an empty matrix without the CLI would
     # be a false result.
     path = environment.get("PATH", "")
@@ -649,7 +649,7 @@ def main() -> int:
         parser.error("--fix-timeout must be at least 60 seconds")
     root = Path(__file__).resolve().parents[2]
     preflight = environment_for("no-recipes")
-    for program in ("cargo", "satori-v2"):
+    for program in ("cargo", "satori"):
         if shutil.which(program, path=preflight["PATH"]) is None:
             parser.error(
                 f"{program} is required for pinned backtest hydration; "

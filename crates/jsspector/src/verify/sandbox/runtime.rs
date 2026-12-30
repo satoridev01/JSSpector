@@ -1,3 +1,4 @@
+use super::start_workspace::Workspace;
 use super::*;
 use crate::verify::sink_binding;
 
@@ -61,6 +62,7 @@ pub(super) fn prepare_local_app(
         install_command(package_manager),
         tool_dir,
         home_dir,
+        None,
     );
     if let Some(original) = original_manifest {
         std::fs::write(&manifest_path, original)
@@ -87,7 +89,7 @@ pub(super) fn prepare_local_app(
             // can pin an otherwise ordinary transitive dependency to a prohibited remote tarball, so
             // keep it out of this registry-only fallback and restore it byte-for-byte afterwards.
             let original_locks = temporarily_remove_npm_lockfiles(install_root)?;
-            let repair_result = run_local_setup(install_root, &repair, tool_dir, home_dir);
+            let repair_result = run_local_setup(install_root, &repair, tool_dir, home_dir, None);
             let manifest_restore = if let Some(original) = original_manifest {
                 std::fs::write(&manifest_path, original)
                     .map_err(|error| format!("restoring {}: {error}", manifest_path.display()))
@@ -108,6 +110,7 @@ pub(super) fn prepare_local_app(
             &build_command(package_manager, script),
             tool_dir,
             home_dir,
+            None,
         )?;
     }
     Ok(())
@@ -407,10 +410,6 @@ pub(super) fn redirects_back_to_auth(body: &str) -> bool {
     })
 }
 
-pub(super) fn is_gate_refusal(status: u16) -> bool {
-    matches!(status, 401 | 403 | 301 | 302 | 303 | 307 | 308)
-}
-
 /// Published first-run login passwords from source-controlled environment templates. A verifier
 /// must satisfy an application's real authentication precondition, but must never read an
 /// operator's `.env` or invent/forge a credential. Only conventional login-password variables in
@@ -616,6 +615,11 @@ pub(super) fn isolate_local_command(
     home_dir: &std::path::Path,
     tool_dir: Option<&std::path::Path>,
 ) -> Result<(), String> {
+    // The last door: whatever comes here without `--local` was meant for a container. The tests of
+    // the local runtime start it without that option, with projects of their own.
+    if !cfg!(test) && !local_runtime_requested() {
+        return Err("the project's own code runs in containers only".to_owned());
+    }
     std::fs::create_dir_all(home_dir).map_err(|error| {
         format!(
             "creating private verifier home {}: {error}",
@@ -886,6 +890,7 @@ pub(super) fn run_local_setup(
     script: &str,
     tool_dir: Option<&std::path::Path>,
     home_dir: &std::path::Path,
+    limit: Option<std::time::Duration>,
 ) -> Result<(), String> {
     let mut command = Command::new("sh");
     isolate_local_command(&mut command, home_dir, tool_dir)?;
@@ -894,9 +899,10 @@ pub(super) fn run_local_setup(
         .current_dir(root)
         .env("CI", "true")
         .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0");
-    let output = command
-        .output()
-        .map_err(|error| format!("running local setup `{script}`: {error}"))?;
+    let output = run_within(command, limit).map_err(|stop| match stop {
+        BuildStop::NotRun(error) => format!("running local setup `{script}`: {error}"),
+        BuildStop::TimedOut(_) => format!("local setup `{script}` did not finish in time"),
+    })?;
     if output.status.success() {
         Ok(())
     } else {
@@ -1070,7 +1076,11 @@ pub(super) fn plant_local_files(canary: &Canary) -> Result<Vec<std::path::PathBu
         ),
         (
             std::path::PathBuf::from("/tmp/jss-sink-binding.js"),
-            local_helper_source(sink_binding::PRELOAD_JS),
+            local_helper_source(sink_binding::RECORDER_JS),
+        ),
+        (
+            std::path::PathBuf::from("/tmp/jss-routes.js"),
+            routes::RECORDER_JS.as_bytes().to_vec(),
         ),
         (
             std::path::PathBuf::from("/tmp/jss-electron-shim.js"),
@@ -1266,11 +1276,11 @@ pub(super) fn build_image(
     install_workdir: &str,
     workdir: &str,
     tag: &str,
-    canary: &Canary,
     start_command: &str,
     port: u16,
     build_env: &[(String, String)],
     node_image: Option<&str>,
+    marks: &[String],
 ) -> Result<(), String> {
     let context = root
         .to_str()
@@ -1280,7 +1290,7 @@ pub(super) fn build_image(
     // build script, by contrast, belongs to the app actually launched: a standalone server run from
     // a manifest-less subdirectory needs its ancestor's dependencies, not its ancestor's build.
     let image = node_image.map_or_else(|| base_image(install_root), str::to_owned);
-    let pm = package_manager(install_root);
+    let pm = image_package_manager(install_root);
     // The Azure and worker host shims load the application's own source directly, so the app's build
     // step (a webpack/wrangler bundle produced for the deployment host) is dead weight — and running
     // it needs dev-time tooling that may be absent or slow. Skip it when launching through one of them.
@@ -1294,26 +1304,57 @@ pub(super) fn build_image(
     .flatten();
     // The full image of a pinned older Node already bundles the compiler toolchain, and the archived
     // Debian release under it can no longer `apt-get` one.
-    let native_build = slim_image(&image) && needs_native_toolchain(install_root);
-    let bun_spec = declared_bun_spec(app_root).or_else(|| {
+    let mut native_build = slim_image(&image) && needs_native_toolchain(install_root);
+    let mut bun_spec = declared_bun_spec(app_root).or_else(|| {
         (install_root != app_root)
             .then(|| declared_bun_spec(install_root))
             .flatten()
     });
-    let dockerfile = dockerfile(
+    // One of several packages, whose lock file is the one of the workspace: its manager installs there.
+    let folder = install_root.strip_prefix(root).ok();
+    let space = folder.and_then(|folder| Workspace::to_begin_with(root, folder));
+    let (mut pm, mut install_workdir, mut from_root) = (pm, install_workdir.to_owned(), None);
+    if let Some(space) = &space
+        && let Some(folder) = container_dir(std::path::Path::new(&space.folder))
+    {
+        let (manager, bun) = space.served_as(root);
+        (pm, install_workdir, bun_spec) = (manager, folder, bun_spec.or(bun));
+        native_build |= slim_image(&image) && needs_native_toolchain(&root.join(&space.folder));
+        from_root = Some((space.install(), space.build_below()));
+    }
+    let mut build_env = build_env.to_vec();
+    if [root, app_root, install_root]
+        .into_iter()
+        .any(chooses_tools)
+    {
+        build_env.push((NPM_FORCE.to_owned(), "true".to_owned()));
+    }
+    let dockerfile = dockerfile_from(
+        from_root,
         &image,
-        install_workdir,
+        &install_workdir,
         workdir,
-        canary,
         start_command,
         port,
         pm,
         has_build,
         native_build,
         bun_spec.as_deref(),
-        build_env,
+        &build_env,
+        PackageStore::configured(),
+        marks,
     );
     build_from_dockerfile(&dockerfile, tag, context)
+}
+
+/// Lets npm run the scripts of a project that wants another package manager, or another Node, than it
+/// has here (`devEngines`).
+const NPM_FORCE: &str = "npm_config_force";
+
+/// Whether the package in `folder` says which tools its developers have to use.
+fn chooses_tools(folder: &std::path::Path) -> bool {
+    std::fs::read_to_string(folder.join("package.json"))
+        .is_ok_and(|manifest| manifest.contains("\"devEngines\""))
 }
 
 /// The directory whose manifest and lockfile declare the dependencies to install for a launch
@@ -1338,6 +1379,22 @@ pub(super) fn install_path(
         };
     }
     app_path.to_path_buf()
+}
+
+/// The folder in which the package manager begins for the app in `app`: its own package, or the root of
+/// the workspace that it is installed from. And the app's own folder, when it is installed alone from there.
+pub fn install_folder(
+    root: &std::path::Path,
+    app: &std::path::Path,
+) -> (std::path::PathBuf, Option<String>) {
+    let own = install_path(root, app);
+    match Workspace::to_begin_with(root, &own) {
+        Some(space) => {
+            let alone = space.alone().map(str::to_owned);
+            (std::path::PathBuf::from(space.folder), alone)
+        }
+        None => (own, None),
+    }
 }
 
 /// Whether the app may load Node's built-in `node:sqlite` module, which only loads under the
@@ -2071,17 +2128,18 @@ pub(super) fn base_image(root: &std::path::Path) -> String {
     }
 }
 
-/// The lowest Node major `engines.node` of the `package.json` in `root` allows, if it declares one.
+/// The lowest Node major `engines.node` of the `package.json` in `root` allows, or that of the workspace
+/// above it, when `root` itself declares none.
 pub(super) fn declared_engine_major(root: &std::path::Path) -> Option<u32> {
-    std::fs::read_to_string(root.join("package.json"))
-        .ok()
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-        .and_then(|json| {
-            json.get("engines")
-                .and_then(|engines| engines.get("node"))
-                .and_then(|node| node.as_str())
-                .and_then(engine_major)
-        })
+    root.ancestors().take(6).find_map(|folder| {
+        let text = std::fs::read_to_string(folder.join("package.json")).ok()?;
+        let manifest = serde_json::from_str::<serde_json::Value>(&text).ok()?;
+        let counts = folder == root
+            || manifest.get("workspaces").is_some()
+            || folder.join("pnpm-workspace.yaml").is_file();
+        let engine = manifest.get("engines")?.get("node")?.as_str();
+        engine.filter(|_| counts).and_then(engine_major)
+    })
 }
 
 /// The Node image the repository itself asks to run on, when that is not the one [`base_image`]
@@ -2212,11 +2270,13 @@ pub(super) fn node_version_major(version: &str) -> Option<u32> {
 /// Which package manager installs the app's dependencies, chosen by the lockfile present. A yarn or
 /// pnpm project cannot be installed with `npm` (different lockfile, and npm rejects yarn-only
 /// manifest features and strict peer dependencies), so install with the tool the repo targets.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum PackageManager {
     Npm,
     Yarn,
     Pnpm,
+    /// Only for the install in an image ([`image_package_manager`]); npm runs the scripts.
+    Bun,
 }
 
 pub(super) fn package_manager(root: &std::path::Path) -> PackageManager {
@@ -2229,8 +2289,31 @@ pub(super) fn package_manager(root: &std::path::Path) -> PackageManager {
     }
 }
 
+/// [`package_manager`] for the install in an image. npm knows nothing of Bun's lock file: it asked the registry
+/// for all versions of every package, minutes on a slow line, and installed others than the project has.
+pub(super) fn image_package_manager(root: &std::path::Path) -> PackageManager {
+    let has = |name: &str| root.join(name).is_file();
+    match package_manager(root) {
+        PackageManager::Npm
+            if has("bun.lock") && !has("package-lock.json") && !has("npm-shrinkwrap.json") =>
+        {
+            PackageManager::Bun
+        }
+        manager => manager,
+    }
+}
+
+/// Makes `yarn` and `pnpm` commands of the image. Node brought `corepack` along up to version 24. Without
+/// it nothing at all was installed, and nobody said so.
+macro_rules! corepack {
+    () => {
+        "(command -v corepack >/dev/null || npm install --global --force --no-audit --no-fund corepack) && corepack enable"
+    };
+}
+pub(super) const COREPACK: &str = corepack!();
+
 /// The shell command that installs dependencies for a package manager. `corepack` provisions the
-/// yarn/pnpm shim that ships with Node. Each prefers the lockfile-exact path and falls back to a
+/// yarn/pnpm shim. Each prefers the lockfile-exact path and falls back to a
 /// plain install, and tolerates total failure (`|| true`) so a broken install becomes a launch skip
 /// rather than a build error. The npm fallback first attempts a peer-aware install, so a runtime
 /// dependency a package declares only as an (unbundled) peer — the classic `request-promise` ->
@@ -2243,17 +2326,23 @@ pub(super) fn package_manager(root: &std::path::Path) -> PackageManager {
 /// ready but can never execute the real route.
 pub(super) fn install_command(pm: PackageManager) -> &'static str {
     match pm {
-        PackageManager::Npm => {
+        PackageManager::Npm | PackageManager::Bun => {
             "npm ci --no-audit --no-fund || npm install --no-audit --no-fund || npm install --no-audit --no-fund --legacy-peer-deps || npm install --ignore-scripts --legacy-peer-deps --no-audit --no-fund || npm install --omit=dev --ignore-scripts --legacy-peer-deps --no-audit --no-fund || true"
         }
         PackageManager::Yarn => {
-            "corepack enable && (yarn install --frozen-lockfile || yarn install) || true"
+            concat!(
+                corepack!(),
+                " && (yarn install --frozen-lockfile || yarn install) || true"
+            )
         }
         PackageManager::Pnpm => {
             // The plain fallback must relax the frozen lockfile: under `CI=true` pnpm freezes by
             // default, so a lockfile that no longer matches the manifest (a stale `overrides`,
             // added dependency) can only be installed with `--no-frozen-lockfile`.
-            "corepack enable && (pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile) || true"
+            concat!(
+                corepack!(),
+                " && (pnpm install --frozen-lockfile || pnpm install --no-frozen-lockfile) || true"
+            )
         }
     }
 }
@@ -2282,43 +2371,6 @@ pub(super) const NPM_DOCKER_INSTALL: &str = concat!(
     "npm install --omit=dev --ignore-scripts --legacy-peer-deps --no-audit --no-fund || true"
 );
 
-/// One run of a project's own test suite.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ProjectTests {
-    pub passed: bool,
-    pub timed_out: bool,
-    /// The last lines it printed.
-    pub tail: String,
-}
-
-/// The command that runs the app's own `test` script once, non-interactively, when it has a real
-/// one: npm's placeholder (`echo "Error: no test specified" && exit 1`) and watch modes are not.
-pub(super) fn project_test_command(
-    app_root: &std::path::Path,
-    pm: PackageManager,
-) -> Option<String> {
-    let manifest: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(app_root.join("package.json")).ok()?).ok()?;
-    let script = manifest.get("scripts")?.get("test")?.as_str()?.trim();
-    let lower = script.to_ascii_lowercase();
-    if script.is_empty()
-        || lower.contains("no test specified")
-        || lower.contains("--watch")
-        || lower == "exit 0"
-        || lower.starts_with("echo ")
-    {
-        return None;
-    }
-    Some(
-        match pm {
-            PackageManager::Npm => "npm test --silent",
-            PackageManager::Yarn => "yarn test",
-            PackageManager::Pnpm => "pnpm test",
-        }
-        .to_owned(),
-    )
-}
-
 /// The build command for a package manager, run when the app declares a `build` script. A
 /// production server (`next start`, `vite preview`, a compiled `dist/`) serves the build output and
 /// will not start without it. Tolerated failure keeps a sub-step that needs the network (asset
@@ -2335,7 +2387,7 @@ pub(super) fn build_command(pm: PackageManager, script: &str) -> String {
         ""
     };
     match pm {
-        PackageManager::Npm => {
+        PackageManager::Npm | PackageManager::Bun => {
             format!("npm run {script} --if-present{next_fallback} || true")
         }
         PackageManager::Yarn => format!("yarn run {script}{next_fallback} || true"),
@@ -2521,27 +2573,65 @@ pub(super) fn build_from_dockerfile(
     tag: &str,
     context: &str,
 ) -> Result<(), String> {
+    let stock = stock_socket();
+    build_in(
+        &dockerfile_folder()?,
+        dockerfile,
+        tag,
+        context,
+        stock.as_deref(),
+    )
+}
+
+/// [`build_from_dockerfile`] with every file of the context, also those that the project's own
+/// `.dockerignore` leaves out: the one beside the Dockerfile goes before it.
+pub(super) fn build_with_every_file(
+    dockerfile: &str,
+    tag: &str,
+    context: &str,
+) -> Result<(), String> {
+    let folder = dockerfile_folder()?;
+    std::fs::write(folder.path().join("Dockerfile.dockerignore"), "")
+        .map_err(|e| format!("writing the ignore file of the build: {e}"))?;
+    let stock = stock_socket();
+    build_in(&folder, dockerfile, tag, context, stock.as_deref())
+}
+
+/// Leads what the steps of a build fetch by themselves through `JSS_VERIFY_DOWNLOAD_PROXY`, for a
+/// computer whose line has to be shared: programs that a package brings along, fonts. Docker knows
+/// these names, so they change neither the image nor what of it is there already. Only for `https`:
+/// the registry of a step is on its own 127.0.0.1.
+pub(super) fn proxy_arguments(proxy: &str) -> Vec<String> {
+    if !proxy.starts_with("http://") {
+        return Vec::new();
+    }
+    let given = [("HTTPS_PROXY", proxy), ("NO_PROXY", "127.0.0.1,localhost")];
+    let both = given.iter().flat_map(|(name, value)| {
+        [name.to_string(), name.to_ascii_lowercase()].map(|name| (name, value.to_string()))
+    });
+    both.map(|(name, value)| format!("--build-arg={name}={value}"))
+        .collect()
+}
+
+/// What the tag of an image ends with that is made for one change of the code: nobody asks for it twice.
+pub(super) const OF_A_CHANGE: &str = "-change";
+
+/// Builds the image, with the socket of the `stock` for the steps that ask for it.
+pub(super) fn build_in(
+    folder: &tempfile::TempDir,
+    dockerfile: &str,
+    tag: &str,
+    context: &str,
+    stock: Option<&std::path::Path>,
+) -> Result<(), String> {
     use sha2::{Digest, Sha256};
-    use std::io::Write;
-    // Compute this before placing the temporary Dockerfile in the context: an opted-in clean Git
-    // checkout must remain cacheable, and the verifier's own transient input is not source.
-    let cache_tag = (std::env::var("JSS_VERIFY_IMAGE_CACHE").as_deref() == Ok("1"))
+    let keeps = std::env::var("JSS_VERIFY_IMAGE_CACHE").as_deref() == Ok("1");
+    let cache_tag = (keeps && !tag.ends_with(OF_A_CHANGE))
         .then(|| reusable_image_tag(dockerfile, context, &mut Sha256::new()))
         .flatten();
-    // Keep the Dockerfile inside the context. Docker Desktop/BuildKit can lose an external `-f`
-    // tempfile when many builds start concurrently, producing `failed to read dockerfile` even
-    // though the file descriptor is still alive. A context-local tempfile is uploaded with the
-    // same stable build input and is removed when this function returns.
-    let mut file = tempfile::Builder::new()
-        .prefix("jsspector-Dockerfile-")
-        .tempfile_in(context)
-        .map_err(|e| format!("creating the temporary Dockerfile: {e}"))?;
-    file.write_all(dockerfile.as_bytes())
-        .map_err(|e| format!("writing the Dockerfile: {e}"))?;
-    file.flush()
-        .map_err(|e| format!("flushing the Dockerfile: {e}"))?;
+    let file = folder.path().join("Dockerfile");
+    std::fs::write(&file, dockerfile).map_err(|e| format!("writing the Dockerfile: {e}"))?;
     let path = file
-        .path()
         .to_str()
         .ok_or_else(|| "the temporary Dockerfile path is not valid UTF-8".to_owned())?;
     // Persistent application images can contain source and installed dependencies. Keep them only
@@ -2565,6 +2655,13 @@ pub(super) fn build_from_dockerfile(
     command.args(docker_args(&[
         "build", "-t", build_tag, "-f", path, context,
     ]));
+    if dockerfile.contains(STOCK_MOUNT)
+        && let Some(socket) = stock
+    {
+        command.arg(format!("--ssh=jss-stock={}", socket.display()));
+    }
+    let proxy = std::env::var("JSS_VERIFY_DOWNLOAD_PROXY").unwrap_or_default();
+    command.args(proxy_arguments(&proxy));
     let started = std::time::Instant::now();
     super::super::emit_verify_progress("image_build_started", None, None);
     let built = run_within(command, crate::verify::startup::remaining());
@@ -2574,11 +2671,17 @@ pub(super) fn build_from_dockerfile(
         Err(BuildStop::TimedOut(_)) => "timed_out",
         Err(BuildStop::NotRun(_)) => "failed",
     };
-    super::super::emit_verify_progress_timed(
+    let log = match &built {
+        Ok(output) => String::from_utf8_lossy(&output.stderr),
+        Err(BuildStop::TimedOut(log)) => log.into(),
+        Err(BuildStop::NotRun(_)) => "".into(),
+    };
+    super::super::emit_verify_progress_detailed(
         "image_build_finished",
         None,
         Some(status),
         Some(started.elapsed()),
+        &super::build_log::steps(&log),
     );
     let output = match built {
         Ok(output) => output,
@@ -2589,7 +2692,7 @@ pub(super) fn build_from_dockerfile(
             return Err(crate::verify::startup::exhausted_error(&format!(
                 "building the app image had not finished after {}s:\n{}",
                 started.elapsed().as_secs(),
-                tail(&log, 20)
+                tail_of_a_build(&log)
             )));
         }
     };
@@ -2597,7 +2700,7 @@ pub(super) fn build_from_dockerfile(
         let log = String::from_utf8_lossy(&output.stderr);
         return Err(format!(
             "building the app image failed (often a missing build step or native dependency):\n{}",
-            tail(&log, 20)
+            tail_of_a_build(&log)
         ));
     }
     if let Some(cache_tag) = &cache_tag {
@@ -2607,29 +2710,84 @@ pub(super) fn build_from_dockerfile(
     Ok(())
 }
 
+/// A folder for one build's Dockerfile, outside of the context: `COPY . /app` would copy it too, and
+/// a random name in the context made the copied layer, and with it the install behind it, new for
+/// every build of the same project. It is this build's alone: BuildKit uploads the folder that a
+/// Dockerfile is in, and builds that ran at once from one shared folder lost each other's file
+/// (`failed to read dockerfile`).
+pub(super) fn dockerfile_folder() -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix("jsspector-build-")
+        .tempdir()
+        .map_err(|e| format!("creating the folder of the Dockerfile: {e}"))
+}
+
 /// One of the host's concurrent image-build slots, shared by every verifier process of a run
-/// through lock files (`JSS_VERIFY_BUILD_LOCK_DIR`, `JSS_VERIFY_BUILD_SLOTS` of them). Builds are
-/// the heaviest part of a launch: too many at once only slow each other past their budgets. Held
-/// until dropped; without both variables there is no limit.
+/// through lock files (`JSS_VERIFY_BUILD_LOCK_DIR`, `JSS_VERIFY_BUILD_SLOTS` of them), or by every
+/// engine on this computer through their common folder ([`BuildSlots::shared`]). Builds are the
+/// heaviest part of a launch: too many at once only slow each other past their budgets. Held until
+/// dropped, or until the process ends; without either setting there is no limit.
 pub(super) struct BuildSlot {
     _lock: Option<File>,
 }
 
-impl BuildSlot {
-    pub(super) fn acquire() -> Result<Self, String> {
-        let slots = std::env::var("JSS_VERIFY_BUILD_SLOTS")
+/// Where the lock files of the build slots are, and how many there are.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct BuildSlots {
+    pub(super) dir: std::path::PathBuf,
+    pub(super) prefix: &'static str,
+    pub(super) count: usize,
+}
+
+impl BuildSlots {
+    fn configured() -> Option<Self> {
+        if let Some(slots) = shared_folder().and_then(|folder| Self::shared(&folder)) {
+            return Some(slots);
+        }
+        let count = std::env::var("JSS_VERIFY_BUILD_SLOTS")
             .ok()
             .and_then(|value| value.trim().parse::<usize>().ok())
-            .filter(|slots| *slots > 0);
-        let dir = std::env::var_os("JSS_VERIFY_BUILD_LOCK_DIR").map(std::path::PathBuf::from);
-        let (Some(slots), Some(dir)) = (slots, dir) else {
+            .filter(|slots| *slots > 0)?;
+        let dir = std::env::var_os("JSS_VERIFY_BUILD_LOCK_DIR").map(std::path::PathBuf::from)?;
+        Some(Self {
+            dir,
+            prefix: "build-",
+            count,
+        })
+    }
+
+    /// The pool in the engines' common folder: `slots/builds/<n>.lock`, as many as the file `count`
+    /// there says. No such file, no common pool.
+    pub(super) fn shared(folder: &std::path::Path) -> Option<Self> {
+        let dir = folder.join("slots").join("builds");
+        let count = std::fs::read_to_string(dir.join("count"))
+            .ok()?
+            .trim()
+            .parse::<usize>()
+            .ok()
+            .filter(|count| *count > 0)?;
+        Some(Self {
+            dir,
+            prefix: "",
+            count,
+        })
+    }
+
+    pub(super) fn lock_file(&self, index: usize) -> std::path::PathBuf {
+        self.dir.join(format!("{}{index}.lock", self.prefix))
+    }
+}
+
+impl BuildSlot {
+    pub(super) fn acquire() -> Result<Self, String> {
+        let Some(slots) = BuildSlots::configured() else {
             return Ok(Self { _lock: None });
         };
-        std::fs::create_dir_all(&dir).map_err(|e| format!("build slot directory: {e}"))?;
+        std::fs::create_dir_all(&slots.dir).map_err(|e| format!("build slot directory: {e}"))?;
         let mut queued = false;
         loop {
-            for index in 0..slots {
-                let path = dir.join(format!("build-{index}.lock"));
+            for index in 0..slots.count {
+                let path = slots.lock_file(index);
                 let file = OpenOptions::new()
                     .create(true)
                     .truncate(false)
@@ -2659,19 +2817,28 @@ pub(super) enum BuildStop {
     TimedOut(String),
 }
 
-/// Runs `command` to completion, or until `limit` passes, when one is given: then its whole process
-/// group is killed (`docker build` hands the build to a plugin process; killing the client alone
-/// would leave that running) and what it wrote to stderr is returned.
+/// Runs `command` to completion, or until `limit` passes, when one is given.
 pub(super) fn run_within(
     mut command: Command,
     limit: Option<std::time::Duration>,
 ) -> Result<Output, BuildStop> {
-    use std::io::Read;
     let Some(limit) = limit else {
         return command
             .output()
             .map_err(|error| BuildStop::NotRun(error.to_string()));
     };
+    let started = std::time::Instant::now();
+    run_while(command, || started.elapsed() < limit)
+}
+
+/// Runs `command` to completion, or until it may not go on: then its whole process group is killed
+/// (`docker build` hands the build to a plugin process; killing the client alone would leave that
+/// running) and what it wrote to stderr is returned.
+pub(super) fn run_while(
+    mut command: Command,
+    may_go_on: impl Fn() -> bool,
+) -> Result<Output, BuildStop> {
+    use std::io::Read;
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -2699,12 +2866,11 @@ pub(super) fn run_within(
         }
         bytes
     });
-    let deadline = std::time::Instant::now() + limit;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
-            Ok(None) if std::time::Instant::now() >= deadline => break None,
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(200)),
+            Ok(None) if !may_go_on() => break None,
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
             Err(error) => {
                 kill_group(&mut child);
                 return Err(BuildStop::NotRun(error.to_string()));
@@ -2843,13 +3009,29 @@ pub(super) fn count_rows_js(files: &[String], name: &str) -> String {
     )
 }
 
+/// How the name of an app's container begins.
+pub(super) const APP_CONTAINER: &str = "jss-verify-app-";
+
 pub(super) fn exec_in(container: &str, cmd: &[&str]) -> Result<Output, String> {
+    if container.starts_with(APP_CONTAINER)
+        && let Some(output) = super::helper::run(container, cmd)
+    {
+        return Ok(output);
+    }
     let mut args = vec!["exec", container];
     args.extend_from_slice(cmd);
-    Command::new("docker")
+    let mut output = Command::new("docker")
         .args(&args)
         .output()
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // Docker says it where the command's own words would stand when the container is just ending: that is no
+    // answer of the app.
+    if !output.status.success()
+        && super::helper::says_it_has_ended(&String::from_utf8_lossy(&output.stdout))
+    {
+        output.stderr.append(&mut output.stdout);
+    }
+    Ok(output)
 }
 
 /// The last 50 lines of a container's logs (stdout and stderr), for probing and diagnostics.
@@ -2872,6 +3054,7 @@ pub(super) fn tail_logs(name: &str) -> String {
 /// writes the fresh token into the container's private `/tmp` immediately before the app starts.
 /// Keeping the image token-free also lets BuildKit reuse the expensive dependency/build layers
 /// while each finding still receives a new container, marker service, network, and token.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn dockerfile(
     image: &str,
@@ -2885,14 +3068,53 @@ pub(super) fn dockerfile(
     native_build: bool,
     bun_spec: Option<&str>,
     build_env: &[(String, String)],
+    packages: PackageStore,
 ) -> String {
-    // Bake a valid image outside `/tmp`; the launch wrapper copies it into the runtime tmpfs beside
-    // the text canaries, so an image-reencoding sink has an observable found branch.
-    let canary_image_b64 = base64(payload::PLANTED_IMAGE_PNG);
-    let install = if pm == PackageManager::Npm {
-        NPM_DOCKER_INSTALL
-    } else {
-        install_command(pm)
+    dockerfile_from(
+        None,
+        image,
+        install_workdir,
+        workdir,
+        start_command,
+        port,
+        pm,
+        has_build,
+        native_build,
+        bun_spec,
+        build_env,
+        packages,
+        &[],
+    )
+}
+
+/// `from_root` has the commands for an app whose workspace is installed: the one that installs, and the
+/// one that builds the packages that the app needs, in the folder of the code. `marks` are the commands
+/// that put the markers of the findings into the code: behind the install, whose layers stay, and before
+/// the build.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn dockerfile_from(
+    from_root: Option<(String, Option<String>)>,
+    image: &str,
+    install_workdir: &str,
+    workdir: &str,
+    start_command: &str,
+    port: u16,
+    pm: PackageManager,
+    has_build: Option<&str>,
+    native_build: bool,
+    bun_spec: Option<&str>,
+    build_env: &[(String, String)],
+    packages: PackageStore,
+    marks: &[String],
+) -> String {
+    let (from_root, below) = from_root.unzip();
+    let install = &match pm {
+        _ if from_root.is_some() => from_root.unwrap_or_default(),
+        PackageManager::Npm => NPM_DOCKER_INSTALL.to_owned(),
+        PackageManager::Bun => format!(
+            "bun install --frozen-lockfile || bun install || {{ {NPM_WORKSPACE_FIXUP}; {NPM_DOCKER_INSTALL}; }}"
+        ),
+        PackageManager::Yarn | PackageManager::Pnpm => install_command(pm).to_owned(),
     };
     // npm cannot resolve the `workspace:` protocol a monorepo uses to pin its sibling packages, and
     // aborts the whole install the moment it parses one — so even unrelated registry dependencies
@@ -2902,7 +3124,7 @@ pub(super) fn dockerfile(
     // intact: silently stubbing one could bypass security-relevant application behavior. yarn/pnpm
     // understand the protocol and are left as is.
     let workspace_fixup = if pm == PackageManager::Npm {
-        format!("RUN {NPM_WORKSPACE_FIXUP}\n")
+        packages.alone(NPM_WORKSPACE_FIXUP)
     } else {
         String::new()
     };
@@ -2912,23 +3134,28 @@ pub(super) fn dockerfile(
     // deployment's own Dockerfile does) only when a native-build helper is in the tree, so pure-JS
     // apps are not slowed. Tolerant: an apt hiccup degrades to the existing install-skip path.
     let native_toolchain = if native_build {
-        format!("RUN {NATIVE_TOOLCHAIN_INSTALL}\n")
+        packages.fetching("", NATIVE_TOOLCHAIN_INSTALL)
     } else {
         String::new()
     };
     // Bun is distributed as a platform-specific npm package. Install the release requested by the
     // project before dependency installation and build, so Docker and the local verifier execute
-    // the same package scripts instead of letting `npm start` fail at the first `bun` command.
+    // the same package scripts instead of letting `npm start` fail at the first `bun` command. The
+    // project chooses the version, so this belongs to the project's stage of the build.
     let bun_install = bun_spec.map_or_else(String::new, |spec| {
-        format!(
-            "RUN npm install --global {}\n",
-            shell_quote(&format!("bun@{spec}"))
-        )
+        let bun = shell_quote(&format!("bun@{spec}"));
+        packages.fetching("", &format!("npm install --global {bun}"))
     });
-    let build = match has_build {
-        Some(script) => format!("RUN {}\n", build_command(pm, script)),
-        None => String::new(),
-    };
+    // A build may install more: a script of the root that does it for the website beside the server.
+    let below = below
+        .flatten()
+        .map(|steps| packages.fetching("", &logged(&format!("cd /app && {steps}"), marks)));
+    let build = marks_lines(marks, packages)
+        + &below.unwrap_or_default()
+        + &match has_build {
+            Some(script) => packages.fetching("", &logged(&build_command(pm, script), marks)),
+            None => String::new(),
+        };
     // Service connection variables (the MongoDB/Redis URL and friends) a real deployment exports
     // before it builds, set at image-build time as well as run time. A production build step
     // (`next build`, a bundler's data collection) imports the app's own modules, and a module that
@@ -2937,79 +3164,438 @@ pub(super) fn dockerfile(
     // the sink is never reachable. The build never connects (the sidecar is a run-time peer); it only
     // needs the variable present. These are the same values the container gets at run time, so nothing
     // app-specific is introduced. Empty for an app with no detected datastore.
-    let build_env_lines: String = build_env
+    // pnpm reads that setting of npm too, and would fetch the parts of its packages for every platform.
+    let after = |name: &str| pm != PackageManager::Npm && name == NPM_FORCE;
+    let (after_install, before_install): (Vec<_>, Vec<_>) =
+        build_env.iter().partition(|(name, _)| after(name));
+    let lines = |settings: Vec<&(String, String)>| -> String {
+        let lines = settings.into_iter();
+        let lines = lines.filter_map(|(name, value)| dockerfile_env_line(name, value));
+        lines.collect()
+    };
+    let (after_install, build_env_lines) = (lines(after_install), lines(before_install));
+    // This verifier's own files come before the project's: these layers are the same for every
+    // project on the same Node image, so only the first build of a computer makes them. The compiler
+    // stands before them: it is the largest download that projects share, and behind files that
+    // change with a version of this verifier every new version would fetch it again. On a slow line
+    // that ends at the time limit of a build, no layer is kept, and the next build starts over.
+    // The stock of this computer has the compiler, and what asks for it there comes before.
+    let store = packages.alone(&file_line(
+        PACKAGE_STORE_SCRIPT,
+        PACKAGE_STORE_JS.as_bytes(),
+    ));
+    let (store_first, store) = if packages == PackageStore::Stock {
+        (store, String::new())
+    } else {
+        (String::new(), store)
+    };
+    let helpers = [
+        ("/jss-canary-img-fixture", payload::PLANTED_IMAGE_PNG),
+        ("/jss-driver.js", DRIVER_JS.as_bytes()),
+        (
+            super::helper::HELPER_FILE,
+            super::helper::HELPER_JS.as_bytes(),
+        ),
+        ("/jss-socket-driver.js", SOCKET_DRIVER_JS.as_bytes()),
+        ("/jss-mcp-driver.js", MCP_DRIVER_JS.as_bytes()),
+        ("/jss-mcp-bridge.js", MCP_BRIDGE_JS.as_bytes()),
+        ("/jss-marker.js", MARKER_JS.as_bytes()),
+        ("/jss-marker.crt", MARKER_CERT.as_bytes()),
+        ("/jss-marker.key", MARKER_KEY.as_bytes()),
+        ("/jss-service-account.json", SERVICE_ACCOUNT_JSON.as_bytes()),
+        ("/jss-launch-shim.js", LAUNCH_SHIM_JS.as_bytes()),
+        ("/jss-sink-binding.js", sink_binding::PRELOAD_JS.as_bytes()),
+        ("/jss-routes.js", routes::RECORDER_JS.as_bytes()),
+        ("/jss-electron-shim.js", ELECTRON_SHIM_JS.as_bytes()),
+        ("/jss-esm-hook.mjs", LAUNCH_ESM_HOOK_JS.as_bytes()),
+        ("/jss-plugin-host.mjs", PLUGIN_HOST_JS.as_bytes()),
+        ("/jss-db-bootstrap.mjs", DB_BOOTSTRAP_JS.as_bytes()),
+        ("/jss-express-host.mjs", EXPRESS_HOST_JS.as_bytes()),
+        ("/jss-lifecycle-host.mjs", LIFECYCLE_HOST_JS.as_bytes()),
+        ("/jss-route-host.mjs", ROUTE_HOST_JS.as_bytes()),
+        ("/jss-node-red-host.mjs", NODE_RED_HOST_JS.as_bytes()),
+        ("/jss-azure-func-host.cjs", AZURE_FUNC_HOST_JS.as_bytes()),
+        ("/jss-worker-host.mjs", WORKER_HOST_JS.as_bytes()),
+    ]
+    .map(|(path, contents)| file_line(path, contents));
+    let helpers: String = in_few_steps(helpers.into_iter())
         .iter()
-        .filter_map(|(name, value)| dockerfile_env_line(name, value))
+        .map(|commands| packages.alone(commands))
         .collect();
+    let system = packages.fetching(
+        "",
+        "(command -v curl >/dev/null 2>&1 && command -v git >/dev/null 2>&1) || \
+         (apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates git && rm -rf /var/lib/apt/lists/*) || \
+         apk add --no-cache curl ca-certificates git",
+    );
+    let example = packages.alone(ENV_FROM_EXAMPLE);
+    let (npm, yarn) = patience(packages);
+    let headers = packages.alone(&format!("{NODE_HEADERS}; {yarn}"));
+    // From the store the program is fetched with the project's packages, and installed with them.
+    let bun_with_packages = bun_spec.filter(|_| packages == PackageStore::Shared);
+    let bun_install = if bun_with_packages.is_some() {
+        String::new()
+    } else {
+        bun_install
+    };
+    let (stage, lock, install) =
+        packages.install_lines(pm, install, install_workdir, bun_with_packages);
     // Install and build in the directory that owns the manifest and lockfile, then move to the
     // launch directory so the app's `.env` seeding and `CMD` run with its own working directory.
     // When they coincide (an app launched from its own package) this is one directory throughout.
+    // The marker's certificate is trusted only after the install: its key is in this source.
     format!(
-        "FROM {image}\n\
+        "FROM {image}{stage}\n\
          ENV CI=true\n\
          ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0\n\
          ENV TS_NODE_TRANSPILE_ONLY=true\n\
-         {build_env_lines}\
-         RUN (command -v curl >/dev/null 2>&1 && command -v git >/dev/null 2>&1) || \
-         (apt-get update -qq && apt-get install -y -qq --no-install-recommends curl ca-certificates git && rm -rf /var/lib/apt/lists/*) || \
-         apk add --no-cache curl ca-certificates git\n\
+         {store_first}\
+         {system}\
+         {native_toolchain}\
+         {helpers}\
+         {store}\
+         {lock}\
+         {NO_LARGE_DOWNLOADS}\
+         {ANY_VERSION}\
+         {npm}\
+         {headers}\
+         {bun_install}\
          WORKDIR /app\n\
          COPY . /app\n\
+         {build_env_lines}\
          WORKDIR {install_workdir}\n\
-         {native_toolchain}\
-         {bun_install}\
          {workspace_fixup}\
-         RUN {install}\n\
+         {install}\
+         {after_install}\
          WORKDIR {workdir}\n\
-         RUN for example in .env.example .env.sample .env.template; do \
-         if [ ! -e .env ] && [ -f \"$example\" ]; then cp \"$example\" .env; fi; done\n\
+         {example}\
          {build}\
-         RUN echo {canary_image_b64} | base64 -d > /jss-canary-img-fixture\n\
-         RUN echo {} | base64 -d > /jss-driver.js\n\
-         RUN echo {} | base64 -d > /jss-socket-driver.js\n\
-         RUN echo {} | base64 -d > /jss-mcp-driver.js\n\
-         RUN echo {} | base64 -d > /jss-mcp-bridge.js\n\
-         RUN echo {} | base64 -d > /jss-marker.js\n\
-         RUN echo {} | base64 -d > /jss-marker.crt\n\
-         RUN echo {} | base64 -d > /jss-marker.key\n\
-         RUN echo {} | base64 -d > /jss-service-account.json\n\
-         RUN echo {} | base64 -d > /jss-launch-shim.js\n\
-         RUN echo {} | base64 -d > /jss-sink-binding.js\n\
-         RUN echo {} | base64 -d > /jss-electron-shim.js\n\
-         RUN echo {} | base64 -d > /jss-esm-hook.mjs\n\
-         RUN echo {} | base64 -d > /jss-plugin-host.mjs\n\
-         RUN echo {} | base64 -d > /jss-db-bootstrap.mjs\n\
-         RUN echo {} | base64 -d > /jss-express-host.mjs\n\
-         RUN echo {} | base64 -d > /jss-lifecycle-host.mjs\n\
-         RUN echo {} | base64 -d > /jss-route-host.mjs\n\
-         RUN echo {} | base64 -d > /jss-node-red-host.mjs\n\
-         RUN echo {} | base64 -d > /jss-azure-func-host.cjs\n\
-         RUN echo {} | base64 -d > /jss-worker-host.mjs\n\
          ENV NODE_EXTRA_CA_CERTS=/jss-marker.crt\n\
          ENV PORT={port}\n\
          ENV HOST=0.0.0.0\n\
          CMD {start_command}\n",
-        base64(DRIVER_JS.as_bytes()),
-        base64(SOCKET_DRIVER_JS.as_bytes()),
-        base64(MCP_DRIVER_JS.as_bytes()),
-        base64(MCP_BRIDGE_JS.as_bytes()),
-        base64(MARKER_JS.as_bytes()),
-        base64(MARKER_CERT.as_bytes()),
-        base64(MARKER_KEY.as_bytes()),
-        base64(SERVICE_ACCOUNT_JSON.as_bytes()),
-        base64(LAUNCH_SHIM_JS.as_bytes()),
-        base64(sink_binding::PRELOAD_JS.as_bytes()),
-        base64(ELECTRON_SHIM_JS.as_bytes()),
-        base64(LAUNCH_ESM_HOOK_JS.as_bytes()),
-        base64(PLUGIN_HOST_JS.as_bytes()),
-        base64(DB_BOOTSTRAP_JS.as_bytes()),
-        base64(EXPRESS_HOST_JS.as_bytes()),
-        base64(LIFECYCLE_HOST_JS.as_bytes()),
-        base64(ROUTE_HOST_JS.as_bytes()),
-        base64(NODE_RED_HOST_JS.as_bytes()),
-        base64(AZURE_FUNC_HOST_JS.as_bytes()),
-        base64(WORKER_HOST_JS.as_bytes()),
     )
+}
+
+/// The lines of a Dockerfile that put the marks into the code.
+pub(super) fn marks_lines(marks: &[String], packages: PackageStore) -> String {
+    let steps = in_few_steps(marks.iter().cloned());
+    steps
+        .iter()
+        .map(|commands| packages.alone(commands))
+        .collect()
+}
+
+/// `build`, which builds an app with `marks`: what it says is kept in the image, and the marker is known
+/// where a build runs the code of the app. Without marks it stays as it is.
+pub(super) fn logged(build: &str, marks: &[String]) -> String {
+    if marks.is_empty() {
+        return build.to_owned();
+    }
+    // The app's own script may fail, and the app is started all the same: with marks it has to be known.
+    let build = match build.strip_suffix(" || true") {
+        Some(script) => format!("{script} || echo {BUILD_FAILED}"),
+        None => build.to_owned(),
+    };
+    format!(
+        "export NODE_OPTIONS=\"--require=/jss-sink-binding.js $NODE_OPTIONS\"; \
+         {{ {build}; }} >> {BUILD_LOG} 2>&1; code=$?; tail -c 4000 {BUILD_LOG}; exit $code"
+    )
+}
+
+/// The command that writes `contents` to `path` in an image, over as many lines as Docker wants: it reads
+/// none of more than 64 KB.
+pub(super) fn file_line(path: &str, contents: &[u8]) -> String {
+    format!("echo {} | base64 -d > {path}", in_lines(contents))
+}
+
+/// `contents` in base64, over as many lines as Docker wants.
+pub(super) fn in_lines(contents: &[u8]) -> String {
+    let text = base64(contents);
+    let lines: Vec<&str> = (0..text.len())
+        .step_by(60_000)
+        .filter_map(|at| text.get(at..text.len().min(at + 60_000)))
+        .collect();
+    lines.join("\\\n")
+}
+
+/// `commands` as few steps of an image build. Each step is a container and a layer of every image: one for
+/// each of the verifier's files took a minute on a busy computer. A shell takes 128 KB in one word.
+fn in_few_steps(commands: impl Iterator<Item = String>) -> Vec<String> {
+    const MOST: usize = 100_000;
+    let mut steps: Vec<String> = Vec::new();
+    for command in commands {
+        match steps.last_mut() {
+            Some(step) if step.len() + command.len() < MOST => {
+                step.push_str(" && \\\n");
+                step.push_str(&command);
+            }
+            _ => steps.push(command),
+        }
+    }
+    steps
+}
+
+/// Gives the app the environment that the project's example names.
+pub(super) const ENV_FROM_EXAMPLE: &str = "for example in .env.example .env.sample .env.template; do \
+     if [ ! -e .env ] && [ -f \"$example\" ]; then cp \"$example\" .env; fi; done";
+
+/// What some packages download when they are installed, a hundred megabytes each, and no verification
+/// uses: Electron, for which [`ELECTRON_SHIM_JS`] stands, a browser and its driver, a database and a
+/// tool for releases, and hooks for commits. The browser of Puppeteer or Playwright does not run in
+/// a slim image, which lacks its libraries, and there is none for arm64 from Puppeteer: 250 MB, and
+/// fifteen minutes of a slow line. And how old each package of the lock file is: pnpm asks the
+/// registry for that, one document for each, before it installs anything. The hashes of the lock
+/// file are checked all the same.
+const NO_LARGE_DOWNLOADS: &str = "ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1 CYPRESS_INSTALL_BINARY=0 \
+     PUPPETEER_SKIP_DOWNLOAD=true PUPPETEER_SKIP_CHROMIUM_DOWNLOAD=true \
+     PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 CHROMEDRIVER_SKIP_DOWNLOAD=true \
+     GECKODRIVER_SKIP_DOWNLOAD=1 MONGOMS_DISABLE_POSTINSTALL=1 \
+     SENTRYCLI_SKIP_DOWNLOAD=1 HUSKY=0 \
+     pnpm_config_minimum_release_age=0 pnpm_config_trust_policy=off\n";
+
+/// Many projects are only installed by the very version of Node and of the package manager that they name
+/// (`24.15.0`, `npm >=12.2.1`): with `engine-strict`, npm and pnpm install nothing at all with another one, and
+/// yarn 1 does not even run a script (see [`YARN_SETTINGS`]).
+const ANY_VERSION: &str = "ENV npm_config_engine_strict=false pnpm_config_engine_strict=false\n";
+
+/// How long npm and yarn 1 wait for a connection on which nothing comes: the line of a Dockerfile, and
+/// the command for yarn's own file. On a full line now and then one dies without a word, and the whole
+/// install stands still behind it: npm waits five minutes for each, and a run on Juice Shop took six
+/// hours. Beside the stock the first byte may take as long as it likes, for the stock is still fetching.
+pub(super) fn patience(packages: PackageStore) -> (&'static str, String) {
+    if packages == PackageStore::Stock {
+        return ("", YARN_SETTINGS.to_owned());
+    }
+    let npm = "ENV npm_config_fetch_timeout=90000 npm_config_fetch_retries=5\n";
+    (npm, YARN_SETTINGS.replace("1200000", "120000"))
+}
+
+/// The file that only yarn 1 reads: a later version refuses to start when the environment names a setting that it
+/// does not know. The second line is for a slow line, where the first byte of a package can take minutes.
+const YARN_SETTINGS: &str =
+    "printf 'ignore-engines true\\nnetwork-timeout 1200000\\n' >> \"$HOME/.yarnrc\"";
+
+/// The headers that a native addon is compiled with are in the Node image. `node-gyp` would download them
+/// for each project; it takes what lies in its own cache, when the number beside it is not too old.
+const NODE_HEADERS: &str = "gyp=\"$HOME/.cache/node-gyp/$(node -p process.versions.node)\"; \
+     if [ -d /usr/local/include/node ] && [ ! -e \"$gyp\" ]; then mkdir -p \"$gyp\" && \
+     ln -s /usr/local/include \"$gyp/include\" && echo 99 > \"$gyp/installVersion\"; fi";
+
+/// The packages of all projects on this computer in one place: see `package_store.js`.
+pub(super) const PACKAGE_STORE_JS: &str = include_str!("package_store.js");
+pub(super) const PACKAGE_STORE_SCRIPT: &str = "/jss-store.js";
+
+/// Whether an image build takes its packages from the store that all projects share, a BuildKit cache
+/// mount with one name for every engine on this computer. Off, each build downloads everything
+/// itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PackageStore {
+    /// The stock of this computer instead: a program beside Docker that keeps all that builds fetch,
+    /// also what no lock file names. Steps ask it through a socket (`package_store.js`, `with`).
+    Stock,
+    Shared,
+    /// Only what lies in it already: for an install of a part of what the lock file names.
+    Kept,
+    Off,
+}
+
+impl PackageStore {
+    /// The stock where somebody answers for it (see [`stock_socket`]). Else
+    /// `JSS_VERIFY_PACKAGE_STORE=1` or `0`; without it, on where the engines share a folder
+    /// (`SPECTOR_SHARED`).
+    pub(super) fn configured() -> Self {
+        if stock_socket().is_some() {
+            return Self::Stock;
+        }
+        Self::from_settings(
+            std::env::var("JSS_VERIFY_PACKAGE_STORE").ok().as_deref(),
+            shared_folder().is_some(),
+        )
+    }
+
+    pub(super) fn from_settings(wanted: Option<&str>, shared: bool) -> Self {
+        match wanted.map(str::trim) {
+            Some("1") => Self::Shared,
+            Some("0") => Self::Off,
+            _ if shared => Self::Shared,
+            _ => Self::Off,
+        }
+    }
+
+    /// The line of a step that runs `command`, which fetches: beside the stock, if there is one, else
+    /// as it is. `mounts` are others that it has.
+    pub(super) fn fetching(self, mounts: &str, command: &str) -> String {
+        if self != Self::Stock {
+            return format!("RUN {mounts}{command}\n");
+        }
+        let command = shell_quote(command);
+        format!("RUN {STOCK_MOUNT} {mounts}node {PACKAGE_STORE_SCRIPT} with sh -c {command}\n")
+    }
+
+    /// The line of a step that runs `command`, which fetches nothing. With the stock, that `BuildKit`
+    /// is there is certain, and so it gets no network: making one takes longer than most of these.
+    pub(super) fn alone(self, command: &str) -> String {
+        let network = if self == Self::Stock {
+            "--network=none "
+        } else {
+            ""
+        };
+        format!("RUN {network}{command}\n")
+    }
+
+    /// The line that installs the program `name` in `folder`, in a stage that has the store's script and
+    /// nothing of a project. What npm downloads for it stays in the store, beside the documents of the
+    /// registry. Bun, 90 MB, is there as a package that many projects ask for; it needs its own install
+    /// script, which does not see the store.
+    pub(super) fn program_line(self, name: &str, folder: &str) -> String {
+        let npm = format!("npm install --global --prefix {folder} --no-audit --no-fund {name}");
+        if matches!(self, Self::Off | Self::Stock) {
+            return self.fetching("", &npm).trim_end().to_owned();
+        }
+        if name != "bun" {
+            return format!(
+                "RUN {STORE_MOUNT},sharing=shared \
+                 {npm} --ignore-scripts --prefer-offline --cache /spector-packages/documents"
+            );
+        }
+        format!(
+            "RUN {STORE_MOUNT},sharing=shared \
+             node {PACKAGE_STORE_SCRIPT} fetch /spector-packages /jss-packages {name}@latest\n\
+             RUN node {PACKAGE_STORE_SCRIPT} use /jss-packages program; {npm}"
+        )
+    }
+
+    /// What the Dockerfile needs to run `install`: the name of its first stage, the line that starts
+    /// the project's own stage, and the lines that install.
+    ///
+    /// With the store the download has a stage of its own. A project can run code while it is copied
+    /// and locked (a git dependency with a `git` of its own, `NODE_OPTIONS` from its Compose file)
+    /// and always in its install scripts. So the one step that sees the store starts from the stage
+    /// before the project's, gets nothing of it but the lock file, and reads that as data. It leaves
+    /// the project's packages in a folder of that stage, and the install sees this folder only.
+    ///
+    /// The install must not mount the store itself, not even read-only: while one build does,
+    /// `BuildKit` gives the same mount to all others, which then cannot keep what they download.
+    pub(super) fn install_lines(
+        self,
+        pm: PackageManager,
+        install: &str,
+        workdir: &str,
+        bun: Option<&str>,
+    ) -> (&'static str, &'static str, String) {
+        // A native addon is compiled on as many processors as there are: on one it takes minutes.
+        let install = format!("export JOBS=max; {install}");
+        if self == Self::Off {
+            return ("", "", self.fetching("", &install));
+        }
+        // The package manager's copies of the packages are of no use after the install, and were a quarter
+        // of what a build wrote to the disk.
+        let caches = match pm {
+            PackageManager::Npm => "--mount=type=tmpfs,target=/root/.npm ",
+            // Of yarn 1; later versions keep theirs elsewhere, and some apps run from them.
+            PackageManager::Yarn => "--mount=type=tmpfs,target=/usr/local/share/.cache ",
+            PackageManager::Pnpm | PackageManager::Bun => "",
+        };
+        if self == Self::Stock {
+            return ("", "", self.fetching(caches, &install));
+        }
+        let locks = match pm {
+            PackageManager::Pnpm => "pnpm-lock.yaml package.json",
+            PackageManager::Bun => "bun.lock",
+            _ => "package-lock.json npm-shrinkwrap.json yarn.lock",
+        };
+        let copy = format!("node {PACKAGE_STORE_SCRIPT} lock /jss-lock {locks}");
+        let mirror = if pm == PackageManager::Yarn {
+            "--mount=type=tmpfs,target=/tmp/jss-yarn-mirror "
+        } else {
+            ""
+        };
+        // A project without a lock file, here and in the workspace that it belongs to, gets one from the
+        // registry's metadata alone: in the next stage, with the documents of the store, or here when it
+        // depends on more than versions of the registry.
+        let lock = if pm == PackageManager::Npm && self == Self::Shared {
+            format!(
+                "{copy} || node {PACKAGE_STORE_SCRIPT} need /jss-lock || {{ npm install --package-lock-only --ignore-scripts --no-audit --no-fund >&2; \
+                 {copy}; }}"
+            )
+        } else {
+            copy
+        };
+        let install = match pm {
+            // pnpm and Bun have a store of their own kind, which a hostile project could change for the next
+            // one, and no place for files as they are downloaded. While they install, the registry is a
+            // server of ours that has them. The address must not stay in what pnpm notes about the
+            // installation.
+            PackageManager::Pnpm | PackageManager::Bun => format!(
+                "node {PACKAGE_STORE_SCRIPT} serve /jss-packages /tmp/jss-registry & server=$!; \
+                 for turn in 1 2 3 4 5 6 7 8 9 10; do [ -s /tmp/jss-registry ] && break; sleep 0.3; done; \
+                 if [ -s /tmp/jss-registry ]; then address=$(cat /tmp/jss-registry); \
+                 export npm_config_registry=$address pnpm_config_registry=$address \
+                 BUN_CONFIG_REGISTRY=$address COREPACK_NPM_REGISTRY=${{address%/}}; fi; \
+                 {install}; \
+                 [ -z \"$address\" ] || find . -maxdepth 4 -name .modules.yaml \
+                 -exec sed -i \"s#$address#https://registry.npmjs.org/#g\" {{}} +; \
+                 kill $server; rm -f /tmp/jss-registry"
+            ),
+            PackageManager::Yarn => format!(
+                "node {PACKAGE_STORE_SCRIPT} use /jss-packages; \
+                 export YARN_YARN_OFFLINE_MIRROR=/tmp/jss-yarn-mirror; {install}"
+            ),
+            PackageManager::Npm => {
+                format!("node {PACKAGE_STORE_SCRIPT} use /jss-packages; {install}")
+            }
+        };
+        let program = bun.map_or_else(String::new, |spec| shell_quote(&format!("bun@{spec}")));
+        let kept = if self == Self::Kept { " --kept" } else { "" };
+        let bun_install = if program.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "node {PACKAGE_STORE_SCRIPT} use /jss-packages program; \
+                 npm install --global {program}; "
+            )
+        };
+        let lines = format!(
+            "RUN mkdir -p /jss-lock; {lock}; true\n\
+             FROM jss-tools AS jss-packages\n\
+             COPY --from=jss-project /jss-lock /jss-lock\n\
+             WORKDIR /jss-lock\n\
+             RUN {STORE_MOUNT},sharing=shared mkdir -p /jss-packages; \
+             node {PACKAGE_STORE_SCRIPT} fetch /spector-packages /jss-packages {program}{kept}\n\
+             FROM jss-project\n\
+             WORKDIR {workdir}\n\
+             RUN --mount=type=bind,from=jss-packages,source=/jss-packages,target=/jss-packages {caches}{mirror}\
+             {bun_install}{install}\n"
+        );
+        (" AS jss-tools", "FROM jss-tools AS jss-project\n", lines)
+    }
+}
+
+/// The socket of the stock in a step: the one that `docker build --ssh` forwards.
+const STOCK_MOUNT: &str = "--mount=type=ssh,id=jss-stock";
+
+/// Where the stock of this computer listens, when somebody does: `JSS_VERIFY_STOCK`, or `stock.sock` in the
+/// folder that the engines share.
+pub(super) fn stock_socket() -> Option<std::path::PathBuf> {
+    let named = std::env::var_os("JSS_VERIFY_STOCK").filter(|path| !path.is_empty());
+    let shared = || shared_folder().map(|folder| folder.join("stock.sock"));
+    let path = named.map(std::path::PathBuf::from).or_else(shared)?;
+    #[cfg(unix)]
+    let there = std::os::unix::net::UnixStream::connect(&path).is_ok();
+    #[cfg(not(unix))]
+    let there = false;
+    there.then_some(path)
+}
+
+/// The store as a folder of the one step that writes it.
+const STORE_MOUNT: &str = "--mount=type=cache,id=spector-npm,target=/spector-packages";
+
+/// The folder that all engines on this computer share, when there is one (`SPECTOR_SHARED`).
+pub(super) fn shared_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("SPECTOR_SHARED")
+        .filter(|folder| !folder.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// A target-controlled Compose value rendered as one inert Dockerfile `ENV` instruction. Invalid
@@ -3087,6 +3673,17 @@ pub(super) struct RequiredEnv {
     pub(super) value: String,
     /// The value is a directory (mounted empty and writable for the app).
     pub(super) directory: bool,
+}
+
+/// The names of `env`, each once, for the report. No value: some are secrets of the run.
+pub(super) fn names_of(env: &[RequiredEnv]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for item in env {
+        if !names.contains(&item.name) {
+            names.push(item.name.clone());
+        }
+    }
+    names
 }
 
 /// Selects an application-owned verification profile when a Node application explicitly ships
@@ -3561,18 +4158,39 @@ pub(super) fn missing_config_file_local(log: &str) -> Option<ConfigStage> {
 /// and the sandbox's own variables (`NODE_*`/`NPM_*`) are never touched.
 pub(super) fn credential_env(gating_sources: &[String]) -> Vec<RequiredEnv> {
     let mut out: Vec<RequiredEnv> = Vec::new();
+    let mut give = |name: String| {
+        if out.iter().all(|existing| existing.name != name) {
+            out.push(filler_of(name));
+        }
+    };
     for src in gating_sources {
-        for name in env_var_names(src) {
-            if credential_name(&name) && out.iter().all(|existing| existing.name != name) {
-                out.push(RequiredEnv {
-                    name,
-                    value: STRONG_FILLER_SECRET.to_owned(),
-                    directory: false,
-                });
-            }
+        let names = env_var_names(src);
+        for name in names.iter().filter(|name| credential_name(name)) {
+            give(name.clone());
+            // A password signs nobody in without the name that it belongs to.
+            let partners = crate::verify::plan::partners_of(name);
+            partners
+                .into_iter()
+                .filter(|partner| names.contains(partner))
+                .for_each(&mut give);
         }
     }
     out
+}
+
+/// A setting that lets somebody in, with a value of the kind that its name asks for.
+pub(super) fn filler_of(name: String) -> RequiredEnv {
+    let upper = name.to_ascii_uppercase();
+    let value = match upper.rsplit('_').next() {
+        Some("USER" | "USERNAME" | "LOGIN") => "jssadmin",
+        Some("EMAIL") => "jssadmin@example.com",
+        _ => STRONG_FILLER_SECRET,
+    };
+    RequiredEnv {
+        name,
+        value: value.to_owned(),
+        directory: false,
+    }
 }
 
 /// Typed configuration variables the handler/sink source reads that must hold a usable value for the
@@ -3679,14 +4297,18 @@ pub(super) const STRONG_FILLER_SECRET: &str = "9f8e7d6c5b4a39281706f5e4d3c2b1a0f
 /// plain word. Never one the sandbox sets itself, nor Node's or npm's own (`NODE_OPTIONS`):
 /// those would change the sandbox, not satisfy the app.
 pub(super) fn required_env(log: &str) -> Vec<RequiredEnv> {
-    const AFTER: [&str; 8] = [
+    const AFTER: [&str; 12] = [
         "is required",
         "must be set",
         "is not set",
         "is missing",
         "must be provided",
         "must be defined",
+        "must not be empty",
         "is undefined",
+        "is not defined",
+        "is not configured",
+        "not found",
         "not set",
     ];
     const BEFORE: [&str; 5] = [
@@ -3696,24 +4318,26 @@ pub(super) fn required_env(log: &str) -> Vec<RequiredEnv> {
         "required env",
         "missing env",
     ];
-    let variable = |word: &str| {
+    // A word like `PASSJWT` is one where the line speaks of the environment only.
+    let variable = |word: &str, of_the_environment: bool| {
         word.len() <= 64
-            && word.contains('_')
+            && (word.contains('_') || of_the_environment && word.len() > 4)
             && word.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
             && word
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            && !word.starts_with("ERR_")
-            && !word.starts_with("NODE_")
-            && !word.starts_with("NODEJS_")
-            && !word.starts_with("NPM_")
-            && !matches!(word, "PORT" | "HOST" | "NODE_ENV")
+            && !settings::reserved(word)
     };
     let mut out: Vec<RequiredEnv> = Vec::new();
     for line in log.lines() {
         // ASCII lowercasing keeps byte offsets, and a word is ASCII, so offsets stay on
         // character boundaries.
         let lower = line.to_ascii_lowercase();
+        // A name that the bundler was to replace: no setting of the environment gets there.
+        if lower.contains("referenceerror") {
+            continue;
+        }
+        let of_the_environment = lower.contains("in your environment") || lower.contains("in .env");
         let missing_list =
             lower.contains("missing env vars") || lower.contains("missing environment variables");
         let bytes = line.as_bytes();
@@ -3729,7 +4353,8 @@ pub(super) fn required_env(log: &str) -> Vec<RequiredEnv> {
             while bytes.get(i).copied().is_some_and(word_byte) {
                 i += 1;
             }
-            if let Some(word) = line.get(start..i).filter(|w| variable(w)) {
+            let word = line.get(start..i);
+            if let Some(word) = word.filter(|w| variable(w, of_the_environment)) {
                 words.push((start, word));
             }
         }
@@ -3749,8 +4374,10 @@ pub(super) fn required_env(log: &str) -> Vec<RequiredEnv> {
                 || after_noun_demand
                 || missing_list;
             if demanded && out.iter().all(|e| e.name != word) {
-                let (value, directory) =
-                    typed_env_value(word).unwrap_or_else(|| ("jsspector".to_owned(), false));
+                let yes_or_no = lower.contains("true") && lower.contains("false");
+                let Some((value, directory)) = demanded_value(word, yes_or_no) else {
+                    continue;
+                };
                 out.push(RequiredEnv {
                     name: word.to_owned(),
                     value,
@@ -3762,8 +4389,27 @@ pub(super) fn required_env(log: &str) -> Vec<RequiredEnv> {
     out
 }
 
-/// A neutral value matching the kind encoded in an environment variable's name.
+/// The value of a variable the app asked for by name: the safe side of a switch of its own guard
+/// (see [`settings::guard`]), else one of the kind its name says, else any text. `None` when no
+/// value is safe.
+fn demanded_value(name: &str, yes_or_no: bool) -> Option<(String, bool)> {
+    match settings::guard(name, yes_or_no) {
+        settings::Guard::Leave => None,
+        settings::Guard::Side(side) => Some((side.to_owned(), false)),
+        settings::Guard::NoSwitch => {
+            Some(typed_env_value(name).unwrap_or_else(|| ("jsspector".to_owned(), false)))
+        }
+    }
+}
+
+/// A neutral value matching the kind encoded in an environment variable's name. None for a switch
+/// that would open the app: nobody asked for it here by name, so the app's own default stands.
 pub(super) fn typed_env_value(name: &str) -> Option<(String, bool)> {
+    match settings::guard(name, false) {
+        settings::Guard::Leave => return None,
+        settings::Guard::Side(side) => return Some((side.to_owned(), false)),
+        settings::Guard::NoSwitch => {}
+    }
     let last = name.rsplit('_').next().unwrap_or(name).to_ascii_uppercase();
     match last.as_str() {
         "ROOT" | "DIR" | "DIRECTORY" | "PATH" | "HOME" | "FOLDER" => {
@@ -3808,13 +4454,16 @@ pub(super) fn helper_env(log: &str, root: &std::path::Path) -> Vec<RequiredEnv> 
             continue;
         };
         let names = env_helper_names(&src);
-        if !demanded.iter().any(|wanted| names.contains(&wanted.name)) {
+        if !demanded
+            .iter()
+            .any(|wanted| names.iter().any(|(name, _)| *name == wanted.name))
+        {
             continue;
         }
-        for name in names {
-            if out.iter().all(|existing| existing.name != name) {
-                let (value, directory) =
-                    typed_env_value(&name).unwrap_or_else(|| ("jsspector".to_owned(), false));
+        for (name, yes_or_no) in names {
+            if out.iter().all(|existing| existing.name != name)
+                && let Some((value, directory)) = demanded_value(&name, yes_or_no)
+            {
                 out.push(RequiredEnv {
                     name,
                     value,
@@ -3827,11 +4476,12 @@ pub(super) fn helper_env(log: &str, root: &std::path::Path) -> Vec<RequiredEnv> 
 }
 
 /// The `UPPER_SNAKE` string literals passed first to a call whose callee name contains `env`
-/// (`requireEnv('A_B')`, `getIntegerEnv("X_MS", ..)`, `env('C_D')`), in source order.
-pub(super) fn env_helper_names(src: &str) -> Vec<String> {
+/// (`requireEnv('A_B')`, `getIntegerEnv("X_MS", ..)`, `env('C_D')`), in source order, each with
+/// whether that callee reads a yes or no (`getBooleanEnv`, `envFlag`).
+pub(super) fn env_helper_names(src: &str) -> Vec<(String, bool)> {
     let bytes = src.as_bytes();
     let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$';
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<(String, bool)> = Vec::new();
     for (open, _) in src.match_indices('(') {
         let mut start = open;
         while start > 0 && bytes.get(start - 1).copied().is_some_and(ident) {
@@ -3840,9 +4490,11 @@ pub(super) fn env_helper_names(src: &str) -> Vec<String> {
         let Some(callee) = src.get(start..open) else {
             continue;
         };
-        if !callee.to_ascii_lowercase().contains("env") {
+        let callee = callee.to_ascii_lowercase();
+        if !callee.contains("env") {
             continue;
         }
+        let yes_or_no = callee.contains("bool") || callee.contains("flag");
         let rest = src[open + 1..].trim_start();
         let Some(quote @ ('\'' | '"' | '`')) = rest.chars().next() else {
             continue;
@@ -3857,10 +4509,9 @@ pub(super) fn env_helper_names(src: &str) -> Vec<String> {
             && name
                 .bytes()
                 .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-            && !name.starts_with("NODE_")
-            && !name.starts_with("NPM_");
-        if variable && out.iter().all(|existing| existing != name) {
-            out.push(name.to_owned());
+            && !settings::reserved(name);
+        if variable && out.iter().all(|(existing, _)| existing != name) {
+            out.push((name.to_owned(), yes_or_no));
         }
     }
     out
@@ -3969,14 +4620,7 @@ pub(super) fn fillable_config_name(name: &str) -> bool {
     {
         return false;
     }
-    if name.starts_with("NODE_")
-        || name.starts_with("NODEJS_")
-        || name.starts_with("NPM_")
-        || name.starts_with("ERR_")
-    {
-        return false;
-    }
-    if matches!(name, "PORT" | "HOST" | "NODE_ENV" | "CI") {
+    if settings::reserved(name) {
         return false;
     }
     // Encoded/asymmetric key material cannot be replaced with an arbitrary long secret. Apps often
@@ -5693,7 +6337,7 @@ pub(super) fn resolve_relative_module(
 
 /// Normalizes a relative path by resolving `.` and `..` components lexically, without touching the
 /// filesystem. Leading `..` that would climb above the root are kept so distinct inputs stay distinct.
-pub(super) fn normalize_rel(path: &std::path::Path) -> std::path::PathBuf {
+pub fn normalize_rel(path: &std::path::Path) -> std::path::PathBuf {
     let mut parts: Vec<std::ffi::OsString> = Vec::new();
     for component in path.components() {
         match component {
@@ -6043,6 +6687,62 @@ pub fn app_dir(root: &std::path::Path, file: &std::path::Path) -> std::path::Pat
     std::path::PathBuf::new()
 }
 
+/// The app that `finding` is attacked in.
+pub fn app_of(root: &std::path::Path, finding: &jss_core::Finding) -> std::path::PathBuf {
+    let declared = finding.entry_at.as_ref();
+    let declared = std::path::Path::new(declared.map_or(&finding.file, |at| &at.file));
+    app_serving(root, declared, finding.entry.as_deref())
+}
+
+/// [`app_dir`] for an `entry` declared in `file`. A page of the browser's router is served by the app
+/// that builds the front end (`"build": "cd frontend && npm run build"`), not by the front end's own
+/// package, whose `start` is a server for its developers.
+pub(super) fn app_serving(
+    root: &std::path::Path,
+    declared: &std::path::Path,
+    entry: Option<&str>,
+) -> std::path::PathBuf {
+    if entry.is_some_and(|entry| entry.starts_with("PAGE /"))
+        && let Some(app) = builds_the_front_end(root, declared)
+    {
+        return app;
+    }
+    app_dir(root, declared)
+}
+
+/// The nearest package around the one of `file` that starts by itself and has a script that goes into
+/// that folder.
+fn builds_the_front_end(
+    root: &std::path::Path,
+    file: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let is_package = |dir: &&std::path::Path| root.join(dir).join("package.json").is_file();
+    let mut packages = file.ancestors().skip(1).filter(is_package);
+    let front_end = packages.next()?;
+    packages
+        .find(|outer| {
+            let Ok(inner) = front_end.strip_prefix(outer) else {
+                return false;
+            };
+            let inner = inner.to_string_lossy().replace('\\', "/");
+            let manifest = std::fs::read_to_string(root.join(outer).join("package.json"));
+            let manifest = manifest.unwrap_or_default();
+            let json = serde_json::from_str::<serde_json::Value>(&manifest).unwrap_or_default();
+            let scripts = json.get("scripts").and_then(|scripts| scripts.as_object());
+            let goes_there = scripts
+                .into_iter()
+                .flat_map(|scripts| scripts.values())
+                .any(|it| {
+                    let command = it.as_str().unwrap_or_default();
+                    let mut words =
+                        command.split(|c: char| c.is_whitespace() || "=;&|\"'".contains(c));
+                    words.any(|word| word.trim_start_matches("./").trim_end_matches('/') == inner)
+                });
+            goes_there && has_start_script(&manifest)
+        })
+        .map(std::path::Path::to_path_buf)
+}
+
 /// The launch directory for a server file that is run in place. Normally its own directory, but a
 /// file that opens working-directory-relative paths at startup (`readFileSync("config.json")`,
 /// `resolve(process.cwd(), "public")`) was written to be run from an enclosing directory — a
@@ -6200,11 +6900,53 @@ pub(super) fn container_dir(app: &std::path::Path) -> Option<String> {
 /// A genuine session minted through the app's own authentication, carried back on the gated request.
 #[derive(Clone)]
 pub(super) enum SessionCred {
-    /// A bearer token (a JWT the login returned in its body), carried under a cookie and the bearer
-    /// header.
-    Bearer { cookie: String, token: String },
+    /// A bearer token (a JWT the login returned in its body), carried in the bearer header, and the
+    /// cookies that go with it: the login's own, and the token under the name that the gate reads.
+    Bearer {
+        cookies: String,
+        token: String,
+        /// Further request headers in which the app reads the token.
+        headers: Vec<String>,
+    },
     /// A `name=value` cookie the login's `Set-Cookie` issued, carried back verbatim.
     Cookie { pair: String },
+    /// The value of one of the app's settings, sent where the app reads it (see
+    /// [`super::ways_in`]).
+    Value {
+        headers: Vec<(String, String)>,
+        query: Option<(String, String)>,
+    },
+}
+
+impl SessionCred {
+    /// This session as an attack of `class` has it. Where the attack is a request that a visitor's own
+    /// browser makes, from a link or from a page of another site, only the cookie goes along: a token
+    /// in a header is sent by the app's own page and by nobody else, and such a route is safe.
+    pub(super) fn sent_for(self, class: jss_core::VulnClass) -> Self {
+        use jss_core::VulnClass;
+        match self {
+            Self::Bearer { cookies, .. }
+                if matches!(
+                    class,
+                    VulnClass::CrossOriginAccess | VulnClass::OpenRedirect | VulnClass::Xss
+                ) =>
+            {
+                Self::Cookie { pair: cookies }
+            }
+            Self::Value { .. }
+                if matches!(
+                    class,
+                    VulnClass::CrossOriginAccess | VulnClass::OpenRedirect | VulnClass::Xss
+                ) =>
+            {
+                Self::Value {
+                    headers: Vec::new(),
+                    query: None,
+                }
+            }
+            session => session,
+        }
+    }
 }
 
 /// The HTTP status and `Set-Cookie` headers from the driver's tagged metadata line on stderr.
@@ -6220,7 +6962,7 @@ pub(super) fn driver_content_type(stderr: &str) -> Option<String> {
     })
 }
 
-/// A text field of the driver's metadata line (`location`, `allowCredentials`,
+/// A text field of the driver's metadata line (`location`, `allow`, `allowCredentials`,
 /// `contentDisposition`), when the response carried it.
 pub(super) fn driver_header(stderr: &str, field: &str) -> Option<String> {
     stderr.lines().find_map(|line| {
@@ -6287,8 +7029,30 @@ pub(super) fn socket_spec(attempt: &Attempt, port: u16, tls: bool, ack_ms: u64) 
         .unwrap_or(serde_json::Value::Null);
     serde_json::json!({
         "port": port, "tls": tls, "event": attempt.target, "payload": payload, "ackMs": ack_ms,
+        "plain": plain_socket_paths(attempt),
     })
     .to_string()
+}
+
+/// Where a server without socket.io may take the connection; empty for an event of socket.io.
+pub(super) fn plain_socket_paths(attempt: &Attempt) -> Vec<&str> {
+    let headers = attempt.headers.iter();
+    let paths = headers.filter(|(name, _)| name == crate::verify::payload::SOCKET_PATH);
+    paths.map(|(_, path)| path.as_str()).collect()
+}
+
+/// [`socket_command`] for a plain WebSocket message.
+pub(super) fn websocket_command(path: &str, body: Option<&str>, port: u16) -> String {
+    let text = match body.map(serde_json::from_str::<serde_json::Value>) {
+        Some(Ok(serde_json::Value::String(text))) => text,
+        _ => body.unwrap_or_default().to_owned(),
+    };
+    let script = format!(
+        "const s = new WebSocket('ws://TARGET_HOST:{port}{path}'); \
+         s.onopen = () => s.send({}); s.onmessage = (m) => console.log(m.data)",
+        serde_json::Value::String(text),
+    );
+    format!("node -e {}", shell_quote(&script))
 }
 
 /// A runnable `socket.io-client` snippet reproducing `attempt`, for the report's PoC command. The
@@ -6604,6 +7368,7 @@ pub(super) fn nosql_differential_evidence(
     field: &str,
     operator_siblings: &[&str],
     body_query_override: bool,
+    controls: &str,
 ) -> String {
     let mut operator_fields = vec![field];
     operator_fields.extend(
@@ -6624,7 +7389,7 @@ pub(super) fn nosql_differential_evidence(
     };
     let mut evidence = format!(
         "match-all {noun} ({operators}) returned a record that the match-none operators \
-         (`$eq`, `$in: []`) did not, proving the object was interpreted as a MongoDB query operator \
+         ({controls}) did not, proving the object was interpreted as a MongoDB query operator \
          rather than a scalar"
     );
     if body_query_override {
@@ -6644,6 +7409,18 @@ pub(super) fn tail(text: &str, lines: usize) -> String {
         .join("\n")
 }
 
+/// [`tail`] of what a build said, each line as long as somebody reads: Docker shows the whole step that failed,
+/// and one that writes a file has all of it in a line.
+fn tail_of_a_build(log: &str) -> String {
+    const LONGEST: usize = 2_000;
+    let last = tail(log, 20);
+    let cut = |line: &str| match line.char_indices().nth(LONGEST) {
+        Some((end, _)) => format!("{} …", &line[..end]),
+        None => line.to_owned(),
+    };
+    last.lines().map(cut).collect::<Vec<_>>().join("\n")
+}
+
 pub(super) fn docker(args: &[&str]) -> Result<String, String> {
     let output = Command::new("docker")
         .args(docker_args(args))
@@ -6659,7 +7436,25 @@ pub(super) fn docker(args: &[&str]) -> Result<String, String> {
 pub(super) fn remove_container(name: &str) {
     // `-v` removes anonymous volumes declared by base images. Without it, every
     // verification leaves those volumes behind after the container is removed.
+    super::helper::forget(name);
     let _ = docker(&["rm", "-f", "-v", name]);
+}
+
+/// [`remove_container`] for several at once: they end side by side.
+pub(super) fn remove_containers(names: &[&str]) {
+    names.iter().copied().for_each(super::helper::forget);
+    let command: Vec<&str> = ["rm", "-f", "-v"].iter().chain(names).copied().collect();
+    let _ = docker(&command);
+}
+
+/// Whether Docker can put a small first process in front of an app. Node ignores the wish to end when it
+/// is the first process of its container, so each new start waited its two seconds for nothing.
+pub(super) fn has_init() -> bool {
+    static KNOWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KNOWN.get_or_init(|| {
+        docker(&["info", "--format", "{{.InitCommit.ID}}"])
+            .is_ok_and(|id| !matches!(id.trim(), "" | "N/A" | "<no value>"))
+    })
 }
 
 pub(super) fn docker_args(args: &[&str]) -> Vec<String> {
@@ -6676,7 +7471,7 @@ pub(super) fn docker_args_with_label(args: &[&str], label: Option<&str>) -> Vec<
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
     });
     let insertion = match args {
-        ["run" | "build", ..] => 1,
+        ["run" | "create" | "build", ..] => 1,
         ["network", "create", ..] => 2,
         _ => 0,
     };
@@ -6829,7 +7624,32 @@ function packageRoot(request) {
   }
   return request.split('/')[0];
 }
-Module._load = function (request, parent, isMain) {
+// Whether the file that asks for a module does so inside a `try` block: it is written to run without
+// it. The MongoDB driver asks for `bson-ext` like that, and with a stand-in for it every command the
+// driver sends is broken. A file that hands the name on (`optionalRequire(name)`) asks with a variable.
+function asksInTry(parent, request) {
+  let source;
+  try { source = require('fs').readFileSync(parent.filename, 'utf8'); } catch (e) { return false; }
+  const named = ["require('" + request + "')", 'require("' + request + '")', 'require(`' + request + '`)'];
+  const known = named.some(function (call) { return source.includes(call); });
+  const calls = known ? named : ['require('];
+  return calls.some(function (call) {
+    for (let at = source.indexOf(call); at >= 0; at = source.indexOf(call, at + 1)) {
+      let depth = 0;
+      for (let i = at; i >= 0 && at - i < 4000; i--) {
+        if (source[i] === '}') depth++;
+        else if (source[i] === '{') {
+          if (depth > 0) depth--;
+          else if (/(^|[^\w$.])try\s*$/.test(source.slice(Math.max(0, i - 12), i))) return true;
+        }
+      }
+    }
+    return false;
+  });
+}
+// The stand-ins are only for an app that did not start without them. This file is also loaded for its
+// other parts, above, by apps that miss nothing.
+if (process.env.JSS_STUB_MISSING_MODULES === '1') Module._load = function (request, parent, isMain) {
   try {
     return origLoad.apply(this, arguments);
   } catch (err) {
@@ -6844,13 +7664,14 @@ Module._load = function (request, parent, isMain) {
       // one it is written to run without: let the real failure reach its own `catch` fallback, the
       // way it would off-device, rather than inject a stub whose truthy value crashes that fallback.
       if (guarded.has(request) || guarded.has(packageRoot(request))) throw err;
+      if (parent && asksInTry(parent, request)) throw err;
       return stub;
     }
     throw err;
   }
 };
 try {
-  if (typeof Module.register === 'function') {
+  if (process.env.JSS_STUB_MISSING_MODULES === '1' && typeof Module.register === 'function') {
     Module.register(require('url').pathToFileURL('/jss-esm-hook.mjs').href);
   }
 } catch (err) {}
@@ -8039,8 +8860,9 @@ process.on('uncaughtException', () => {});
 // modules without a file extension (`import { x } from './email'`), which Node's ESM loader rejects
 // even though it strips the types. Register a resolve hook that, only when the default resolution
 // fails for a relative specifier, retries with the real source extensions (and an `index.*`), so the
-// worker's own `.ts`/`.tsx` graph loads the same way its deployment bundler would wire it. A no-op
-// for a `.js` worker: the default resolution already succeeds and the hook is never consulted.
+// worker's own `.ts`/`.tsx` graph loads the same way its deployment bundler would wire it; so does a
+// module that is named as the compiler will write it (`./email.js` for `email.ts`). A no-op for a
+// `.js` worker: the default resolution already succeeds and the hook is never consulted.
 const RESOLVE_HOOK =
   "import{existsSync}from'node:fs';import{fileURLToPath,pathToFileURL}from'node:url';" +
   "const E=['.ts','.tsx','.mts','.cts','.js','.mjs','.cjs','.jsx','.json'];" +
@@ -8050,6 +8872,8 @@ const RESOLVE_HOOK =
   "let b;try{b=s.startsWith('file:')?fileURLToPath(s):fileURLToPath(new URL(s,c.parentURL));}catch(e){throw err;}" +
   "for(const x of E)if(existsSync(b+x))return n(pathToFileURL(b+x).href,c);" +
   "for(const x of E)if(existsSync(b+'/index'+x))return n(pathToFileURL(b+'/index'+x).href,c);" +
+  "const j=/^(.*)\\.([mc]?)jsx?$/.exec(b);" +
+  "if(j)for(const x of ['ts','tsx'])if(existsSync(j[1]+'.'+j[2]+x))return n(pathToFileURL(j[1]+'.'+j[2]+x).href,c);" +
   "throw err;}}return n(s,c);}";
 try {
   register('data:text/javascript,' + encodeURIComponent(RESOLVE_HOOK));
@@ -8264,6 +9088,7 @@ pub(super) const DRIVER_JS: &str = r#"
 const http = require('http');
 const https = require('https');
 const spec = JSON.parse(process.argv[2]);
+const MAX_RESPONSE_CHARS = 128 * 1024;
 // An app that binds `localhost` listens on a single loopback address, which may be IPv6 (`::1`)
 // rather than IPv4. Try each loopback family in turn so the request reaches the server however it
 // bound; a connection error (nothing listening on that family) falls through to the next.
@@ -8284,6 +9109,12 @@ const combos = [];
 for(const m of mods){for(const h of hosts){combos.push([m[0],m[1],h]);}}
 let ci = 0;
 const errors = [];
+function onlyTheSlash(path,location){
+  const at = (text)=>{const q=text.indexOf('?'); return q<0?[text,'']:[text.slice(0,q),text.slice(q)];};
+  if(typeof location!=='string'||location[0]!=='/'||location[1]==='/'){return null;}
+  const [from,asked]=at(path), [to,given]=at(location);
+  return asked===given && (to===from+'/' || from===to+'/') ? location : null;
+}
 function attempt(){
   if(ci>=combos.length){if(errors.length){console.error(errors.join('; '));} process.exit(0);}
   const [name,mod,host] = combos[ci++];
@@ -8296,18 +9127,27 @@ function attempt(){
   let sent = false;
   const done = (data)=>{if(sent){return;} sent=true; try{process.stdout.write(data,()=>process.exit(0));}catch(e){process.exit(0);}};
   const req = mod.request(options,(res)=>{
+    // A framework that wants its paths with a slash at the end, or without one, says so with a 307
+    // or 308 before any handler runs: the same request goes there, once. Every other redirect is
+    // the app's answer.
+    const slashed = (res.statusCode===307||res.statusCode===308) && !spec.moved && onlyTheSlash(spec.path,res.headers.location);
+    if(slashed){res.resume(); spec.moved=true; spec.path=slashed; ci--; attempt(); return;}
     // Emit the response status and any Set-Cookie on stderr, tagged, so the verifier can detect an
     // authentication challenge and capture a session the app's own login issued. stdout stays the
     // response body, unchanged, so body-based comparisons are unaffected.
     // It also carries what a redirect, a cross-origin grant or a download decision reads from the
     // headers, and how long the app took to answer (a blocked event loop answers late).
-    try{process.stderr.write('__JSS_META__'+JSON.stringify({status:res.statusCode||0,setCookie:res.headers['set-cookie']||null,contentType:res.headers['content-type']||null,allowOrigin:res.headers['access-control-allow-origin']||null,allowCredentials:res.headers['access-control-allow-credentials']||null,location:res.headers['location']||null,contentDisposition:res.headers['content-disposition']||null,elapsedMs:Date.now()-started})+'\n');}catch(e){}
+    try{process.stderr.write('__JSS_META__'+JSON.stringify({status:res.statusCode||0,setCookie:res.headers['set-cookie']||null,contentType:res.headers['content-type']||null,allowOrigin:res.headers['access-control-allow-origin']||null,allowCredentials:res.headers['access-control-allow-credentials']||null,location:res.headers['location']||null,allow:res.headers['allow']||null,contentDisposition:res.headers['content-disposition']||null,elapsedMs:Date.now()-started})+'\n');}catch(e){}
     let data='';
     // Cap how much is kept (a large body is only compared, never parsed), but still emit what was
     // collected: dropping it entirely would make a large success response read as empty and hide,
-    // from the read oracle, the difference between a file-found render and a not-found error.
-    res.on('data',(c)=>{if(data.length<=65536){data+=c;} if(data.length>65536){done(data);}});
+    // from the read oracle, the difference between a file-found render and a not-found error. The
+    // pieces come in other sizes each time, and a letter may be cut between two of them.
+    res.setEncoding('utf8');
+    res.on('data',(c)=>{data+=c; if(data.length>=MAX_RESPONSE_CHARS){done(data.slice(0,MAX_RESPONSE_CHARS));}});
     res.on('end',()=>{done(data);});
+    // A stream may never end. What it sent by then is its answer.
+    req.setTimeout(0);setTimeout(()=>{done(data);},15000);
   });
   // An upgrade request completes with an 'upgrade' event instead of a response; the out-of-band
   // marker signal is what confirms it, so just end the request once it is answered either way.
@@ -8317,6 +9157,8 @@ function attempt(){
   req.on('error',(e)=>{errors.push(name+'://'+host+': '+e.message);attempt();});
   req.on('timeout',()=>{errors.push(name+'://'+host+': timeout');req.destroy();attempt();});
   const body = spec.bodyBase64 ? Buffer.from(spec.bodyBase64, 'base64') : spec.body;
+  // Node sends the body of a DELETE or a GET without its length, and the server refuses that as no HTTP.
+  if(body&&!req.hasHeader('content-length')&&!req.hasHeader('transfer-encoding')){req.setHeader('Content-Length',Buffer.byteLength(body));}
   if(body){req.write(body);}
   req.end();
 }
@@ -8368,6 +9210,7 @@ function call(mod, host, method, path, body, timeoutMs){
         settled = true;
         resolve({status: res.statusCode || 0, text: data});
       };
+      res.setEncoding('utf8');
       res.on('data', (c) => {
         if (settled) { return; }
         data += c;
@@ -8401,8 +9244,81 @@ async function poll(mod, host, path, want, tries, waitMs){
 
 function meta(status){ try{ process.stderr.write('__JSS_META__' + JSON.stringify({status}) + '\n'); }catch(e){} }
 
+// One text message in a frame of its own, masked as a client has to.
+function frame(text){
+  const data = Buffer.from(text), mask = require('crypto').randomBytes(4), size = data.length;
+  let head;
+  if(size < 126){ head = Buffer.from([0x81, 0x80 | size]); }
+  else if(size < 65536){ head = Buffer.from([0x81, 0xfe, size >> 8, size & 255]); }
+  else{ head = Buffer.alloc(10); head[0] = 0x81; head[1] = 0xff; head.writeUInt32BE(size, 6); }
+  for(let i = 0; i < size; i++){ data[i] ^= mask[i & 3]; }
+  return Buffer.concat([head, mask, data]);
+}
+
+// The first whole frame of `data`, which a server sends unmasked: its kind, its text and what
+// follows it.
+function unframe(data){
+  if(data.length < 2){ return null; }
+  let size = data[1] & 127, at = 2;
+  if(size === 126){ if(data.length < 4){ return null; } size = data.readUInt16BE(2); at = 4; }
+  else if(size === 127){ if(data.length < 10){ return null; } size = data.readUInt32BE(6); at = 10; }
+  if(data.length < at + size){ return null; }
+  return {kind: data[0] & 15, text: data.subarray(at, at + size).toString(), rest: data.subarray(at + size)};
+}
+
+// Sends the payload to a server without socket.io, and resolves to the texts that it sends back.
+function plain(mod, host, path){
+  return new Promise((resolve, reject) => {
+    const headers = {Connection: 'Upgrade', Upgrade: 'websocket', 'Sec-WebSocket-Version': '13',
+      'Sec-WebSocket-Key': require('crypto').randomBytes(16).toString('base64')};
+    const options = {host, port: spec.port, path, headers, timeout: 4000};
+    if(mod === https){options.rejectUnauthorized = false;}
+    const req = mod.request(options);
+    req.on('error', reject);
+    req.on('timeout', () => { req.destroy(); reject(new Error('timeout')); });
+    req.on('response', (res) => { res.resume(); req.destroy(); reject(new Error(path + ' answers ' + res.statusCode)); });
+    req.on('upgrade', (res, socket, first) => {
+      const texts = [];
+      let data = first, sent = false, size = 0, timer;
+      const done = () => { clearTimeout(timer); socket.destroy(); resolve(texts); };
+      const read = (more) => {
+        data = Buffer.concat([data, more]);
+        for(let next = unframe(data); next; next = unframe(data)){
+          data = next.rest;
+          if(next.kind === 8){ return done(); }
+          if(next.kind > 2 || size > MAX_RESPONSE_CHARS){ continue; }
+          texts.push(next.text); size += next.text.length;
+          // An answer often comes in several messages.
+          if(sent){ clearTimeout(timer); timer = setTimeout(done, 400); }
+        }
+      };
+      socket.setTimeout(0);
+      socket.on('data', read); socket.on('close', done); socket.on('error', done);
+      read(Buffer.alloc(0));
+      // After what the server says to everybody that comes.
+      setTimeout(() => {
+        sent = true;
+        socket.write(frame(typeof spec.payload === 'string' ? spec.payload : JSON.stringify(spec.payload)));
+        timer = setTimeout(done, spec.ackMs || 3000);
+      }, 100);
+    });
+    req.end();
+  });
+}
+
 async function attempt(){
   const errors = [];
+  for(const path of spec.plain || []){
+    for(const [name, mod, host] of combos){
+      try{
+        const texts = await plain(mod, host, path);
+        process.stdout.write(texts.join('\n').slice(0, MAX_RESPONSE_CHARS));
+        meta(texts.length ? 200 : 204);
+        return;
+      }catch(e){errors.push(name+'://'+host+': '+e.message);}
+    }
+  }
+  if((spec.plain || []).length){process.stderr.write(errors.join('; ')); return;}
   for(const [name, mod, host] of combos){
     try{
       const open = await call(mod, host, 'GET', '/socket.io/?EIO=4&transport=polling');
@@ -8442,12 +9358,23 @@ attempt();
 pub(super) const MARKER_JS: &str = r#"
 const http = require('http');
 const port = Number(process.env.JSS_MARKER_PORT || 80);
-const record = (req) => console.log('MARKER ' + JSON.stringify({
-  method: req.method,
-  path: req.url,
-  userAgent: req.headers['user-agent'] || null,
-}));
+const paths = [];
+const record = (req) => {
+  paths.push(req.url);
+  console.log('MARKER ' + JSON.stringify({
+    method: req.method,
+    path: req.url,
+    userAgent: req.headers['user-agent'] || null,
+  }));
+};
+// How many requests named a token: the verifier asks before and after each of its own, and to read the log of a
+// container for that takes longer than most of them.
+const COUNT = '/.jss-count/';
 const log = (req, res) => {
+  if (req.url.startsWith(COUNT)) {
+    const token = req.url.slice(COUNT.length);
+    return res.end(String(paths.filter((path) => path.includes(token)).length));
+  }
   record(req);
   let token = '';
   try { token = new URL(req.url, 'http://jss-marker').pathname.replace(/^\/+/, ''); } catch (_) {}

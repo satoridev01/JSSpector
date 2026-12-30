@@ -36,19 +36,219 @@ pub(super) struct Rejected {
     pub(super) wanted: Wanted,
 }
 
-/// A name a validator reports that the sandbox may set: `UPPER_SNAKE`, not one of Node's, npm's or
-/// the sandbox's own.
+/// A name a validator reports that the sandbox may set: `UPPER_SNAKE`, not one of [`reserved`].
 fn settable(name: &str) -> bool {
     (2..=64).contains(&name.len())
         && name.bytes().next().is_some_and(|b| b.is_ascii_uppercase())
         && name
             .bytes()
             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        && !name.starts_with("NODE_")
-        && !name.starts_with("NODEJS_")
-        && !name.starts_with("NPM_")
-        && !name.starts_with("ERR_")
-        && !matches!(name, "PORT" | "HOST" | "NODE_ENV" | "CI" | "PATH" | "HOME")
+        && !reserved(name)
+}
+
+/// A variable the sandbox never gives a value, whatever a log or a source file asks for. The name
+/// is a stranger's text, and these decide which code a process loads, where its traffic goes and
+/// which Docker it talks to, or are Node's, npm's or the sandbox's own.
+pub(super) fn reserved(name: &str) -> bool {
+    const PREFIXES: [&str; 8] = [
+        "NODE_", "NODEJS_", "NPM_", "ERR_", "LD_", "DYLD_", "DOCKER_", "JSS_",
+    ];
+    const SUFFIXES: [&str; 6] = [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "FTP_PROXY",
+        "SOCKS_PROXY",
+    ];
+    let name = name.to_ascii_uppercase();
+    PREFIXES.iter().any(|prefix| name.starts_with(prefix))
+        || SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+        || name
+            .strip_prefix("PYTHON")
+            .is_some_and(|rest| !rest.starts_with('_'))
+        || matches!(
+            name.as_str(),
+            "PORT" | "HOST" | "CI" | "PATH" | "HOME" | "SHELL" | "IFS" | "ENV" | "BASH_ENV"
+        )
+}
+
+/// What the sandbox does with a variable that is a switch of the app's own guard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Guard {
+    /// No such switch: the value of its kind.
+    NoSwitch,
+    /// The side that keeps the guard up.
+    Side(&'static str),
+    /// Nothing: any text at all could count as switched on.
+    Leave,
+}
+
+/// The side of a switch that leaves the app's own guard up: `false` for one that opens the app
+/// (`DISABLE_AUTH`, `ALLOW_ANONYMOUS`, `DEBUG_MODE`), `true` for one that closes it
+/// (`REQUIRE_LOGIN`, `VERIFY_SIGNATURE`). What is proven in an app that only starts with its login
+/// off is not a flaw of the app its maker ships. `parsed` when the app is known to read the
+/// variable as a yes or no; without that, `false` is a text like any other, and `if
+/// (process.env.DISABLE_AUTH)` holds for it.
+pub(super) fn guard(name: &str, parsed: bool) -> Guard {
+    /// The last word of a name that holds a value and not a yes or no (`GUEST_PASSWORD`).
+    const VALUES: [&str; 56] = [
+        "URL", "URI", "SECRET", "SECRETS", "KEY", "KEYS", "TOKEN", "TOKENS", "PASSWORD", "PASS",
+        "ID", "IDS", "NAME", "USER", "USERS", "USERNAME", "EMAIL", "PORT", "HOST", "HOSTS", "PATH",
+        "PATHS", "DIR", "ROOT", "FILE", "LIST", "ORIGIN", "ORIGINS", "DOMAIN", "DOMAINS", "TTL",
+        "MS", "SECONDS", "MINUTES", "HOURS", "DAYS", "LIMIT", "COUNT", "SIZE", "LEVEL", "VERSION",
+        "PROVIDER", "TYPE", "METHOD", "METHODS", "ROLE", "ROLES", "PATTERN", "PATTERNS", "HEADER",
+        "ISSUER", "AUDIENCE", "SID", "CODE", "SERVICE", "TEMPLATE",
+    ];
+    const OPENS: [&str; 18] = [
+        "DISABLE",
+        "DISABLED",
+        "SKIP",
+        "BYPASS",
+        "INSECURE",
+        "UNSAFE",
+        "UNSECURED",
+        "ANONYMOUS",
+        "UNAUTHENTICATED",
+        "GUEST",
+        "GUESTS",
+        "NOAUTH",
+        "DEBUG",
+        "ALLOW",
+        "TRUST",
+        "IGNORE",
+        "MOCK",
+        "FAKE",
+    ];
+    const CLOSES: [&str; 8] = [
+        "REQUIRE",
+        "REQUIRED",
+        "ENFORCE",
+        "ENFORCED",
+        "VERIFY",
+        "PROTECT",
+        "PROTECTION",
+        "VALIDATE",
+    ];
+    const GUARDS: [&str; 10] = [
+        "AUTH",
+        "AUTHENTICATION",
+        "AUTHORIZATION",
+        "LOGIN",
+        "CSRF",
+        "RBAC",
+        "ACL",
+        "SIGNATURE",
+        "SIGNATURES",
+        "PERMISSIONS",
+    ];
+    /// A confirmed address or an encrypted connection, which nobody has in a sandbox: neither is a
+    /// guard that an attacker could not pass.
+    const OUTSIDE: [&str; 8] = [
+        "EMAIL", "MAIL", "PHONE", "SMS", "INVITE", "HTTPS", "TLS", "SSL",
+    ];
+    let upper = name.to_ascii_uppercase();
+    let words: Vec<&str> = upper.split('_').filter(|word| !word.is_empty()).collect();
+    let has = |set: &[&str]| words.iter().any(|word| set.contains(word));
+    if words.last().is_none_or(|last| VALUES.contains(last)) {
+        return Guard::NoSwitch;
+    }
+    let dangerous = has(&["DANGEROUS", "DANGEROUSLY"]);
+    let opens = dangerous
+        || has(&OPENS)
+        || words
+            .windows(2)
+            .any(|pair| matches!(pair, ["NO" | "WITHOUT", guarded] if GUARDS.contains(guarded)));
+    if opens {
+        // `DISABLE_ANONYMOUS`, `DEBUG_DISABLED`: what is switched off is itself an opening.
+        let closes_an_opening = !dangerous
+            && has(&["DISABLE", "DISABLED"])
+            && has(&[
+                "ANONYMOUS",
+                "UNAUTHENTICATED",
+                "GUEST",
+                "GUESTS",
+                "DEBUG",
+                "INSECURE",
+                "UNSAFE",
+                "BYPASS",
+                "MOCK",
+            ]);
+        return if closes_an_opening {
+            Guard::Side("true")
+        } else if parsed {
+            Guard::Side("false")
+        } else {
+            Guard::Leave
+        };
+    }
+    let switched_on = has(&["ENABLE", "ENABLED", "ON", "ACTIVE", "USE"]);
+    if (has(&CLOSES) || has(&GUARDS) && (parsed || switched_on)) && !has(&OUTSIDE) {
+        return Guard::Side("true");
+    }
+    Guard::NoSwitch
+}
+
+/// The value of a list of allowed ones that `name` is given: for a switch the side of [`guard`],
+/// for the mode of a guard (`AUTH_MODE` of `none`, `basic`, `oidc`) one that keeps it and needs
+/// nobody outside, else what a development deployment runs with, else the first.
+fn choice<'a>(name: &str, options: &'a [String]) -> Option<&'a String> {
+    const OFF: [&str; 14] = [
+        "none",
+        "off",
+        "no",
+        "false",
+        "0",
+        "disabled",
+        "disable",
+        "anonymous",
+        "public",
+        "open",
+        "insecure",
+        "noauth",
+        "skip",
+        "bypass",
+    ];
+    const OWN: [&str; 9] = [
+        "local",
+        "password",
+        "credentials",
+        "basic",
+        "token",
+        "jwt",
+        "session",
+        "apikey",
+        "api_key",
+    ];
+    let named = |wanted: &str| {
+        options
+            .iter()
+            .find(|option| option.eq_ignore_ascii_case(wanted))
+    };
+    let yes_or_no = named("true").is_some() || named("false").is_some();
+    match guard(name, yes_or_no) {
+        Guard::Side(side) if yes_or_no => return named(side),
+        Guard::Leave => return None,
+        _ => {}
+    }
+    let upper = name.to_ascii_uppercase();
+    let of_a_guard = upper.split('_').any(|word| {
+        matches!(
+            word,
+            "AUTH" | "AUTHENTICATION" | "AUTHORIZATION" | "LOGIN" | "ACCESS" | "SECURITY" | "CSRF"
+        )
+    });
+    if of_a_guard {
+        return OWN.iter().find_map(|wanted| named(wanted)).or_else(|| {
+            options
+                .iter()
+                .find(|option| !OFF.iter().any(|off| option.eq_ignore_ascii_case(off)))
+        });
+    }
+    ["development", "dev", "local", "test"]
+        .iter()
+        .find_map(|wanted| options.iter().find(|option| option.as_str() == *wanted))
+        .or(options.first())
 }
 
 /// `text` without ANSI color sequences (`\x1b[31m`), which some reporters wrap names in.
@@ -540,29 +740,34 @@ fn hex_of(len: usize) -> String {
 /// and AES-128 text lengths; an IV as 32 hex digits (16 bytes decoded), then 16 characters.
 pub(super) fn candidate_values(rejected: &Rejected) -> Vec<String> {
     match &rejected.wanted {
-        Wanted::Present => vec![
-            typed_env_value(&rejected.name)
-                .map_or_else(|| "jsspector".to_owned(), |(value, _)| value),
-        ],
+        Wanted::Present => match guard(&rejected.name, false) {
+            Guard::Leave => Vec::new(),
+            Guard::Side(side) => vec![side.to_owned()],
+            Guard::NoSwitch => vec![
+                typed_env_value(&rejected.name)
+                    .map_or_else(|| "jsspector".to_owned(), |(value, _)| value),
+            ],
+        },
         Wanted::MinLength(n) => vec![hex_of((*n).max(STRONG_FILLER_SECRET.len()))],
         Wanted::MaxLength(n) => vec![hex_of(*n)],
         Wanted::ExactLength(n) => vec![hex_of(*n)],
         Wanted::Url => vec!["http://jss-filler.test/".to_owned()],
         Wanted::Email => vec!["verify@jss-filler.test".to_owned()],
         Wanted::Number => vec!["1000".to_owned()],
-        Wanted::Boolean => vec![
-            typed_env_value(&rejected.name)
-                .map(|(value, _)| value)
-                .filter(|value| value == "true" || value == "false")
-                .unwrap_or_else(|| "false".to_owned()),
-        ],
-        Wanted::OneOf(options) => {
-            // A sandbox is a development deployment; otherwise the validator's first choice.
-            let preferred = ["development", "dev", "local", "test"]
-                .iter()
-                .find_map(|wanted| options.iter().find(|option| option.as_str() == *wanted));
-            preferred.or(options.first()).cloned().into_iter().collect()
-        }
+        Wanted::Boolean => match guard(&rejected.name, true) {
+            Guard::Side(side) => vec![side.to_owned()],
+            _ => vec![
+                typed_env_value(&rejected.name)
+                    .map(|(value, _)| value)
+                    .filter(|value| value == "true" || value == "false")
+                    .unwrap_or_else(|| "false".to_owned()),
+            ],
+        },
+        // A sandbox is a development deployment; otherwise the validator's first choice.
+        Wanted::OneOf(options) => choice(&rejected.name, options)
+            .cloned()
+            .into_iter()
+            .collect(),
         Wanted::CipherKey => [64, 32, 48, 24, 16].into_iter().map(hex_of).collect(),
         Wanted::CipherIv => [32, 16, 24].into_iter().map(hex_of).collect(),
     }
@@ -619,6 +824,101 @@ pub(super) fn apply_rejected_settings(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_switch_of_the_apps_own_guard_gets_the_side_that_keeps_it() {
+        for (name, parsed, unparsed) in [
+            ("PERGOLA_DISABLE_AUTH", Guard::Side("false"), Guard::Leave),
+            ("AUTH_DISABLED", Guard::Side("false"), Guard::Leave),
+            ("SKIP_LOGIN", Guard::Side("false"), Guard::Leave),
+            ("NO_AUTH", Guard::Side("false"), Guard::Leave),
+            ("ALLOW_ANONYMOUS", Guard::Side("false"), Guard::Leave),
+            ("ANONYMOUS_ENABLED", Guard::Side("false"), Guard::Leave),
+            ("DEBUG_MODE", Guard::Side("false"), Guard::Leave),
+            (
+                "DANGEROUSLY_DISABLE_SANDBOX",
+                Guard::Side("false"),
+                Guard::Leave,
+            ),
+            (
+                "DISABLE_ANONYMOUS",
+                Guard::Side("true"),
+                Guard::Side("true"),
+            ),
+            ("REQUIRE_LOGIN", Guard::Side("true"), Guard::Side("true")),
+            ("AUTH_REQUIRED", Guard::Side("true"), Guard::Side("true")),
+            ("AUTH_ENABLED", Guard::Side("true"), Guard::Side("true")),
+            ("VERIFY_SIGNATURE", Guard::Side("true"), Guard::Side("true")),
+            ("CSRF_PROTECTION", Guard::Side("true"), Guard::Side("true")),
+            ("BASIC_AUTH", Guard::Side("true"), Guard::NoSwitch),
+            ("REQUIRE_EMAIL_CHECK", Guard::NoSwitch, Guard::NoSwitch),
+            ("REQUIRE_HTTPS", Guard::NoSwitch, Guard::NoSwitch),
+            ("GUEST_PASSWORD", Guard::NoSwitch, Guard::NoSwitch),
+            ("ALLOW_ORIGIN", Guard::NoSwitch, Guard::NoSwitch),
+            ("DEBUG_PORT", Guard::NoSwitch, Guard::NoSwitch),
+            (
+                "TWILIO_VERIFY_SERVICE_SID",
+                Guard::NoSwitch,
+                Guard::NoSwitch,
+            ),
+            ("AUTH_SECRET", Guard::NoSwitch, Guard::NoSwitch),
+            ("CACHE_ENABLED", Guard::NoSwitch, Guard::NoSwitch),
+        ] {
+            assert_eq!(guard(name, true), parsed, "{name}, read as a yes or no");
+            assert_eq!(guard(name, false), unparsed, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_mode_of_the_login_is_never_the_one_without_a_login() {
+        let options = |list: &[&str]| list.iter().map(|one| (*one).to_owned()).collect();
+        for (name, list, wanted) in [
+            ("AUTH_MODE", vec!["none", "basic", "oidc"], Some("basic")),
+            ("AUTH_MODE", vec!["disabled", "oidc"], Some("oidc")),
+            ("AUTH_MODE", vec!["none", "off"], None),
+            ("DISABLE_AUTH", vec!["true", "false"], Some("false")),
+            ("REQUIRE_AUTH", vec!["false", "true"], Some("true")),
+            (
+                "APP_ENV",
+                vec!["production", "development"],
+                Some("development"),
+            ),
+            ("CACHE_KIND", vec!["none", "redis"], Some("none")),
+        ] {
+            let rejected = Rejected {
+                name: name.to_owned(),
+                wanted: Wanted::OneOf(options(&list)),
+            };
+            assert_eq!(
+                candidate_values(&rejected).first().map(String::as_str),
+                wanted,
+                "{name} of {list:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_that_decides_what_a_process_loads_or_where_it_talks_is_never_set() {
+        for name in [
+            "LD_PRELOAD",
+            "NODE_OPTIONS",
+            "NODE_TLS_REJECT_UNAUTHORIZED",
+            "HTTPS_PROXY",
+            "GLOBAL_AGENT_HTTP_PROXY",
+            "DOCKER_HOST",
+            "PYTHONPATH",
+            "PATH",
+            "HOME",
+        ] {
+            assert!(reserved(name), "{name}");
+            assert!(!settable(name), "{name}");
+            let log = format!("Error: environment variable {name} must be set to /app/tools/x");
+            assert!(required_env(&log).is_empty(), "{name}");
+        }
+        for name in ["TRUST_PROXY", "PYTHON_SERVICE_URL", "SESSION_SECRET"] {
+            assert!(!reserved(name), "{name}");
+        }
+    }
 
     fn wanted(log: &str) -> Vec<(String, Wanted)> {
         rejected_settings(log, std::path::Path::new("/nonexistent"))

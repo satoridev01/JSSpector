@@ -1,0 +1,16 @@
+# A record read, changed or deleted by an id that the request names. That is what every app does: it is a flaw only where
+# the record belongs to an account, the route wants a session and nothing asks whose it is (crates/jss-frontend/src/access.rs).
+name: access
+sinks:
+  - methods: [findById, findByPk, findByIdAndUpdate, findByIdAndDelete, findByIdAndRemove, findOneById]
+    class: broken-access-control
+    severity: high
+    args: ["record-id:0"]
+    ignore_kinds: &pages [dom, postmessage, ext-message, ext-internal, props, cli]
+  # `{ id }`, `{ _id: id }`, `{ where: { id } }`, `eq(notes.id, id)`: nothing but the id, or no owner beside it.
+  - methods: [findUnique, findUniqueOrThrow, findFirst, findFirstOrThrow, findOne, findOneOrFail, findOneBy, findOneByOrFail,
+      findOneAndUpdate, findOneAndDelete, updateOne, deleteOne, update, delete, destroy, remove, where]
+    class: broken-access-control
+    severity: high
+    args: ["record:0"]
+    ignore_kinds: *pages

@@ -577,6 +577,40 @@ fn convention_based_http_entries_are_conservative() {
 }
 
 #[test]
+fn an_action_of_a_controller_is_asked_below_its_resource_by_its_name() {
+    let mut f = finding(
+        VulnClass::NosqlInjection,
+        Auth::NoneDetected,
+        None,
+        "req.body",
+    );
+    for (file, function, entry) in [
+        (
+            "src/controllers/accountController.js",
+            "signIn",
+            "POST /account/signin",
+        ),
+        (
+            "src/controllers/v2/account.controller.ts",
+            "Accounts.signIn",
+            "POST /v2/account/signin",
+        ),
+        (
+            "controllers/AccountControllers.js",
+            "<anonymous>",
+            "POST /account",
+        ),
+        // No resource is named, or the file is of another kind.
+        ("controllers/controller.js", "signIn", "POST /controller"),
+        ("routes/account.js", "signIn", "POST /account"),
+    ] {
+        f.file = file.to_owned();
+        f.function = function.to_owned();
+        assert_eq!(derive_http_entry(&f).as_deref(), Some(entry), "{file}");
+    }
+}
+
+#[test]
 fn a_registered_route_and_its_url_search_params_are_mined() {
     // A plug-in that mounts a prefix handler on a host web-server service and dispatches
     // sub-paths itself, choosing the outbound host from a query parameter of the parsed URL.
@@ -914,6 +948,7 @@ fn a_header_entry_takes_its_other_forwarded_headers_as_siblings() {
         alt_paths: Vec::new(),
         auth: None,
         multipart: None,
+        through: Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -921,16 +956,18 @@ fn a_header_entry_takes_its_other_forwarded_headers_as_siblings() {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
     let (part, target) = probe.entry_part().expect("a header entry takes siblings");
-    assert_eq!((part, target), ("headers", "backendurl"));
-    let siblings = required_siblings(source, part, target);
+    assert_eq!((part, target.as_str()), ("headers", "backendurl"));
+    let siblings = required_siblings(source, part, &target);
     assert_eq!(
         siblings,
         vec![("authorization".to_owned(), "jsspector".to_owned())]
@@ -1640,7 +1677,7 @@ fn a_destructuring_default_is_not_read_as_an_assignment_to_the_bound_field() {
         note: "assigned to `type`".to_owned(),
     }];
     assert_eq!(
-        best_entry(&f, "/remove", Some(source)),
+        best_entry(&f, "/remove", Some(source)).ok(),
         Some(Entry::Body(Some("type".to_owned())))
     );
     // The default binding is a destructuring default, not an assignment to `type`.
@@ -1843,12 +1880,56 @@ fn finding(class: VulnClass, auth: Auth, entry: Option<&str>, expr: &str) -> Fin
             expr: expr.to_owned(),
             line: 1,
             col: 1,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::<TraceStep>::new(),
         key: "k".to_owned(),
         fingerprint: "f".to_owned(),
     }
+}
+
+/// `Order.find({ $where: js })` decides about records like a filter does, `eval(js)` decides about nothing.
+#[test]
+fn code_that_runs_in_the_filter_of_a_store_is_planned_as_such() {
+    let planned = |api: &str| {
+        let mut code = finding(
+            VulnClass::CodeInjection,
+            Auth::NoneDetected,
+            Some("GET /orders"),
+            "req.query.id",
+        );
+        code.sink.api = api.to_owned();
+        match plan_with_source(&code, None) {
+            Ok(Plan::Http(probe)) => probe.nosql_lookup,
+            other => panic!("{other:?}"),
+        }
+    };
+    for api in ["Order.find", ".findOne", "db.orders.count", "query.$where"] {
+        assert!(planned(api), "{api}");
+    }
+    for api in ["eval", "vm.runInNewContext", "Function"] {
+        assert!(!planned(api), "{api}");
+    }
+}
+
+#[test]
+fn a_development_server_is_not_proven_with_a_credentialed_grant() {
+    let mut f = finding(
+        VulnClass::CrossOriginAccess,
+        Auth::NoneDetected,
+        None,
+        "cors()",
+    );
+    f.sink.api = jss_frontend::taint::DEVELOPMENT_SERVER_CORS.to_owned();
+    let refused = plan(&f).unwrap_err().0;
+    assert!(refused.contains("without credentials"), "{refused}");
+    assert!(crate::rules::title(&f).starts_with("Development server readable by every site"));
+    assert!(crate::rules::description(&f).contains("no credentials are needed"));
+    assert!(crate::rules::remediation(&f).starts_with("Remove the middleware"));
+    // A credentialed grant is still asked of the app's `GET /`.
+    f.sink.api = "cors()".to_owned();
+    assert!(plan(&f).is_ok());
 }
 
 /// A socket-sourced finding: `finding()`, with the source kind and expression a socket.io
@@ -1863,6 +1944,48 @@ fn socket_finding(class: VulnClass, event: &str, param: &str) -> Finding {
     );
     f.source.kind = "socket";
     f
+}
+
+#[test]
+fn a_message_that_no_client_of_the_app_can_send_says_so() {
+    let reason = |event: &str, source: &str| {
+        let mut f = socket_finding(VulnClass::PathTraversal, event, "raw");
+        let at = source.lines().position(|line| line.contains("(raw)"));
+        f.source.line = u32::try_from(at.expect("a handler") + 1).unwrap();
+        f.source.inputs = vec![jss_core::InputLoc {
+            part: "message",
+            path: vec!["file".to_owned()],
+        }];
+        plan_with_source(&f, Some(source)).err().map(|skip| skip.0)
+    };
+    // The app listens to a server that it calls itself.
+    for source in [
+        "const ws = new WebSocket(url);\nws.on('error', () => stop('connection lost'));\nws.on('message', (raw) => {});\n",
+        "this.ws = new WebSocket(url, { headers });\nthis.ws.on(\n  'message',\n  (raw) => {});\n",
+        "const bot = new Client({ intents });\nbot.once('message', async (raw) => {});\n",
+        "const socket = io(HUB);\nsocket.on('message', (raw) => {});\n",
+        "const broker = await mqtt.connect(HUB);\nbroker.on('message', (raw) => {});\n",
+    ] {
+        let said = reason("message", source).unwrap_or_default();
+        assert!(said.contains("the app itself connects to"), "{source}");
+    }
+    let bot = "const client = discord.client;\nclient.on('messageCreate', async (raw) => {});\n";
+    let said = reason("messageCreate", bot).unwrap_or_default();
+    assert!(said.contains("the app itself connects to"), "{said}");
+    // Others call these.
+    for source in [
+        "const wss = new WebSocketServer({ port });\nwss.on('connection', (ws) => {\n  ws.on('message', (raw) => {});\n});\n",
+        "const ws = new WebSocket(HUB);\nserver.on('connection', (ws) => {\n  ws.on('message', (raw) => {});\n});\n",
+        "module.exports = (socket) => socket.on('message', (raw) => {});\n",
+        "const rows = new WebSocketRows(url);\nsocket.on('message', (raw) => {});\n",
+    ] {
+        assert_eq!(reason("message", source), None, "{source}");
+    }
+    let raw = "import { createServer } from 'node:net';\ncreateServer((s) => {\n  s.on('data', (raw) => {});\n});\n";
+    let said = reason("data", raw).unwrap_or_default();
+    assert!(said.contains("raw TCP or Unix socket"), "{said}");
+    let named = "io.on('connection', (s) => {\n  s.on('data', (raw) => {});\n});\n";
+    assert_eq!(reason("data", named), None);
 }
 
 #[test]
@@ -2079,6 +2202,111 @@ fn mcp_plan(f: &Finding, source: Option<&str>) -> Probe {
     }
 }
 
+/// The condition at a step of the way to the call comes first, however far above the call it stands
+/// and whatever is named in between; a `switch` that has closed names nothing.
+#[test]
+fn a_closed_list_takes_what_the_way_to_the_call_asks_for() {
+    let source = r#"server.tool('load', {
+  action: z.enum(['find', 'save']),
+  format: z.enum(['json', 'xml']),
+}, async (args) => {
+  if (args.action === 'save') return save(args);
+});
+async function save(args) {
+  if (!args.path) {
+    return fail("Use action:'find' to search, or a \"{\" path.");
+  }
+  switch (args.format) {
+    case 'json': check(/["}]/); break;
+    case 'xml': break;
+  }
+  return fs.readFileSync(args.path);
+}
+"#;
+    let mut finding = mcp_finding(
+        VulnClass::PathTraversal,
+        Some("MCP load"),
+        "args",
+        "args.path",
+        &["args", "args"],
+    );
+    finding.sink.line = 15;
+    for (step, line) in finding.trace.iter_mut().zip([4, 5]) {
+        step.line = line;
+    }
+    let words = mcp_plan(&finding, Some(source)).mcp.expect("hints").words;
+    // The dispatch at a step of the way goes before an error message nearer to the call, and the
+    // formats stand in the order of their declaration, not in that of the closed `switch`.
+    assert_eq!(words, ["save", "find", "json", "xml", "load"]);
+}
+
+/// The `case` and the `if` around the call name what leads there.
+#[test]
+fn a_closed_list_takes_the_branch_that_holds_the_call() {
+    let source = "switch (args.action) {\n  case 'list': {\n    return all();\n  }\n  case 'read':\n    \
+                  if (args.kind === 'raw') {\n      return fs.readFileSync(args.path);\n    }\n}\n";
+    let mut finding = mcp_finding(
+        VulnClass::PathTraversal,
+        Some("MCP files"),
+        "args",
+        "args.path",
+        &[],
+    );
+    finding.sink.line = 7;
+    let words = mcp_plan(&finding, Some(source)).mcp.expect("hints").words;
+    assert_eq!(words, ["read", "raw", "list"]);
+}
+
+/// An object on the call, or in the condition around it, closes before the call does: the `case`
+/// and the `if` in front of it still hold.
+#[test]
+fn a_closed_list_keeps_the_case_in_front_of_an_object() {
+    let source = "switch (args.action) {\n  case 'list': return list();\n  \
+                  case 'read': const d = fs.readFileSync(args.path, { encoding: 'utf8' });\n}\n";
+    let mut finding = mcp_finding(
+        VulnClass::PathTraversal,
+        Some("MCP files"),
+        "args",
+        "args.path",
+        &[],
+    );
+    finding.sink.line = 3;
+    let words = mcp_plan(&finding, Some(source)).mcp.expect("hints").words;
+    assert_eq!(words.first().map(String::as_str), Some("read"), "{words:?}");
+
+    let source = "if (args.kind === 'raw' && has({ a: 1 })) {\n  fs.readFileSync(args.path);\n}\n";
+    finding.sink.line = 2;
+    let words = mcp_plan(&finding, Some(source)).mcp.expect("hints").words;
+    assert_eq!(words, ["raw"]);
+}
+
+/// Without semicolons, what stands before a closed `switch` is still read.
+#[test]
+fn a_closed_list_reads_what_stands_before_a_closed_switch() {
+    let source = "const kind = 'raw'\nswitch (args.format) {\n  case 'xml': break\n}\n\
+                  fs.readFileSync(args.path)\n";
+    let mut finding = mcp_finding(
+        VulnClass::PathTraversal,
+        Some("MCP files"),
+        "args",
+        "args.path",
+        &[],
+    );
+    finding.sink.line = 5;
+    let words = mcp_plan(&finding, Some(source)).mcp.expect("hints").words;
+    assert_eq!(words, ["raw"]);
+}
+
+/// Which of a closed list of values leads to the dangerous call stands in the code before it.
+#[test]
+fn the_words_before_the_call_are_read_from_the_nearest_line_up() {
+    let source = "switch (args.action) {\n  case 'list': return all();\n  case \"read\":\n    log('a whole sentence');\n    \
+                  return fs.readFileSync(args.path, 'utf8');\n  case 'write': return save();\n}\n";
+    assert_eq!(words_before(source, 5), ["utf8", "read", "list"]);
+    assert_eq!(words_before(source, 1), Vec::<String>::new());
+    assert_eq!(words_before("", 9), Vec::<String>::new());
+}
+
 #[test]
 fn mcp_entries_name_a_tool_unless_they_name_a_protocol_schema() {
     assert_eq!(parse_mcp_entry("MCP run"), Some("run".to_owned()));
@@ -2088,6 +2316,9 @@ fn mcp_entries_name_a_tool_unless_they_name_a_protocol_schema() {
     );
     // A low-level server dispatches on the request schema, not on a tool.
     assert_eq!(parse_mcp_entry("MCP CallToolRequestSchema"), None);
+    // Registered in a loop, or for a method of the protocol: the server's list says which tools.
+    assert_eq!(parse_mcp_entry("MCP {tool.name}"), None);
+    assert_eq!(parse_mcp_entry("MCP tools/call"), None);
     assert_eq!(parse_mcp_entry("MCP "), None);
     assert_eq!(parse_mcp_entry("GET /run"), None);
 }
@@ -2251,6 +2482,56 @@ fn a_reflected_xss_over_http_plans_a_browser_driven_reflected_probe() {
 }
 
 #[test]
+fn a_page_of_the_browsers_router_is_opened_in_the_running_app() {
+    let input = |part: &'static str, name: &str| jss_core::InputLoc {
+        part,
+        path: vec![name.to_owned()],
+    };
+    let planned = |entry: &str, api: &str, auth, inputs: Vec<jss_core::InputLoc>| {
+        let mut xss = finding(VulnClass::Xss, auth, Some(entry), "this.route.snapshot");
+        xss.source.kind = "dom";
+        xss.source.inputs = inputs;
+        xss.sink.api = api.to_owned();
+        plan_with_source(&xss, None)
+    };
+    const HTML: &str = "DomSanitizer.bypassSecurityTrustHtml";
+    let page =
+        |entry: &str, api: &str, inputs| match planned(entry, api, Auth::NoneDetected, inputs) {
+            Ok(Plan::ReflectedXss(probe)) => (probe.path, probe.entry, probe.in_browser),
+            other => panic!("expected a page of the app, got {other:?}"),
+        };
+    assert_eq!(
+        page("PAGE /#/search", HTML, vec![input("query", "q")]),
+        (
+            "/#/search".to_owned(),
+            Entry::Query("q".to_owned()),
+            Some(BrowserSink::Html)
+        )
+    );
+    assert_eq!(
+        page(
+            "PAGE /orders/{id}",
+            ".bypassSecurityTrustResourceUrl",
+            vec![input("params", "id")]
+        ),
+        (
+            "/orders/{id}".to_owned(),
+            Entry::PathParam("id".to_owned()),
+            Some(BrowserSink::Navigation)
+        )
+    );
+    // Nobody clicks a link, no name of a parameter, a sign-in: each says why it is not tried.
+    let refused = |api: &str, auth, inputs| {
+        let refusal = planned("PAGE /#/search", api, auth, inputs);
+        refusal.expect_err("not driven").0
+    };
+    let q = || vec![input("query", "q")];
+    assert!(refused("x.bypassSecurityTrustUrl", Auth::NoneDetected, q()).contains("clicks"));
+    assert!(refused(HTML, Auth::NoneDetected, Vec::new()).contains("does not say which"));
+    assert!(refused(HTML, Auth::User, q()).contains("sign-in"));
+}
+
+#[test]
 fn a_reflected_xss_in_a_body_field_is_submitted_and_a_signed_in_one_signs_in() {
     // A named body field is delivered by submitting the request from the browser, as a form on any
     // site would; a route behind login signs in as an ordinary user first.
@@ -2274,6 +2555,98 @@ fn a_reflected_xss_in_a_body_field_is_submitted_and_a_signed_in_one_signs_in() {
     xss.auth = Auth::Admin;
     let skip = plan_with_source(&xss, None).expect_err("an admin-only route is not driven");
     assert!(skip.0.contains("admin authentication"), "{}", skip.0);
+}
+
+#[test]
+fn a_reflected_xss_sends_the_field_that_a_one_line_guard_asks_for() {
+    let source = "app.get('/done', (req, res) => {\n\
+                  \x20 const { failed, detail, ticket } = req.query\n\
+                  \x20 if (failed) return res.status(400).send(`<p>${detail}</p>`)\n\
+                  \x20 if (!ticket) return res.status(400).send('none')\n\
+                  })\n";
+    let mut xss = finding(
+        VulnClass::Xss,
+        Auth::NoneDetected,
+        Some("GET /done"),
+        "req.query.detail",
+    );
+    xss.source.line = 2;
+    xss.sink.line = 3;
+    xss.sink.api = "res.send".to_owned();
+    xss.sink.arg = "`<p>${detail}</p>`".to_owned();
+    match plan_with_source(&xss, Some(source)).expect("reflected XSS should plan") {
+        Plan::ReflectedXss(probe) => {
+            assert_eq!(probe.entry, Entry::Query("detail".to_owned()));
+            assert_eq!(
+                probe.others,
+                vec![("failed".to_owned(), "jsspector".to_owned())]
+            );
+        }
+        other => panic!("expected a reflected-XSS plan, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_reflected_xss_in_a_nested_field_sends_no_word_for_the_object_around_it() {
+    let source = "app.post('/notes', (req, res) => {\n\
+                  \x20 const { note, kind } = req.body\n\
+                  \x20 if (note && kind) {\n\
+                  \x20   res.send(`<p>${note.text}</p>`)\n\
+                  \x20 }\n\
+                  })\n";
+    let mut xss = named(VulnClass::Xss, "POST /notes", &["body.note.text"]);
+    xss.source.line = 2;
+    xss.sink.line = 4;
+    xss.sink.api = "res.send".to_owned();
+    xss.sink.arg = "`<p>${note.text}</p>`".to_owned();
+    match plan_with_source(&xss, Some(source)).expect("reflected XSS should plan") {
+        Plan::ReflectedXss(probe) => {
+            assert_eq!(probe.entry, Entry::Body(Some("/note/text".to_owned())));
+            assert_eq!(
+                probe.others,
+                vec![("kind".to_owned(), "jsspector".to_owned())]
+            );
+        }
+        other => panic!("expected a reflected-XSS plan, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_guard_without_braces_holds_its_own_statement_only() {
+    let source = "const a = 1\n\
+                  if (debug) log(a)\n\
+                  send(a)\n\
+                  if (mode === 'raw')\n\
+                  \x20 send(a);\n\
+                  if (flag) log(a); else send(a)\n";
+    assert_eq!(
+        enclosing_guards(source, 2),
+        vec![("debug".to_owned(), None)]
+    );
+    assert_eq!(enclosing_guards(source, 3), vec![]);
+    assert_eq!(enclosing_guards(source, 4), vec![]);
+    assert_eq!(
+        enclosing_guards(source, 5),
+        vec![("mode".to_owned(), Some("raw".to_owned()))]
+    );
+}
+
+#[test]
+fn a_field_that_the_handler_parses_as_json_is_sent_as_an_object_in_text() {
+    let source = r#"
+          const { target, message, extra } = req.body;
+          const body = JSON.parse(message);
+          const more = JSON.parse(extra.raw);
+          fetch(target, { method: 'POST', body: JSON.stringify(body) });
+        "#;
+    let siblings = required_siblings(source, "body", "target");
+    assert_eq!(
+        siblings,
+        vec![
+            ("extra".to_owned(), "jsspector".to_owned()),
+            ("message".to_owned(), "{ }".to_owned()),
+        ]
+    );
 }
 
 #[test]
@@ -2374,6 +2747,7 @@ fn request_form_data_resolves_the_text_field_and_required_file_part() {
         Some(MultipartForm {
             fields: vec!["document".to_owned()],
             file_fields: vec!["document".to_owned()],
+            document: None,
         })
     );
     // A File-valued field needs a filename payload, which the text-field multipart driver does
@@ -2396,6 +2770,7 @@ fn form_data_file_detection_does_not_promote_plain_text_fields_by_name() {
         Some(MultipartForm {
             fields: vec!["note".to_owned()],
             file_fields: Vec::new(),
+            document: None,
         })
     );
 }
@@ -3932,6 +4307,75 @@ fn quoted_delete_identifier_is_detected_as_a_destructive_injection() {
 }
 
 #[test]
+fn mongoose_option_types_of_a_created_model_produce_castable_fillers() {
+    let schema = r#"
+const orderSchema = new mongoose.Schema({
+  quantity: { type: Number, default: 0 },
+  // the day it's due
+  due: {
+    type: Date,
+  },
+  /* a buyer's choice */
+  gift: { default: false, type: Boolean },
+  note: { type: String },
+  history: { at: { type: Date } },
+})
+"#;
+    assert_eq!(
+        mongoose_schema_fillers(schema),
+        vec![
+            ("quantity".to_owned(), "1".to_owned()),
+            ("due".to_owned(), "2030-01-01".to_owned()),
+            ("gift".to_owned(), "true".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn a_field_only_stored_with_a_fallback_is_sent_as_that_fallback() {
+    // Such a value stores what an absent field would, where arbitrary text may not fit the schema.
+    let handler = r#"
+const { buyerId, quantity, weight, wrapping, gift } = req.body;
+const buyer = await Buyer.findById(buyerId);
+// the wrapping, if any
+await Order.create({ buyer, quantity: quantity || 0, weight: weight ?? -1.5,
+  wrapping: wrapping || '', gift: req.body.gift || "" });
+"#;
+    assert_eq!(
+        super::required_siblings(handler, "body", "buyerId"),
+        [
+            ("gift", ""),
+            ("quantity", "0"),
+            ("weight", "-1.5"),
+            ("wrapping", ""),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+    );
+}
+
+#[test]
+fn a_fallback_field_that_is_used_otherwise_keeps_its_filler() {
+    // A test, a copy or a second use may reject the fallback before the query is reached.
+    let handler = r#"
+const { id, offset, label, code, site, copy, size } = req.body;
+const rows = await Row.find({ id }).skip(offset || 0);
+if (label.length > 9) return res.sendStatus(400);
+if (await redeemed(code)) return res.sendStatus(400);
+const address = site || '';
+new URL(address);
+const kept = copy || '';
+if (!kept) return res.sendStatus(400);
+await Order.create({ label: label || '', code: code || '', size: size || 3 * unit });
+"#;
+    let siblings = super::required_siblings(handler, "body", "id");
+    assert!(
+        siblings.iter().all(|(_, value)| value == "jsspector"),
+        "{siblings:?}"
+    );
+    assert_eq!(siblings.len(), 6, "{siblings:?}");
+}
+
+#[test]
 fn mongoose_schema_types_produce_json_safe_sibling_fillers() {
     let source = r#"
 const userSchema = new mongoose.Schema({
@@ -4011,4 +4455,581 @@ fn an_xxe_finding_is_driven_where_its_document_enters() {
     field.sink.api = "libxmljs.parseXmlString".to_owned();
     let probe = Probe::from_finding(&field).unwrap();
     assert_eq!(probe.entry, Entry::Body(Some("xml".to_owned())));
+}
+
+#[test]
+fn a_field_read_through_a_fallback_or_an_optional_chain_is_one_the_handler_requires() {
+    let handler = "router.post('/jobs', async (req, res) => {\n\
+             const { kind = '' } = req.body || {};\n\
+             const data = req.body || {};\n\
+             const source = read({ source: (req.body || {}).sourceAddress });\n\
+             if (!(req.body ?? {})?.label || !req.body?.mode || !data?.holder) return res.sendStatus(400);\n\
+             run(req.body.value, source, kind);\n\
+           })";
+    let names: Vec<String> = super::required_siblings(handler, "body", "value")
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    for wanted in ["sourceAddress", "label", "mode", "holder"] {
+        assert!(
+            names.iter().any(|name| name == wanted),
+            "{wanted}: {names:?}"
+        );
+    }
+    assert!(!names.iter().any(|name| name == "value"), "{names:?}");
+}
+
+#[test]
+fn a_sign_up_that_wants_the_password_twice_under_a_short_name_gets_it() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("auth.js"),
+        "exports.register = async (req, res) => {\n\
+           const body = req.body || {};\n\
+           if (body.password !== body.confirm) return res.sendStatus(400);\n\
+           await User.create({ name: body.name, email: body.email, role: body.role });\n\
+         };\n",
+    )
+    .unwrap();
+    let fields = super::registration_fields(root.path());
+    assert!(fields.iter().any(|field| field == "confirm"), "{fields:?}");
+    assert!(!fields.iter().any(|field| field == "role"), "{fields:?}");
+    let sent =
+        crate::verify::payload::registration_post("/register", "a@b.test", "Pw-123456789", &fields);
+    let body: serde_json::Value = serde_json::from_str(sent.body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["confirm"], "Pw-123456789");
+}
+
+#[test]
+fn a_field_gets_the_list_or_the_shape_that_the_handler_asks_for() {
+    let handler = "router.post('/', async (req, res) => {\n\
+             const { orderRef, entries, code, note, free } = req.body || {};\n\
+             if (typeof orderRef !== 'string' || !/^[A-Za-z0-9_-]{8,64}$/.test(orderRef)) return res.sendStatus(400);\n\
+             if (!Array.isArray(entries)) return res.sendStatus(400);\n\
+             if (!/^\\d{4}$/.test(req.body.code)) return res.sendStatus(400);\n\
+             if (/^(a|b)+$/.test(free)) log(free);\n\
+             run(req.body.note, orderRef, entries, code, free);\n\
+           })";
+    let siblings = super::required_siblings(handler, "body", "note");
+    let value = |name: &str| {
+        siblings
+            .iter()
+            .find(|(field, _)| field == name)
+            .map(|(_, value)| value.as_str())
+    };
+    assert_eq!(value("orderRef"), Some("aaaaaaaa"));
+    assert_eq!(value("entries"), Some("[\"jsspector\"]"));
+    assert_eq!(value("code"), Some("1111"));
+    assert_eq!(
+        value("free"),
+        Some("jsspector"),
+        "no plain shape: the usual filler"
+    );
+}
+
+/// A finding whose value the static analysis has followed to `inputs`: `body.options.dir`.
+fn named(class: VulnClass, entry: &str, inputs: &[&str]) -> Finding {
+    let mut f = finding(class, Auth::NoneDetected, Some(entry), "readBody(req)");
+    f.source.inputs = inputs
+        .iter()
+        .map(|input| {
+            let mut steps = input.split('.').map(str::to_owned);
+            let part = steps.next().unwrap();
+            let part = [
+                "query", "body", "params", "headers", "cookies", "url", "files",
+            ]
+            .into_iter()
+            .find(|known| *known == part)
+            .unwrap();
+            let path = steps.collect();
+            jss_core::InputLoc { part, path }
+        })
+        .collect();
+    f
+}
+
+/// What a route reads out of an uploaded file goes into the file; the file's name is another input.
+#[test]
+fn a_document_read_from_an_upload_is_sent_as_a_file() {
+    let document = |inputs: &[&str]| {
+        let probe = Probe::from_finding(&named(VulnClass::Xxe, "POST /a", inputs));
+        let probe = probe.ok()?;
+        let document = probe.multipart?.document?;
+        Some((probe.entry, document.name, document.fields))
+    };
+    let (entry, name, fields) = document(&["files.buffer"]).unwrap();
+    assert_eq!(entry, Entry::Body(None));
+    assert_eq!(name, "jsspector.xml");
+    assert_eq!(fields, UPLOAD_FIELDS);
+    assert_eq!(document(&["files.[].buffer"]).unwrap().2, UPLOAD_FIELDS);
+    assert_eq!(document(&["files.feed.data"]).unwrap().2, ["feed"]);
+    assert_eq!(document(&["files.originalname"]), None);
+    assert_eq!(document(&["body.xml"]), None);
+
+    let routes = "const app = express();\n\
+         app.post('/a', upload.single('avatar'), change);\n\
+         app.post(\n  '/b',\n  upload.single(\"feed\"),\n  read,\n);\n\
+         app.post('/c', read);\n\
+         app.post('/d', upload.fields([{ name: 'list', maxCount: 1 }]), read);\n";
+    let field = |line| route_file_field(routes, line);
+    assert_eq!(field(2).as_deref(), Some("avatar"));
+    assert_eq!(field(3).as_deref(), Some("feed"));
+    assert_eq!(field(8), None);
+    assert_eq!(field(9).as_deref(), Some("list"));
+}
+
+/// The locals of a page are options of EJS too, below the settings that Express puts there.
+#[test]
+fn the_locals_of_a_page_carry_an_option_of_ejs() {
+    let planned = |api: &str, inputs: &[&str]| {
+        let mut found = named(VulnClass::TemplateInjection, "POST /a", inputs);
+        found.sink.api = api.to_owned();
+        let probe = Probe::from_finding(&found).unwrap();
+        (probe.entry, probe.siblings)
+    };
+    let client = |at: &str| vec![(format!("{at}/client"), "true".to_owned())];
+    let at = "/settings/view options";
+    let code = format!("{at}/escapeFunction");
+    assert_eq!(
+        planned("res.render", &["body"]),
+        (Entry::Body(Some(code.clone())), client(at))
+    );
+    assert_eq!(
+        planned("res.render", &["query"]),
+        (Entry::Query(code), client(at))
+    );
+    let page = "/page/settings/view options";
+    assert_eq!(
+        planned("res.render", &["body.page"]),
+        (
+            Entry::Body(Some(format!("{page}/escapeFunction"))),
+            client(page)
+        )
+    );
+    // The text of a template is one itself.
+    assert_eq!(
+        planned("ejs.render", &["body.text"]),
+        (Entry::Body(Some("text".to_owned())), Vec::new())
+    );
+}
+
+/// Code for `notevil` is told from code for the program itself, and a page's layout from any path.
+#[test]
+fn what_a_library_does_with_the_value_is_known_by_the_sink() {
+    let mut found = named(VulnClass::CodeInjection, "POST /a", &["body.lines"]);
+    for (api, through) in [
+        ("notevil.eval", Through::Notevil),
+        ("notevil", Through::Notevil),
+        ("eval", Through::Nothing),
+    ] {
+        found.sink.api = api.to_owned();
+        assert_eq!(Probe::from_finding(&found).unwrap().through, through);
+    }
+    let mut found = named(VulnClass::PathTraversal, "POST /a", &["body.layout"]);
+    found.sink.api = "res.render".to_owned();
+    let probe = Probe::from_finding(&found).unwrap();
+    assert_eq!(probe.through, Through::PageLayout);
+    assert_eq!(probe.entry, Entry::Body(Some("layout".to_owned())));
+}
+
+#[test]
+fn the_payload_goes_where_the_analysis_read_the_value() {
+    use VulnClass::{OpenRedirect, PathTraversal, Ssrf};
+    let body = |name: &str| Entry::Body(Some(name.to_owned()));
+    let query = |name: &str| Entry::Query(name.to_owned());
+    for (class, inputs, entry) in [
+        (PathTraversal, &["query.dir"][..], query("dir")),
+        (PathTraversal, &["body.options.dir"], body("/options/dir")),
+        (
+            PathTraversal,
+            &["body.files.[].path"],
+            body("/files/0/path"),
+        ),
+        (PathTraversal, &["body.names.[]"], body("/names/0")),
+        (PathTraversal, &["body.[].path"], body("/0/path")),
+        (
+            PathTraversal,
+            &["query.filter.{}.dir"],
+            query("/filter/{}/dir"),
+        ),
+        (PathTraversal, &["body.options.*"], body("options")),
+        (Ssrf, &["body"], Entry::Body(None)),
+        (
+            Ssrf,
+            &["headers.X-Target"],
+            Entry::Header("x-target".to_owned()),
+        ),
+        (
+            PathTraversal,
+            &["params.id"],
+            Entry::PathParam("id".to_owned()),
+        ),
+        (PathTraversal, &["url"], Entry::Url),
+        // A request line can name another host (`GET http://host/ HTTP/1.1`), as to a proxy.
+        (Ssrf, &["url.host"], Entry::Url),
+        // The name of the first one is not known.
+        (PathTraversal, &["query.*", "body.dir"], body("dir")),
+        // A victim's browser sends no header that another site chose.
+        (
+            Ssrf,
+            &["headers.x-to", "query.to"],
+            Entry::Header("x-to".to_owned()),
+        ),
+        (OpenRedirect, &["headers.x-to", "query.to"], query("to")),
+    ] {
+        let probe = Probe::from_finding(&named(class, "POST /a/{id}", inputs)).unwrap();
+        assert_eq!(probe.entry, entry, "{inputs:?}");
+    }
+    // The route has no parameter.
+    let found = named(PathTraversal, "POST /a", &["params.id", "query.dir"]);
+    assert_eq!(Probe::from_finding(&found).unwrap().entry, query("dir"));
+    let skip = |class, inputs: &[&str]| {
+        let found = named(class, "POST /a/{id}", inputs);
+        Probe::from_finding(&found).unwrap_err().0
+    };
+    assert!(skip(OpenRedirect, &["url.host"]).starts_with("the value is the host"));
+    assert!(skip(OpenRedirect, &["cookies.to"]).contains("the `to` cookie"));
+    assert!(skip(Ssrf, &["body.*"]).starts_with("cannot tell which request input"));
+    for (file, reason) in [
+        (
+            "files.originalname",
+            "the value is the name of an uploaded file",
+        ),
+        ("files.photo.[].tempFilePath", "the value is the place"),
+        (
+            "files.originalname | body.*",
+            "cannot tell which request input",
+        ),
+    ] {
+        let inputs = file.split(" | ").collect::<Vec<_>>();
+        let told = skip(PathTraversal, &inputs);
+        assert!(told.starts_with(reason), "{file}: {told}");
+    }
+    let found = named(PathTraversal, "POST /a/{id}", &["files.originalname"]);
+    let whole = "multer({ dest: 'in', preservePath: true })";
+    let kept = plan_with_source(&found, Some(whole)).unwrap_err().0;
+    assert!(kept.starts_with("cannot tell which request input"));
+    // A hint about the input counts for more than what the analysis saw.
+    let found = named(Ssrf, "POST /a/{id}", &["body.url"]);
+    let Ok(Plan::Http(probe)) = plan_with_recipe_entry(&found, None, &query("to")) else {
+        panic!("a hinted entry is planned");
+    };
+    assert_eq!(probe.entry, query("to"));
+}
+
+#[test]
+fn an_element_carries_what_the_handler_asks_of_it() {
+    let mut probe =
+        Probe::from_finding(&named(VulnClass::Ssrf, "POST /jobs", &["body.jobs.[].url"])).unwrap();
+    probe.element_body = Some(ElementBody {
+        sink_key: "url".to_owned(),
+        required: vec![("kind".to_owned(), "video".to_owned())],
+    });
+    settle_element(&mut probe);
+    assert_eq!(probe.entry, Entry::Body(Some("/jobs/0/url".to_owned())));
+    assert_eq!(
+        probe.siblings,
+        [("/jobs/0/kind".to_owned(), "video".to_owned())]
+    );
+    assert_eq!(probe.element_body, None);
+    assert_eq!(probe.entry_part(), Some(("body", "jobs".to_owned())));
+}
+
+#[test]
+fn an_event_carries_the_value_where_its_handler_reads_it() {
+    let mut f = socket_finding(VulnClass::PathTraversal, "save", "message");
+    f.sink.arg = "target".to_owned();
+    let path = ["file", "name"].map(str::to_owned).to_vec();
+    f.source.inputs = vec![jss_core::InputLoc {
+        part: "message",
+        path,
+    }];
+    let Ok(Plan::Socket(probe)) = plan_with_source(&f, None) else {
+        panic!("the field is named, whatever the code calls it");
+    };
+    assert_eq!(probe.entry, Entry::Body(Some("/file/name".to_owned())));
+}
+
+#[test]
+fn search_parameters_are_read_through_any_name() {
+    for held in [
+        "const sp = req.nextUrl.searchParams;",
+        "const sp = new URLSearchParams(req.url.split('?')[1]);",
+        "const { searchParams: sp } = new URL(req.url, 'http://x');",
+        "const url = new URL(req.url); const sp = url.searchParams;",
+    ] {
+        let source = format!(
+            "async function show(req) {{\n  {held}\n  const kind = sp.get('kind');\n  \
+             if (path === '/api/show') return load(sp.get(\"imageUrl\"), sp?.getAll('tag'), kind);\n}}"
+        );
+        assert_eq!(
+            url_search_params(&source),
+            ["imageUrl", "kind", "tag"],
+            "{held}"
+        );
+        assert_eq!(searchparam_var(&source, "kind").as_deref(), Some("kind"));
+        assert_eq!(url_query_gate_paths(&source), ["/api/show"], "{held}");
+        // Handed on whole, to a function that reads them there.
+        let source = format!("async function show(req) {{\n  {held}\n  return load(sp);\n}}");
+        for callee in [
+            "function load(params) { return fetch(params.get('imageUrl') + params.toString()); }",
+            "function load(params: URLSearchParams) { return fetch(params.get('imageUrl')); }",
+        ] {
+            let found = forwarded_search_params(&source, &|_| Some(callee.to_owned()), &[]);
+            assert_eq!(found, ["imageUrl"], "{held}");
+        }
+    }
+    // A map of the app's own is no query.
+    let map = "const sp = new Map(); const kind = sp.get('kind'); load(sp);";
+    assert!(url_search_params(map).is_empty());
+    let callee = |_: &str| Some("function load(m) { return m.get('a'); }".to_owned());
+    assert!(forwarded_search_params(map, &callee, &[]).is_empty());
+}
+
+#[test]
+fn a_tool_gets_the_value_in_the_argument_that_its_handler_reads() {
+    let argument = |path: &[&str]| {
+        let mut f = finding(
+            VulnClass::PathTraversal,
+            Auth::NoneDetected,
+            Some("MCP read"),
+            "a",
+        );
+        f.source.kind = "mcp";
+        f.sink.arg = "target".to_owned();
+        let path = path.iter().map(|&step| step.to_owned()).collect();
+        f.source.inputs = vec![jss_core::InputLoc {
+            part: "message",
+            path,
+        }];
+        match plan_with_source(&f, None) {
+            Ok(Plan::Mcp(probe)) => probe.entry,
+            other => panic!("a tool call is planned, got {other:?}"),
+        }
+    };
+    let path = Entry::Body(Some("path".to_owned()));
+    assert_eq!(argument(&["path"]), path);
+    assert_eq!(argument(&["params", "arguments", "path"]), path);
+    assert_eq!(argument(&["arguments", "path", "{}", "a"]), path);
+    // Left to the tool's own schema.
+    assert_eq!(argument(&["params", "arguments", "*"]), Entry::Body(None));
+    assert_eq!(argument(&["params", "name"]), Entry::Body(None));
+}
+
+#[test]
+fn the_number_of_a_wildcard_is_no_name_in_the_code() {
+    let f = finding(
+        VulnClass::PathTraversal,
+        Auth::NoneDetected,
+        Some("GET /a/{0}"),
+        "req.params[0]",
+    );
+    for number in ["0", ""] {
+        assert!(tainted_identifiers(&f, &Entry::PathParam(number.to_owned())).is_empty());
+    }
+    let named = tainted_identifiers(&f, &Entry::Body(Some("/a/0/dir".to_owned())));
+    assert_eq!(named, ["dir"]);
+}
+
+#[test]
+fn an_element_of_the_body_gets_what_its_loop_compares() {
+    let guarded = |code: &str| {
+        let source = format!("async function run(req, res) {{\n{code}\n}}\n");
+        let mut f = finding(
+            VulnClass::Ssrf,
+            Auth::NoneDetected,
+            Some("POST /jobs"),
+            "req.body",
+        );
+        let line = source
+            .lines()
+            .position(|line| line.contains("load(job"))
+            .unwrap()
+            + 1;
+        (f.source.line, f.sink.line) = (2, line as u32);
+        let key = if code.contains("source.url") {
+            "source"
+        } else {
+            "url"
+        };
+        let path = ["jobs", "[]", key].map(str::to_owned).to_vec();
+        f.source.inputs = vec![jss_core::InputLoc { part: "body", path }];
+        let element = element_body(&source, "jobs", &f);
+        element.map(|element| element.required).unwrap_or_default()
+    };
+    let page = [("kind".to_owned(), "page".to_owned())];
+    for code in [
+        "for (const job of req.body.jobs) {\n  if (job.kind === 'page') out.push(await load(job.source.url));\n}",
+        "for (const job of req.body?.jobs ?? []) {\n  if (job.kind === 'page') {\n    await load(job.url);\n  }\n}",
+        "for (const job of jobs) {\n  if (job.kind !== 'page') continue;\n  await load(job.url);\n}",
+        "req.body.jobs.forEach((job) => {\n  if (!job || job.kind !== 'page') { return; }\n  load(job.url);\n});",
+    ] {
+        assert_eq!(guarded(code), page, "{code}");
+    }
+    for code in [
+        "for (const job of req.body.jobs) {\n  if (job.kind === 'note') write(job);\n  await load(job.url);\n}",
+        "for (const job of other.list) {\n  if (job.kind === 'page') await load(job.url);\n}",
+    ] {
+        assert_eq!(guarded(code), [], "{code}");
+    }
+}
+
+#[test]
+fn a_message_has_the_fields_that_its_handler_compares() {
+    let planned = |handler: &str| {
+        let source = format!(
+            "const wss = new WebSocketServer({{ server, path: '/live' }});\nws.on('message', (raw) => {{\n{handler}\n}});\n"
+        );
+        let at = |text: &str| source.lines().position(|l| l.contains(text)).unwrap() as u32 + 1;
+        let mut f = socket_finding(VulnClass::PathTraversal, "message", "raw: Buffer");
+        let path = vec!["dir".to_owned()];
+        f.source.inputs = vec![jss_core::InputLoc {
+            part: "message",
+            path,
+        }];
+        (f.source.line, f.sink.line) = (2, at("readFileSync"));
+        f.trace.push(jss_core::TraceStep {
+            file: None,
+            line: at("JSON.parse"),
+            col: 1,
+            note: "assigned to `msg`".to_owned(),
+        });
+        match plan_with_source(&f, Some(&source)) {
+            Ok(Plan::Socket(probe)) => (probe.siblings.clone(), probe.gate_paths.clone()),
+            other => panic!("a message is planned, got {other:?}"),
+        }
+    };
+    let read = [("type".to_owned(), "read".to_owned())];
+    for handler in [
+        "const msg = JSON.parse(raw);\nif (msg.type === 'read') {\n  fs.readFileSync(msg.dir);\n}",
+        "const msg = JSON.parse(raw);\nswitch (msg.type) {\n  case 'list':\n    return list();\n  case 'read':\n    fs.readFileSync(msg.dir);\n}",
+    ] {
+        let (siblings, paths) = planned(handler);
+        assert_eq!(siblings, read, "{handler}");
+        assert_eq!(paths, ["/live", "/", "/ws"]);
+    }
+    assert!(
+        planned("const msg = JSON.parse(raw);\nfs.readFileSync(msg.dir);")
+            .0
+            .is_empty()
+    );
+    assert!(messages::paths("import { Server } from 'socket.io';").is_empty());
+}
+
+#[test]
+fn a_branch_on_a_field_of_the_request_asks_for_that_field() {
+    let guards =
+        |condition: &str| enclosing_guards(&format!("if ({condition}) {{\n  run();\n}}\n"), 2);
+    let mode = |value: Option<&str>| [("mode".to_owned(), value.map(str::to_owned))];
+    assert_eq!(guards("req.body.mode === 'raw'"), mode(Some("raw")));
+    assert_eq!(guards("'raw' == request.query?.mode"), mode(Some("raw")));
+    assert_eq!(guards("req.params.mode"), mode(None));
+    assert_eq!(guards("mode === 'raw'"), mode(Some("raw")));
+    for other in [
+        "settings.mode === 'raw'",
+        "req.user.mode",
+        "req.body.mode !== 'raw'",
+    ] {
+        assert!(guards(other).is_empty(), "{other}");
+    }
+}
+
+/// The addresses that a finding's request carries once its trace tells of a loose check, each with
+/// the host that a browser goes to.
+fn past(class: VulnClass, check: &LooseCheck) -> Vec<String> {
+    let mut found = named(class, "GET /go", &["query.to"]);
+    found.trace.push(TraceStep {
+        file: None,
+        line: 3,
+        col: 1,
+        note: check.note(),
+    });
+    let probe = Probe::from_finding(&found).unwrap();
+    assert_eq!(probe.loose_check.as_ref(), Some(check));
+    let canary = crate::verify::payload::Canary::new("tok".to_owned());
+    let attempts = crate::verify::payload::attempts(&probe, &canary, 0);
+    let sent = attempts.iter().map(|attempt| {
+        let value = attempt.target.strip_prefix("/go?to=").unwrap();
+        let value = crate::verify::test_content::percent_decoded(value);
+        match &attempt.signal {
+            crate::verify::payload::Signal::RedirectsTo(host) => {
+                // The proof is what a browser reads in that very address.
+                let read = crate::verify::payload::redirect_host(&value);
+                if !value.starts_with("/.") {
+                    assert_eq!(read.as_ref(), Some(host), "{value}");
+                }
+                value
+            }
+            _ => value,
+        }
+    });
+    sent.collect()
+}
+
+#[test]
+fn an_address_carries_a_listed_text_past_a_loose_check() {
+    use VulnClass::{OpenRedirect, Ssrf};
+    use jss_core::loose_check::{Asks, Place};
+    let check = |place, asks, entry: &str| LooseCheck {
+        place,
+        asks,
+        entries: vec![entry.to_owned()],
+    };
+    let listed = "https://good.example";
+    for (check, first) in [
+        (
+            check(Place::Address, Asks::Contains, "https://good.example/a"),
+            "https://tok.jss-foreign.invalid/?x=https://good.example/a",
+        ),
+        (
+            check(Place::Address, Asks::Begins, listed),
+            "https://good.example.tok.jss-foreign.invalid/",
+        ),
+        // Behind a port no other letters can follow.
+        (
+            check(Place::Address, Asks::Begins, "http://localhost:3000"),
+            "http://localhost:3000@tok.jss-foreign.invalid/",
+        ),
+        (
+            check(Place::Host, Asks::Contains, "good.example"),
+            "https://good.example.tok.jss-foreign.invalid/",
+        ),
+        (
+            check(Place::Host, Asks::Ends, "good.example"),
+            "https://tokgood.example/",
+        ),
+        (
+            check(Place::Address, Asks::AnyDot, "https://wwwxgood.example/"),
+            "https://wwwxgood.example/",
+        ),
+    ] {
+        assert_eq!(past(OpenRedirect, &check)[0], first, "{check:?}");
+    }
+    for (check, first) in [
+        (
+            check(Place::Address, Asks::Contains, listed),
+            "http://jss-marker/tok-0?x=https://good.example",
+        ),
+        (
+            check(Place::Address, Asks::Begins, listed),
+            "https://good.example@jss-marker/tok-0",
+        ),
+        // No server leads such a name to the marker: the plain address, as without a check.
+        (
+            check(Place::Host, Asks::Ends, "good.example"),
+            "http://jss-marker/tok-0",
+        ),
+    ] {
+        assert_eq!(past(Ssrf, &check)[0], first, "{check:?}");
+    }
+    // Without a text that is written in the code, the plain ways remain.
+    let unknown = LooseCheck {
+        place: Place::Address,
+        asks: Asks::Contains,
+        entries: Vec::new(),
+    };
+    assert_eq!(
+        past(OpenRedirect, &unknown)[0],
+        "//tok.jss-foreign.invalid/"
+    );
 }

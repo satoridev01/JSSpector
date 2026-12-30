@@ -96,6 +96,33 @@ pub fn candidates(app_root: &Path, entry: Option<&Path>) -> Vec<Command> {
     out
 }
 
+/// `commands` with the TypeScript source in place of what the compiler writes for it, as whoever works
+/// on the package runs it: for a package that is never compiled, or whose build fails here. Only those
+/// whose output is not in the checkout and whose source is.
+pub fn from_source(app_root: &Path, commands: &[Command]) -> Vec<Command> {
+    let (out_dir, root_dir) = directories(app_root);
+    let source = |built: &str| {
+        let stem = built.rsplit_once('.').map(|(stem, _)| stem)?;
+        let below = stem
+            .strip_prefix(&format!("{out_dir}/"))
+            .or_else(|| stem.strip_prefix("dist/"))?;
+        ["ts", "tsx", "mts"]
+            .iter()
+            .flat_map(|ending| [&*root_dir, "src"].map(|dir| format!("{dir}/{below}.{ending}")))
+            .find(|source| app_root.join(source).is_file())
+    };
+    commands
+        .iter()
+        .filter_map(|command| match command.as_slice() {
+            [node, file, rest @ ..] if node == "node" && !app_root.join(file).is_file() => {
+                let run = ["npx", "--no-install", "tsx", &source(file)?].map(str::to_owned);
+                Some(run.into_iter().chain(rest.iter().cloned()).collect())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// The exec-form launch command (a JSON array, as `CMD` and the local launcher take it) that runs
 /// the bridge over `candidates`.
 pub fn bridge_command(candidates: &[Command]) -> String {
@@ -305,12 +332,42 @@ fn transport_modules(app_root: &Path, entry: Option<&Path>) -> Vec<String> {
     modules
 }
 
-/// Where the compiler writes the output for a TypeScript `source` (`src/x.ts` -> `dist/x.js`),
-/// from the package's `tsconfig.json`; the source itself when it is already JavaScript.
-fn built_paths(app_root: &Path, source: &str) -> Vec<String> {
-    if is_script_file(source) {
-        return vec![source.to_owned()];
+/// What a server has in its code that listens somewhere.
+const LISTENS: [&str; 9] = [
+    ".listen(",
+    "HTTPServerTransport",
+    "HttpServerTransport",
+    "SSEServerTransport",
+    "createMcpHandler",
+    "httpStream",
+    "Bun.serve(",
+    "Deno.serve(",
+    "@hono/node-server",
+];
+
+/// Whether the MCP server of the package at `app_root` speaks only stdio: its code makes that
+/// transport, and nothing in it listens. Packages below it are others.
+pub fn only_stdio(app_root: &Path) -> bool {
+    let mut speaks = false;
+    for file in source_files(app_root) {
+        let mut folders = file.ancestors().skip(1);
+        let mut above = folders.by_ref().take_while(|folder| *folder != app_root);
+        if above.any(|folder| folder.join("package.json").is_file()) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&file) else {
+            continue;
+        };
+        if LISTENS.iter().any(|sign| text.contains(sign)) {
+            return false;
+        }
+        speaks |= text.contains("new StdioServerTransport(");
     }
+    speaks
+}
+
+/// Where the package's compiler writes, and where its sources are, by its `tsconfig.json`.
+fn directories(app_root: &Path) -> (String, String) {
     let tsconfig = std::fs::read_to_string(app_root.join("tsconfig.json")).unwrap_or_default();
     let value = |key: &str| {
         let after = tsconfig.split(&format!("\"{key}\"")).nth(1)?;
@@ -322,8 +379,19 @@ fn built_paths(app_root: &Path, source: &str) -> Vec<String> {
                 .to_owned(),
         )
     };
-    let out_dir = value("outDir").unwrap_or_else(|| "dist".to_owned());
-    let root_dir = value("rootDir").unwrap_or_else(|| "src".to_owned());
+    (
+        value("outDir").unwrap_or_else(|| "dist".to_owned()),
+        value("rootDir").unwrap_or_else(|| "src".to_owned()),
+    )
+}
+
+/// Where the compiler writes the output for a TypeScript `source` (`src/x.ts` -> `dist/x.js`); the
+/// source itself when it is already JavaScript.
+fn built_paths(app_root: &Path, source: &str) -> Vec<String> {
+    if is_script_file(source) {
+        return vec![source.to_owned()];
+    }
+    let (out_dir, root_dir) = directories(app_root);
     let stem = source
         .rsplit_once('.')
         .map_or(source, |(stem, _)| stem)
@@ -356,6 +424,33 @@ mod tests {
 
     fn strings(command: &[&str]) -> Command {
         command.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_package_that_is_never_compiled_is_run_from_its_sources() {
+        let dir = package(&[
+            (
+                "tsconfig.json",
+                r#"{"compilerOptions":{"outDir":"build","rootDir":"."}}"#,
+            ),
+            ("src/mcp/server.ts", ""),
+            ("cli.ts", ""),
+            ("build/there.js", ""),
+            ("there.ts", ""),
+        ]);
+        let commands = [
+            strings(&["node", "dist/mcp/server.js"]),
+            strings(&["node", "build/cli.js", "mcp"]),
+            strings(&["node", "build/there.js"]),
+            strings(&["node", "build/gone.js"]),
+        ];
+        assert_eq!(
+            from_source(dir.path(), &commands),
+            [
+                strings(&["npx", "--no-install", "tsx", "src/mcp/server.ts"]),
+                strings(&["npx", "--no-install", "tsx", "./cli.ts", "mcp"]),
+            ]
+        );
     }
 
     #[test]
@@ -477,6 +572,33 @@ mod tests {
             Some(&strings(&["node", "src/m17/server.js"]))
         );
         assert!(found.len() <= MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn a_server_that_also_listens_does_not_speak_only_stdio() {
+        let stdio = "await server.connect(new StdioServerTransport());\n";
+        let only = |files: &[(&str, &str)]| only_stdio(package(files).path());
+        assert!(only(&[("package.json", "{}"), ("src/index.ts", stdio)]));
+        assert!(!only(&[
+            ("package.json", "{}"),
+            ("src/index.ts", "run();\n")
+        ]));
+        for listens in [
+            "app.listen(3000);",
+            "new StreamableHTTPServerTransport({});",
+            "new SSEServerTransport('/messages', res);",
+            "server.start({ transportType: 'httpStream' });",
+        ] {
+            let files = [("package.json", "{}"), ("a.js", stdio), ("b.js", listens)];
+            assert!(!only(&files), "{listens}");
+        }
+        let beside = [
+            ("package.json", "{}"),
+            ("index.js", stdio),
+            ("web/package.json", "{}"),
+            ("web/src/server.js", "app.listen(3000);"),
+        ];
+        assert!(only(&beside), "another package listens");
     }
 
     #[test]

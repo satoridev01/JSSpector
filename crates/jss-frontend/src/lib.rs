@@ -11,6 +11,11 @@
 //! Flow-typed JavaScript is read as TypeScript after the syntax only Flow has is blanked, which
 //! keeps every offset (see the private `flow` module). `FileReport::flow_edits` says how much.
 
+mod access;
+mod arguments;
+mod components;
+mod declared;
+mod doors;
 mod flow;
 pub mod modules;
 mod parse;
@@ -18,9 +23,11 @@ mod process;
 pub mod routes;
 mod scan;
 pub mod taint;
+pub mod tokens;
 
+pub use arguments::{Reading, call_arguments};
 pub use jss_core::PackageType;
-pub use parse::{source_type, typed_fallbacks};
+pub use parse::{source_type, syntax_errors, typed_fallbacks};
 pub use process::{
     FileReport, FileStatus, ParsePool, PoolError, STACK_BASE, STACK_PER_BRACKET_BYTE,
     STACK_PER_BYTE, WORKER_STACK_BYTES, parser_stack_bound,

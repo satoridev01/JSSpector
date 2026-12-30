@@ -21,17 +21,19 @@ pub mod discover;
 pub mod finding;
 pub mod ir;
 pub mod line_index;
+pub mod loose_check;
 pub mod package_type;
 pub mod resolve;
 
 pub use classify::{ClassSet, FileClass};
 pub use diag::{DiagCode, Diagnostic, SkipReason};
 pub use discover::{
-    DiscoverError, DiscoverOptions, Discovery, SourceFile, SourceKind, Work, discover,
-    rel_path_string,
+    DiscoverError, DiscoverOptions, Discovery, SourceFile, SourceKind, Work, discover, files_below,
+    ignores, rel_path_string,
 };
 pub use finding::{
-    Auth, EntryLoc, Finding, Severity, SinkLoc, SourceLoc, StoredBy, TraceStep, VulnClass,
+    Auth, EntryLoc, Finding, InputLoc, Severity, SinkLoc, SourceLoc, StoredBy, TraceStep, VulnClass,
 };
 pub use line_index::{LineCol, LineIndex};
+pub use loose_check::LooseCheck;
 pub use package_type::PackageType;

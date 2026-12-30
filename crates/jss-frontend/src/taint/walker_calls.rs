@@ -1,6 +1,35 @@
 use super::*;
 
+/// Whether a middleware lets the request go on here: `next()`, `check(req, res, next)`. Not
+/// `next(error)`.
+fn hands_on(call: &CallExpression<'_>) -> bool {
+    let is_next = |e: &Expression<'_>| matches!(e.get_inner_expression(), Expression::Identifier(id) if id.name == "next");
+    match call.arguments.is_empty() {
+        true => is_next(&call.callee),
+        false => call
+            .arguments
+            .iter()
+            .filter_map(Argument::as_expression)
+            .any(is_next),
+    }
+}
+
 impl Walker<'_> {
+    /// Notes what holds of the request where it is handed on.
+    fn note_settled(&mut self, env: &Env) {
+        let of =
+            |keys: &BTreeSet<String>| keys.iter().filter_map(|key| env.of_request(key)).collect();
+        let here = jss_core::ir::Settled {
+            fields: of(&env.clean),
+            texts: of(&env.scalars),
+        };
+        self.facts
+            .settled
+            .entry(env.owner.clone())
+            .and_modify(|before| before.at_another(&here))
+            .or_insert(here);
+    }
+
     pub(super) fn call(&mut self, call: &CallExpression<'_>, env: &mut Env) -> Option<Origin> {
         // `self.addEventListener('fetch', ...)`, `self.skipWaiting()`: a service worker.
         if !self.service_worker
@@ -15,8 +44,36 @@ impl Walker<'_> {
                 self.service_worker = true;
             }
         }
-        let callee = self.callee(&call.callee);
+        if !self.summarize && !self.record_only && hands_on(call) {
+            self.note_settled(env);
+        }
+        let mut callee = self.callee(&call.callee);
+        // `router.getAsync('/a', async (req, res) => ...)`, a method that a project gives its routers
+        // to catch what the handler throws.
+        if let Callee::Method {
+            object: Some(object),
+            method,
+        } = &mut callee
+            && let Some(verb) = method.strip_suffix("Async")
+            && is_http_verb(verb)
+            && self.is_router(object)
+        {
+            *method = verb.to_owned();
+        }
         self.note_stored_writes(&callee, call, env);
+        // `xmlRegisterFsInputProviders()`, on whatever it was imported as.
+        let called = match call.callee.get_inner_expression() {
+            Expression::Identifier(id) => Some(id.name.as_str()),
+            other => other
+                .as_member_expression()
+                .and_then(|member| member.static_property_name()?.as_str()),
+        };
+        if !self.summarize
+            && let Some(name) = called
+            && m().servers.iter().any(|s| has(&s.calls, name))
+        {
+            self.facts.constructed.insert(name.to_owned());
+        }
         // Receiver taint (for pass-through methods), walking the callee once.
         let receiver = match call.callee.get_inner_expression().as_member_expression() {
             Some(member) => {
@@ -42,8 +99,17 @@ impl Walker<'_> {
             self.reflection(computed, call.span, env);
         }
         self.cross_origin(&callee, call, env);
+        self.open_development_server(&callee, call, env);
         self.upload_storage(&callee, call, env);
         self.token_verification(&callee, call, env);
+        self.note_token_call(&callee, call, env);
+        // `this.route.queryParams.pipe(map((p) => p.q))`
+        if let (Some(value), Callee::Method { method, .. }) = (&receiver, &callee)
+            && has(&m().stream_methods, method)
+            && has(&m().page_kinds, value.kind)
+        {
+            return self.streamed(call, receiver, env);
+        }
         // How function arguments are entered.
         let (role, shape) = self.client_role(&callee, &call.callee, &call.arguments, env);
         // A request a client sends, with its callback: no route, no request in the callback.
@@ -52,6 +118,25 @@ impl Walker<'_> {
         } else {
             (role, shape)
         };
+        if role != Role::Plain {
+            self.pending_wrapped.take_if(|wrapped| wrapped.by_constant);
+        }
+        // `app.register(async (scope) => { scope.get('/a', h) }, { prefix: '/v1' })`: the scope is the
+        // app, under the prefix.
+        if let Callee::Method {
+            object: Some(router),
+            method,
+        } = &callee
+            && method == "register"
+            && self.is_router(router)
+            && let Some(plugin) = call.arguments.first().and_then(Argument::as_expression)
+            && let Some(scope) = first_parameter(plugin)
+        {
+            let prefix = self
+                .options_prefix(&call.arguments, env)
+                .unwrap_or_default();
+            self.note_router_alias(&scope, router, &prefix);
+        }
         let registration = if role == Role::Route {
             self.registration(&callee, &call.callee, &call.arguments, env)
         } else {
@@ -72,7 +157,7 @@ impl Walker<'_> {
                 )
             }),
             (Callee::Method { method, object }, Some(first), None) if role == Role::Route => {
-                self.resolve_text(first, env).map(|path| {
+                self.route_path(first, env).map(|path| {
                     self.inline_route_name(method, &path, object.as_deref(), call.span.start)
                 })
             }
@@ -187,12 +272,67 @@ impl Walker<'_> {
                 _ => {}
             }
         }
+        // `Bun.serve({ fetch: respond })`: every request, as well.
+        if !self.summarize
+            && !self.record_only
+            && let Some(handler) = runtime_server(&callee, &call.arguments)
+        {
+            let fact = |handler: String| RouteFact {
+                at: None,
+                receiver: None,
+                receiver_file: None,
+                method: "ANY".to_owned(),
+                path: "*".to_owned(),
+                handler,
+                span: call.span,
+                auth: Auth::NoneDetected,
+                kind: "http",
+            };
+            match handler.get_inner_expression() {
+                Expression::Identifier(id) if self.function_names.contains(id.name.as_str()) => {
+                    self.facts.routes.push(fact(id.name.as_str().to_owned()));
+                }
+                // A member of the options, walked by its key.
+                Expression::FunctionExpression(_) | Expression::ArrowFunctionExpression(_) if matches!(&callee, Callee::Method { object: Some(o), .. } if o == "Bun") =>
+                {
+                    self.facts.routes.push(fact("fetch".to_owned()));
+                }
+                written if is_function_value(written) => {
+                    let scoped = fact(env.function.clone());
+                    self.facts.scoped_routes.push((scoped, written.span()));
+                }
+                _ => {}
+            }
+        }
+        // `server.on('request', (req, res) => serve(req, res))`: `serve` answers the server's
+        // requests too. The listener's own entry covers its own lines only (below).
+        if let Some((request, method)) = &self.listener_request
+            && !self.summarize
+            && !self.record_only
+            && let Expression::Identifier(function) = call.callee.get_inner_expression()
+            && (self.function_names.contains(function.name.as_str())
+                || self.relative.contains_key(function.name.as_str()))
+            && matches!(call.arguments.first(), Some(Argument::Identifier(first)) if first.name == request.as_str())
+        {
+            self.facts.routes.push(RouteFact {
+                at: None,
+                receiver: None,
+                receiver_file: None,
+                method: (*method).to_owned(),
+                path: "*".to_owned(),
+                handler: function.name.as_str().to_owned(),
+                span: call.span,
+                auth: Auth::NoneDetected,
+                kind: "http",
+            });
+        }
         // `server.on('request', ...)` / `server.on('upgrade', ...)` on a server from a server
         // factory: every request (or every upgrade request), like `http.createServer(handler)`.
         // The handler may be an inline callback (walked as part of its enclosing function, so the
         // entry covers the listener's own lines), a named function, or the closure a local factory
         // returns (`createUpgradeHandler(runtime)`, walked as the factory's own). `'upgrade'` is
         // marked a distinct method so verification drives it as an HTTP upgrade, not a plain request.
+        let outer_listener = self.listener_request.take();
         if !self.summarize
             && !self.record_only
             && let Some(event) = self.server_event_listener(&callee, &call.arguments)
@@ -210,14 +350,32 @@ impl Walker<'_> {
                 auth: Auth::NoneDetected,
                 kind: "http",
             };
+            let request = |params: &FormalParameters<'_>| {
+                params
+                    .items
+                    .first()
+                    .and_then(|p| p.pattern.get_identifier_name())
+                    .map(|name| {
+                        (
+                            name.to_string(),
+                            if method == "UPGRADE" {
+                                "UPGRADE"
+                            } else {
+                                "ANY"
+                            },
+                        )
+                    })
+            };
             match handler.get_inner_expression() {
                 Expression::ArrowFunctionExpression(f) => {
                     let scoped = fact(env.function.clone());
                     self.facts.scoped_routes.push((scoped, f.span));
+                    self.listener_request = request(&f.params);
                 }
                 Expression::FunctionExpression(f) => {
                     let scoped = fact(env.function.clone());
                     self.facts.scoped_routes.push((scoped, f.span));
+                    self.listener_request = request(&f.params);
                 }
                 // The named function is the handler.
                 Expression::Identifier(id) => self.facts.routes.push(fact(id.name.to_string())),
@@ -237,6 +395,8 @@ impl Walker<'_> {
         // `socket.on('join', (data) => ...)`: the callback goes by its entry's name, so the
         // findings in it are linked to that entry.
         let client_name = match (&role, &callee) {
+            // `busboy.on('file', ...)` belongs to the route that reads the form.
+            (Role::Client("http", _), _) => None,
             (Role::Client(kind, _), Callee::Method { object, .. }) => self
                 .keyed_entries
                 .get(&(call.span.start, call.span.end))
@@ -245,6 +405,10 @@ impl Walker<'_> {
                     self.client_event(&call.arguments, object.as_deref())
                         .map(|event| format!("{} {event}", kind.to_ascii_uppercase()))
                 }),
+            (Role::Client(kind, _), Callee::Global(_)) if self.linking.serving.contains(*kind) => {
+                self.helper_event(&call.arguments)
+                    .map(|event| format!("{} {event}", kind.to_ascii_uppercase()))
+            }
             _ => None,
         };
         let last = call.arguments.len().saturating_sub(1);
@@ -395,9 +559,23 @@ impl Walker<'_> {
                     .get(1..expressions.len().saturating_sub(1))
                     .unwrap_or(&[])
                 {
-                    if let Some(handler) = self.route_handler_name(expression) {
-                        handlers.push((handler, inherited_auth.max(positional_auth)));
-                    }
+                    // `router.get(path, asyncHandler(async (req, res, next) => ...), respond)`:
+                    // written here, the handler goes by the route's name.
+                    let handler = match wrapped_handler(expression, Role::Route) {
+                        Some(_) => route_name
+                            .clone()
+                            .map(|name| (name, wrapper_auth(expression))),
+                        None => self
+                            .route_handler_name(expression)
+                            .map(|name| (name, Auth::NoneDetected)),
+                    };
+                    let handler = match self.inline_token_middleware(expression) {
+                        Some(name) => Some((name, Auth::NoneDetected)),
+                        None => handler,
+                    };
+                    let (handler, wrapper) =
+                        handler.unwrap_or((jss_core::ir::UNNAMED.to_owned(), Auth::NoneDetected));
+                    handlers.push((handler, inherited_auth.max(positional_auth).max(wrapper)));
                     if let Some(auth) = route_middleware_auth(expression) {
                         positional_auth = positional_auth.max(auth);
                     }
@@ -406,6 +584,17 @@ impl Walker<'_> {
                     self.facts
                         .route_handlers
                         .insert((call.span.start, call.span.end), handlers);
+                }
+                // `post(path, celebrate(..), handler)`; after `.route(path)` there is no path.
+                if let Some(check) = expressions
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|at| expressions.get(at))
+                    .and_then(|expression| self.libraries.ahead(expression))
+                {
+                    self.facts
+                        .checks
+                        .insert((call.span.start, call.span.end), check);
                 }
             }
             self.record_entry(&callee, call, role, route_auth, env);
@@ -492,11 +681,17 @@ impl Walker<'_> {
                 }),
             _ => None,
         };
-        let element = receiver
-            .clone()
-            .map(|o| o.step(call.span.start, format!("element of .{method_name}()")));
+        // The value of a promise is no part of it.
+        let promise = has(&m().promise_methods, &method_name);
+        let element = receiver.clone().map(|mut o| {
+            if !promise {
+                o = o.below(&Step::Element);
+            }
+            o.step(call.span.start, format!("element of .{method_name}()"))
+        });
         let mut callback_result: Option<Origin> = None;
         let mut taints = Vec::with_capacity(call.arguments.len());
+        self.walk_callback(call);
         self.pending_archive = checked_archive(&callee, &call.arguments);
         for (index, argument) in call.arguments.iter().enumerate() {
             let arg_role = match shape {
@@ -522,6 +717,14 @@ impl Walker<'_> {
                     positions,
                 });
             }
+            if promise
+                && callback.is_some_and(|spec| spec.element.contains(&0))
+                && let Some(member) = call.callee.get_inner_expression().as_member_expression()
+            {
+                let mut objects = self.value_refs(member.object(), env);
+                objects.retain(is_library);
+                self.pending_objects = objects;
+            }
             self.callback_returns = None;
             let callbacks_object = matches!(shape, Shape::ObjectOfFunctions | Shape::RouteObject)
                 && matches!(
@@ -546,7 +749,14 @@ impl Walker<'_> {
                         Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
                     )
                 });
-                self.pending_auth = if inline {
+                // `requireAdmin(async (req, res) => ...)`: the wrapper's login, too.
+                let wrapped = argument
+                    .as_expression()
+                    .filter(|e| wrapped_handler(e, arg_role).is_some())
+                    .map(wrapper_auth);
+                self.pending_auth = if let Some(wrapper) = wrapped {
+                    inherited_auth.max(preceding_auth).max(wrapper)
+                } else if inline {
                     inherited_auth.max(preceding_auth)
                 } else {
                     // Named handlers are attributed after the cross-file call graph is linked.
@@ -554,6 +764,35 @@ impl Walker<'_> {
                     // handler's guard into an earlier handler that is walked later.
                     Auth::NoneDetected
                 };
+            }
+            // Cleared below only where it was set: the wrapper's own arguments before the
+            // function (`limit('10/m', async (req, res) => ...)`) are walked in this loop too.
+            let mut wraps = false;
+            if matches!(arg_role, Role::Route | Role::Client(..))
+                && let Some(function) = argument.as_expression().and_then(|e| {
+                    // `app.get('/a', [check, async (req, res) => ...])`
+                    let listed = handler_argument(std::slice::from_ref(argument))
+                        .filter(|last| !std::ptr::eq(*last, e));
+                    match listed {
+                        Some(last) if is_function_value(last) => Some(last.get_inner_expression()),
+                        Some(last) => wrapped_handler(last, arg_role),
+                        None => wrapped_handler(e, arg_role),
+                    }
+                })
+            {
+                wraps = true;
+                let name = match arg_role {
+                    Role::Route => route_name.clone(),
+                    _ if index == last => client_name.clone(),
+                    _ => None,
+                };
+                self.pending_wrapped = Some(Wrapped {
+                    span: function.span(),
+                    name,
+                    role: arg_role,
+                    auth: Auth::NoneDetected,
+                    by_constant: false,
+                });
             }
             let taint = match (argument.as_expression(), &route_name) {
                 // Walked below, once, as callbacks.
@@ -579,6 +818,7 @@ impl Walker<'_> {
                 }
                 _ => self.argument(argument, env, arg_role),
             };
+            self.pending_objects.clear();
             if let Some(spec) = callback {
                 self.pending_element = None;
                 let is_function = argument.as_expression().is_some_and(|e| {
@@ -604,8 +844,12 @@ impl Walker<'_> {
                     })
                 };
             }
+            if wraps {
+                self.pending_wrapped = None;
+            }
             taints.push(taint);
         }
+        self.listener_request = outer_listener;
         // A callback passed by name, or none: no parameter of a later function is the archive.
         self.pending_archive = None;
         self.call_tail(
@@ -655,12 +899,8 @@ impl Walker<'_> {
                         return azure;
                     }
                     let text = |key: &str| {
-                        object_prop(argument.as_expression()?, &[key]).and_then(|v| {
-                            match v.get_inner_expression() {
-                                Expression::StringLiteral(l) => l.value.as_str().map(str::to_owned),
-                                _ => None,
-                            }
-                        })
+                        let value = object_prop(argument.as_expression()?, &[key])?;
+                        self.text_list(value, env).into_iter().next()
                     };
                     format!(
                         "{} {}",
@@ -676,6 +916,21 @@ impl Walker<'_> {
                             .unwrap_or_default()
                     )
                 });
+                // `{ method: ['GET', 'POST'], url: '/a', handler: serve }`
+                let value = |key: &str| object_prop(argument.as_expression()?, &[key]);
+                let handler = value("handler")
+                    .filter(|handler| {
+                        !is_function_value(handler)
+                            && wrapped_handler(handler, Role::Route).is_none()
+                    })
+                    .and_then(|handler| self.route_handler_name(handler));
+                let more: Vec<String> = value("method")
+                    .map(|methods| self.text_list(methods, env))
+                    .unwrap_or_default()
+                    .into_iter()
+                    .skip(1)
+                    .map(|method| method.to_ascii_uppercase())
+                    .collect();
                 if let (Some(route), false) = (&route, self.summarize)
                     && let Some((verb, path)) = route.split_once(' ')
                     && !path.is_empty()
@@ -684,21 +939,21 @@ impl Walker<'_> {
                         Callee::Method { object, .. } => object.clone(),
                         _ => None,
                     };
-                    self.facts.routes.push(RouteFact {
-                        at: None,
-                        receiver,
-                        receiver_file: None,
-                        method: if verb.is_empty() {
-                            "ANY".to_owned()
-                        } else {
-                            verb.to_owned()
-                        },
-                        path: path.to_owned(),
-                        handler: route.clone(),
-                        span: call.span,
-                        auth: Auth::NoneDetected,
-                        kind: "http",
-                    });
+                    let receiver = self.registered_on(receiver.as_deref());
+                    let verb = if verb.is_empty() { "ANY" } else { verb };
+                    for method in std::iter::once(verb).chain(more.iter().map(String::as_str)) {
+                        self.facts.routes.push(RouteFact {
+                            at: None,
+                            receiver: receiver.clone(),
+                            receiver_file: None,
+                            method: method.to_owned(),
+                            path: path.to_owned(),
+                            handler: handler.clone().unwrap_or_else(|| route.clone()),
+                            span: call.span,
+                            auth: Auth::NoneDetected,
+                            kind: "http",
+                        });
+                    }
                 }
                 for property in &object.properties {
                     let ObjectPropertyKind::ObjectProperty(p) = property else {
@@ -706,11 +961,12 @@ impl Walker<'_> {
                     };
                     let key = prop_name(&p.key);
                     if shape == Shape::RouteObject {
-                        if key
-                            .as_deref()
-                            .is_some_and(|k| has(&m().route_handler_keys, k))
+                        if let Some(route) = &route
+                            && key
+                                .as_deref()
+                                .is_some_and(|k| has(&m().route_handler_keys, k))
                         {
-                            self.maybe_function(&p.value, env, route.clone(), Role::Route);
+                            self.route_handler(&p.value, route, Auth::NoneDetected, env);
                         }
                         continue;
                     }
@@ -743,7 +999,20 @@ impl Walker<'_> {
                 .map(|target| (target, 1)),
             _ => None,
         };
+        // `this.shown.set(html)`: a signal, which takes its value alone.
+        if let Some((target, from)) = stored
+            && let ([Some(origin)], 1) = (taints.as_slice(), from)
+            && let (Some(class), Some(field)) = (self.current_class.clone(), held_by_this(target))
+        {
+            let origin = origin.clone();
+            self.land(&class, &field, &origin);
+        }
         if let Some((target, from)) = stored {
+            if let Expression::Identifier(id) = target.get_inner_expression()
+                && self.copies_whole(call, env)
+            {
+                env.whole.insert(id.name.as_str().to_owned());
+            }
             // `extras.push(['topic', topic])`: tuples, position by position.
             if let Expression::Identifier(id) = target.get_inner_expression() {
                 let name = id.name.as_str().to_owned();
@@ -809,7 +1078,10 @@ impl Walker<'_> {
             if let (true, Some(name)) = (ended, target_name) {
                 env.options_ended.insert(name);
             }
+            // `args.push(x)` puts it into the list, `Object.assign(o, x)` its fields into the object.
+            let into = matches!(&callee, Callee::Method { .. });
             if let Some(value) = value {
+                let value = if into { value.boxed() } else { value };
                 self.store_into(target, value, call.span.start, env);
             }
         }
@@ -860,11 +1132,30 @@ impl Walker<'_> {
                     }
                 })
                 .collect();
-            self.facts
-                .calls
-                .entry(env.owner.clone())
-                .or_default()
-                .push((callee_text, call.span.start, args));
+            self.note_handed(&call.callee, &call.arguments, env);
+            // `return answer(start)` with `const start = async () => ...` in this function: it runs
+            // for the request that this one got.
+            let handed: Vec<String> = call
+                .arguments
+                .iter()
+                .filter_map(|argument| match argument {
+                    Argument::Identifier(id) => Some(id.name.as_str()),
+                    _ => None,
+                })
+                .filter(|name| {
+                    env.function != "<module>"
+                        && env.locals.contains(*name)
+                        && self.function_names.contains(*name)
+                })
+                .map(str::to_owned)
+                .collect();
+            let of_request =
+                (!env.requests.is_empty()).then(|| jss_core::ir::Value::Source("http".to_owned()));
+            let calls = self.facts.calls.entry(env.owner.clone()).or_default();
+            calls.push((callee_text, call.span.start, args));
+            for name in handed {
+                calls.push((name, call.span.start, of_request.iter().cloned().collect()));
+            }
         }
 
         // `a.setAttribute('href', v)` on `document.createElement('a')`.
@@ -915,6 +1206,9 @@ impl Walker<'_> {
                 }
             }
         }
+        if let Some(response) = html_typed_response(call) {
+            env.html_typed.insert(response);
+        }
         // Sinks.
         let sink = match &callee {
             Callee::Module { family, export } => {
@@ -947,7 +1241,11 @@ impl Walker<'_> {
                     .unwrap_or_else(|| m().extra_method_sinks(method));
                 // A method that is also a sink of another class (`res.setHeader('Location', u)`
                 // and `res.setHeader('Access-Control-Allow-Origin', o)`).
+                let own = self.own_method_call(call) || feeds_digest(call);
                 for sink in extra {
+                    if own && sink.class == VulnClass::MassAssignment {
+                        continue;
+                    }
                     self.check_sink(
                         sink.clone(),
                         &callee,
@@ -962,7 +1260,10 @@ impl Walker<'_> {
                     .or_else(|| m().method_sink(method))
             }
         };
-        if let Some(sink) = sink {
+        if let Some(sink) = sink
+            && !(sink.class == VulnClass::MassAssignment
+                && (self.own_method_call(call) || feeds_digest(call)))
+        {
             self.check_sink(
                 sink.clone(),
                 &callee,
@@ -971,6 +1272,27 @@ impl Walker<'_> {
                 call.span,
                 env,
             );
+        }
+
+        self.check_keys(&callee, call, env);
+        // `vm.runInContext('parse(data)', { parse, data })`: what the code in the string does.
+        if let Some(origin) = self.run_script(call, env) {
+            return Some(origin);
+        }
+        self.note_checked(&callee, call, env);
+        // `page.goto(url)` on the page of a browser that the program drives.
+        if let Callee::Method { object, method } = &callee
+            && !object
+                .as_deref()
+                .is_some_and(|object| self.own_function_followed(object, method))
+            && let Some((sink, held)) = self.object_sink(call, method, receiver.as_ref(), env)
+        {
+            if let Held::Given(at, needs) = held {
+                self.emit_on_object = Some((at, needs));
+            }
+            let sink = sink.clone();
+            self.check_sink(sink, &callee, &call.arguments, &taints, call.span, env);
+            self.emit_on_object = None;
         }
 
         // Same-file helpers whose parameters reach a sink (never for a method of an imported
@@ -1254,17 +1576,19 @@ impl Walker<'_> {
             self.call_classes
                 .insert((call.span.start, call.span.end, field), classes);
         }
+        let given = self.names_given(&call.arguments, env);
         let returned = helper.as_ref().and_then(|(name, summaries)| {
             let mut whole = None;
             for s in summaries.iter().filter(|s| s.api == RETURNS) {
+                let field = s.reads();
                 let origin = if s.param == RETURNS_SOURCE {
                     let mut origin = Origin::source(s.at_sink.kind, call.span);
                     origin.object = s.at_sink.object;
                     origin.upload = s.at_sink.upload;
-                    Some(origin)
+                    Some(origin.with_inputs(s.at_sink.inputs.returned(&given)))
                 } else {
                     let arg = argument_taint(&taints, s.param, s.rest);
-                    match &s.field {
+                    match &field {
                         Some(field) => {
                             let value =
                                 self.field_taint(call.arguments.get(s.param), field, env, arg);
@@ -1290,6 +1614,7 @@ impl Walker<'_> {
                                     {
                                         self.param_owner.insert(slot, owner);
                                     }
+                                    origin.inputs = origin.inputs.moved(origin.span.start, slot);
                                     origin.span = if slot == call.span.start {
                                         call.span
                                     } else {
@@ -1318,17 +1643,24 @@ impl Walker<'_> {
                     o.prefix &= at.prefix;
                     o.object &= at.object;
                     o.escaped |= at.escaped;
+                    if s.param != RETURNS_SOURCE {
+                        o.inputs = o.inputs.through(&at.inputs, field.as_deref(), &given);
+                    }
                     o.step(call.span.start, format!("returned by `{name}()`"))
                 }) else {
                     continue;
                 };
-                if let Some(field) = &s.out_field {
-                    let entry = returned_fields.remove(field);
-                    returned_fields.insert(
-                        field.clone(),
-                        union(entry, Some(origin.clone())).unwrap_or(origin.clone()),
-                    );
-                }
+                let origin = match &s.out_field {
+                    Some(field) => {
+                        let entry = returned_fields.remove(field);
+                        returned_fields.insert(
+                            field.clone(),
+                            union(entry, Some(origin.clone())).unwrap_or(origin.clone()),
+                        );
+                        origin.boxed()
+                    }
+                    None => origin,
+                };
                 whole = union(whole, Some(origin));
             }
             whole
@@ -1397,52 +1729,27 @@ impl Walker<'_> {
         }
         // Handlers passed by reference: `socket.on('ev', onEvent)`, `ipcMain.handle(ch, fn)`.
         if let Role::Client(kind, selected) = role {
-            for argument in &call.arguments {
+            for (position, argument) in call.arguments.iter().enumerate() {
                 let Some(expr) = argument.as_expression() else {
                     continue;
                 };
-                let referenced = match expr.get_inner_expression() {
-                    Expression::Identifier(id) => Some(id.name.as_str().to_owned()),
-                    other => other
-                        .as_member_expression()
-                        .and_then(|m| m.static_property_name())
-                        .and_then(|n| n.as_str().map(str::to_owned)),
+                // `server.tool(name, schema, withLogging(handler))`: the function a wrapper is
+                // given, where the handler stands.
+                let expr = match expr.get_inner_expression() {
+                    Expression::CallExpression(wrapper)
+                        if position + 1 == call.arguments.len()
+                            && wrapper.arguments.len() == 1
+                            && require_spec(expr).is_none() =>
+                    {
+                        wrapper
+                            .arguments
+                            .first()
+                            .and_then(Argument::as_expression)
+                            .unwrap_or(expr)
+                    }
+                    _ => expr,
                 };
-                let Some(referenced) = referenced else {
-                    continue;
-                };
-                let suffix = format!(".{referenced}");
-                let found = self
-                    .summaries
-                    .iter()
-                    .find(|(k, _)| **k == referenced || k.ends_with(&suffix))
-                    .map(|(k, list)| (k.clone(), list.clone()));
-                let Some((name, summaries)) = found else {
-                    continue;
-                };
-                let most = summaries.iter().map(|s| s.param + 1).max().unwrap_or(0);
-                let synthetic: Vec<Option<Origin>> = (0..most)
-                    .map(|index| {
-                        selected.wants(index).then(|| Origin {
-                            kind,
-                            span: expr.span(),
-                            steps: Vec::new(),
-                            built: false,
-                            prefix: true,
-                            sqlish: false,
-                            htmlish: false,
-                            escaped: 0,
-                            param: None,
-                            object: true,
-                            also: Vec::new(),
-                            upload: false,
-                            dash_free: false,
-                            response: false,
-                            primary_escaped: 0,
-                        })
-                    })
-                    .collect();
-                self.apply_summaries(&name, &summaries, &synthetic, None, call.span, env);
+                self.handler_by_name(expr, kind, selected, call.span, env);
             }
         }
 
@@ -1497,7 +1804,8 @@ impl Walker<'_> {
         if let Some(response) = self.response_of(&callee, &taints, call.span) {
             return Some(response);
         }
-        let any_arg = || taints.iter().flatten().next().cloned();
+        // `path.join(dir, name)` is made of both: a helper that joins them hands on each.
+        let any_arg = || taints.iter().fold(None, |all, t| union(all, t.clone()));
         match &callee {
             Callee::Method { method, .. }
                 if callback_spec
@@ -1511,7 +1819,12 @@ impl Walker<'_> {
                     None
                 };
                 if spec.returns {
-                    result = union(result, callback_result);
+                    // `list.map(f)` puts what `f` returns into a list, `p.then(f)` does not.
+                    let returned = callback_result.map(|o| match method.as_str() {
+                        "map" => o.boxed(),
+                        _ => o,
+                    });
+                    result = union(result, returned);
                     if spec.accumulator.is_some() {
                         result = union(result, initial);
                     }
@@ -1525,6 +1838,17 @@ impl Walker<'_> {
                         self.request_kind(member.object().get_inner_expression(), env)
                     && has(&m().request_methods, method)
                 {
+                    let part = Part::of_method(method);
+                    let mut inputs = Inputs::part(part);
+                    // `req.get('x')`, `c.req.param('id')`; not `parseBody({ all: true })`.
+                    if part != Some(Part::Body)
+                        && let Some(name) = call.arguments.first()
+                    {
+                        inputs = inputs.below(&self.step_named(name.as_expression(), env));
+                    }
+                    if method == "text" {
+                        inputs = inputs.text();
+                    }
                     return Some(Origin {
                         kind,
                         span: call.span,
@@ -1541,6 +1865,7 @@ impl Walker<'_> {
                         dash_free: false,
                         response: false,
                         primary_escaped: 0,
+                        inputs,
                     });
                 }
                 // Pack result sources: `zip.getEntries()`, or a qualified library API such as
@@ -1564,10 +1889,19 @@ impl Walker<'_> {
                 }) {
                     return Some(Origin::source(source.kind.as_str(), call.span));
                 }
+                // `sanitizer.bypassSecurityTrustHtml(q)`: `q`, whatever `sanitizer` is.
+                if crate::components::hands_back(method) {
+                    return any_arg()
+                        .map(|o| o.step(call.span.start, format!("trusted by .{method}()")));
+                }
                 // `schema.safeParse(req.body)`: the input, typed by the schema (no operator objects).
                 if has(&m().validating_methods, method) {
                     return any_arg().map(|mut o| {
                         o.object = false;
+                        // `{ success, data }`
+                        if method.starts_with("safe") {
+                            o = o.boxed();
+                        }
                         o.step(call.span.start, format!("validated by .{method}()"))
                     });
                 }
@@ -1598,7 +1932,7 @@ impl Walker<'_> {
                     return taints.first().cloned().flatten().map(|mut o| {
                         o.object = false;
                         o.escaped |= classes;
-                        o.step(
+                        o.into_text().step(
                             call.span.start,
                             "matched by a regular expression".to_owned(),
                         )
@@ -1618,14 +1952,21 @@ impl Walker<'_> {
                     return receiver.map(|mut o| {
                         o.object = false;
                         o.escaped |= classes;
-                        o.step(call.span.start, format!("matched by .{method}()"))
+                        o.into_text()
+                            .step(call.span.start, format!("matched by .{method}()"))
                     });
                 }
                 // `items.find(..)`, `list.filter(..)`, `args.pop()`: elements of the receiver,
                 // never the arguments (`User.find({ name })` is a query, not its result).
                 if has(&m().element_methods, method) {
-                    return receiver
-                        .map(|o| o.step(call.span.start, format!("element of .{method}()")));
+                    // `list.find(..)` is one of them, `list.filter(..)` still a list.
+                    let one = matches!(method.as_str(), "find" | "findLast" | "pop" | "shift");
+                    return receiver.map(|mut o| {
+                        if one {
+                            o = o.below(&Step::Element);
+                        }
+                        o.step(call.span.start, format!("element of .{method}()"))
+                    });
                 }
                 // `s.replace(/[^a-z0-9_-]/gi, '')`: an allowlist strip leaves only the characters
                 // it keeps, safe for the classes they cannot attack.
@@ -1652,7 +1993,10 @@ impl Walker<'_> {
                 // `new URLSearchParams(location.search).get('next')`: a value of the receiver,
                 // never of the argument (`ALLOWED.get(req.query.k)` stays clean).
                 if has(&m().receiver_reads, method) {
+                    let name = call.arguments.first().and_then(Argument::as_expression);
+                    let name = self.step_named(name, env);
                     return receiver.map(|mut o| {
+                        o = o.below(&name);
                         o.prefix = true;
                         o.built = false;
                         // A value read back is decoded: whatever encoding the receiver's text
@@ -1670,9 +2014,15 @@ impl Walker<'_> {
                         }
                         o
                     });
+                    // A list has a `slice` and a `concat` as well.
+                    let text = has(&m().string_only_methods, method)
+                        || matches!(method.as_str(), "toString" | "join" | "match");
                     return taint.map(|mut o| {
                         o.built |= built;
                         o.object = false;
+                        if text {
+                            o = o.into_text();
+                        }
                         o.step(call.span.start, format!("through .{method}()"))
                     });
                 }
@@ -1721,7 +2071,8 @@ impl Walker<'_> {
                         if fixed_start {
                             o.prefix = false;
                         }
-                        o.step(call.span.start, format!("through {qualified}()"))
+                        o.into_text()
+                            .step(call.span.start, format!("through {qualified}()"))
                     });
                 }
                 None
@@ -1737,7 +2088,8 @@ impl Walker<'_> {
                             self.keys_taint(e, taints.first().and_then(Option::as_ref), env)
                         });
                     let values = if has(&m().pass_globals, name) {
-                        taints.first().cloned().flatten()
+                        let whole = taints.first().cloned().flatten();
+                        whole.map(|o| read_as(name, o))
                     } else {
                         None
                     };
@@ -1755,7 +2107,8 @@ impl Walker<'_> {
                     return any_arg().map(|mut o| {
                         o.escaped |= classes;
                         o.object = false;
-                        o.step(call.span.start, format!("through {name}()"))
+                        o.into_text()
+                            .step(call.span.start, format!("through {name}()"))
                     });
                 }
                 if has(&m().pass_globals, name) {
@@ -1767,12 +2120,96 @@ impl Walker<'_> {
                         o.built |= built;
                         // `String(x)` is a string; `JSON.parse(x)` can be an operator object.
                         o.object = has(&m().object_globals, name);
-                        o.step(call.span.start, format!("through {name}()"))
+                        read_as(name, o).step(call.span.start, format!("through {name}()"))
                     });
                 }
                 None
             }
         }
+    }
+
+    /// What `expr` names, read as a member (`o[expr]`, `o.get(expr)`).
+    pub(super) fn step_named(&self, expr: Option<&Expression<'_>>, env: &Env) -> Step {
+        let Some(expr) = expr.map(Expression::get_inner_expression) else {
+            return Step::Unknown;
+        };
+        if let Expression::NumericLiteral(number) = expr {
+            return Step::Index(number.value as u32);
+        }
+        if let Expression::Identifier(id) = expr
+            && let Some(index) = env.params.iter().position(|p| p == id.name.as_str())
+        {
+            return Step::Argument(index);
+        }
+        self.resolve_text(expr, env)
+            .map_or(Step::Unknown, Step::Name)
+    }
+
+    /// What the arguments of a call are for a function that takes the name of an input
+    /// (`param(req, 'dir')`).
+    pub(super) fn names_given(&self, arguments: &[Argument<'_>], env: &Env) -> Vec<Step> {
+        arguments
+            .iter()
+            .map(|argument| self.step_named(argument.as_expression(), env))
+            .collect()
+    }
+
+    /// `this.updateMany(keys, data)` in a service that declares `updateMany`: the program's own
+    /// method, whose summary says what it does with `data`, not a model's of that name.
+    fn own_method_call(&self, call: &CallExpression<'_>) -> bool {
+        self.summarize
+            && call
+                .callee
+                .get_inner_expression()
+                .as_member_expression()
+                .is_some_and(|member| {
+                    matches!(
+                        member.object().get_inner_expression(),
+                        Expression::ThisExpression(_)
+                    ) && member
+                        .static_property_name()
+                        .and_then(|name| name.as_str())
+                        .is_some_and(|name| self.own_methods.contains(name))
+                })
+    }
+
+    /// A client's handler given by name (`server.tool(name, schema, readFile)`): what its function does
+    /// with the parameters that hold the client's data.
+    pub(super) fn handler_by_name(
+        &mut self,
+        expr: &Expression<'_>,
+        kind: &'static str,
+        selected: Params,
+        at: Span,
+        env: &mut Env,
+    ) {
+        let Some((name, summaries)) = self.referenced_summaries(expr) else {
+            return;
+        };
+        let most = summaries.iter().map(|s| s.param + 1).max().unwrap_or(0);
+        let synthetic: Vec<Option<Origin>> = (0..most)
+            .map(|index| {
+                selected.wants(index).then(|| Origin {
+                    kind,
+                    span: expr.span(),
+                    steps: Vec::new(),
+                    built: false,
+                    prefix: true,
+                    sqlish: false,
+                    htmlish: false,
+                    escaped: 0,
+                    param: None,
+                    object: true,
+                    also: Vec::new(),
+                    upload: false,
+                    dash_free: false,
+                    response: false,
+                    primary_escaped: 0,
+                    inputs: Inputs::part(Some(Part::Message)),
+                })
+            })
+            .collect();
+        self.apply_summaries(&name, &summaries, &synthetic, None, at, env);
     }
 
     /// How a call's function arguments are entered, from the packs' route, socket and
@@ -1832,6 +2269,7 @@ impl Walker<'_> {
                 || (!source.via.is_empty() && !via.as_deref().is_some_and(|v| has(&source.via, v)))
                 || source.shape.as_deref() == Some("resolver-map")
                 || source.arity.is_some_and(|n| n != arguments.len())
+                || (source.serving && !self.linking.serving.contains(&source.kind))
                 || (source.shape.as_deref().unwrap_or("callback") == "callback"
                     && !arguments.iter().any(|a| {
                         a.as_expression().is_some_and(|e| {
@@ -2001,6 +2439,19 @@ impl Walker<'_> {
         if field == KEYS_FIELD {
             return self.keys_taint(expr, whole.as_ref(), env);
         }
+        let step = Step::Name(field.to_owned());
+        let within = |o: Origin| o.below(&step);
+        // `if (!LAYOUTS.includes(req.body.layout)) return;`: that field is checked.
+        let mut whole = whole;
+        if let Some(key) = guards::path_key(expr) {
+            let key = format!("{key}.{field}");
+            if env.clean.contains(&key) {
+                return None;
+            }
+            if let (Some(classes), Some(origin)) = (env.partial.get(&key), &mut whole) {
+                origin.escaped |= classes;
+            }
+        }
         match expr.get_inner_expression() {
             Expression::ObjectExpression(object) => {
                 let mut taint = None;
@@ -2009,8 +2460,10 @@ impl Walker<'_> {
                         ObjectPropertyKind::ObjectProperty(p)
                             if prop_name(&p.key).as_deref() == Some(field) =>
                         {
+                            // A clean value behind what a spread brought takes its place.
                             let mut probe = env.clone();
-                            taint = union(taint, self.expr(&p.value, &mut probe));
+                            let own = self.expr(&p.value, &mut probe);
+                            taint = own.and_then(|own| union(taint, Some(own)));
                         }
                         // `{ ...opts }` may carry the field: what `opts` has under it.
                         ObjectPropertyKind::SpreadProperty(spread) => {
@@ -2050,27 +2503,27 @@ impl Walker<'_> {
                 Some(fields) => fields
                     .get(field)
                     .cloned()
-                    .or_else(|| unnamed_fields(fields)),
-                None => whole,
+                    .or_else(|| unnamed_fields(fields).map(within)),
+                None => whole.map(within),
             },
             // `remoteImageResponse(src, remoteImagePlace(tab))`: that field of what the inner
             // call returned.
             Expression::CallExpression(c) => {
                 match self.call_fields.get(&(c.span.start, c.span.end)) {
                     Some(fields) => fields.get(field).cloned(),
-                    None => whole,
+                    None => whole.map(within),
                 }
             }
             Expression::AwaitExpression(a) => match a.argument.get_inner_expression() {
                 Expression::CallExpression(c) => {
                     match self.call_fields.get(&(c.span.start, c.span.end)) {
                         Some(fields) => fields.get(field).cloned(),
-                        None => whole,
+                        None => whole.map(within),
                     }
                 }
-                _ => whole,
+                _ => whole.map(within),
             },
-            _ => whole,
+            _ => whole.map(within),
         }
     }
 
@@ -2212,7 +2665,7 @@ impl Walker<'_> {
                 let whole = self.expr(object, &mut probe);
                 let keys = self.keys_taint(object, whole.as_ref(), env);
                 self.record_only = saved;
-                Some(vec![keys, whole])
+                Some(vec![keys, whole.map(|o| o.below(&Step::Unknown))])
             }
             Expression::ArrayExpression(array)
                 if !array.elements.is_empty()
@@ -2421,6 +2874,22 @@ impl Walker<'_> {
                 .collect();
             return (!list.is_empty()).then_some((name, list));
         }
+        // `tools.read` of a module required whole.
+        if let Some(member) = expr.get_inner_expression().as_member_expression()
+            && let Expression::Identifier(id) = member.object().get_inner_expression()
+            && let Some((spec, export)) = self.relative.get(id.name.as_str())
+            && export.as_deref().is_none_or(|e| e == "default")
+            && let Some((file, name)) = self.exported_function(spec, &referenced)
+        {
+            let list: Vec<Summary> = self
+                .external
+                .get(&name)?
+                .iter()
+                .filter(|s| s.defined_in.as_deref() == Some(file.as_str()))
+                .cloned()
+                .collect();
+            return (!list.is_empty()).then_some((name, list));
+        }
         let suffix = format!(".{referenced}");
         self.summaries
             .iter()
@@ -2504,6 +2973,72 @@ impl Walker<'_> {
         from_value.or_else(|| annotated_class(annotation))
     }
 
+    /// `routes({ notes })`, `new Api(notes)` of another file, with instances of our classes: what
+    /// the names stand for there.
+    pub(super) fn note_handed(
+        &mut self,
+        callee: &Expression<'_>,
+        arguments: &[Argument<'_>],
+        env: &Env,
+    ) {
+        let callee = callee.get_inner_expression();
+        let own = |name: &str| self.relative.get(name).cloned();
+        let target = match callee {
+            Expression::Identifier(id) => own(id.name.as_str()),
+            // `api.routes({ notes })` with `const api = require('./api')`
+            Expression::StaticMemberExpression(member) => {
+                match member.object.get_inner_expression() {
+                    Expression::Identifier(id) => own(id.name.as_str()).map(|(spec, _)| {
+                        let export = member.property.name.as_str().to_owned();
+                        (spec, Some(export))
+                    }),
+                    _ => None,
+                }
+            }
+            other => require_spec(other).map(|spec| (spec, None)),
+        };
+        let Some((spec, export)) = target else {
+            return;
+        };
+        let Some(file) = self.linking.resolve(&spec) else {
+            return;
+        };
+        let export = export.unwrap_or_else(|| "default".to_owned());
+        for (position, argument) in arguments.iter().enumerate().take(8) {
+            let Some(argument) = argument.as_expression() else {
+                continue;
+            };
+            let values: Vec<(Option<String>, &Expression<'_>)> =
+                match argument.get_inner_expression() {
+                    Expression::ObjectExpression(object) => object
+                        .properties
+                        .iter()
+                        .filter_map(|property| match property {
+                            ObjectPropertyKind::ObjectProperty(p) => {
+                                Some((Some(prop_name(&p.key)?), &p.value))
+                            }
+                            ObjectPropertyKind::SpreadProperty(_) => None,
+                        })
+                        .take(40)
+                        .collect(),
+                    whole => vec![(None, whole)],
+                };
+            for (field, value) in values {
+                if let [class] = self.value_refs(value, env).as_slice()
+                    && !is_library(class)
+                {
+                    self.facts.handed.push(jss_core::ir::Handed {
+                        file: file.clone(),
+                        export: export.clone(),
+                        position,
+                        field,
+                        class: class.clone(),
+                    });
+                }
+            }
+        }
+    }
+
     /// A call's callee as the call graph should see it: `Class.method` for a typed receiver
     /// (a variable, `this.field`, `new Class()`), else as written.
     pub(super) fn typed_callee(
@@ -2542,8 +3077,13 @@ impl Walker<'_> {
             if let Some(class) = class {
                 return Some(format!("{class}.{method}"));
             }
+            // `http.createServer((req, res) => this.handle(req, res))`
+            if let Some(own) = self.method_of_this(&call.callee) {
+                return Some(own);
+            }
             // `getRegistry().addServer(..)`, `db.runQuery(..)` on what a factory returned.
-            if let Some((_, class)) = self.receiver_refs(callee, call, env).first() {
+            let classes = self.receiver_refs(callee, call, env);
+            if let Some((_, class)) = classes.iter().find(|class| !is_library(class)) {
                 return Some(format!("{class}.{method}"));
             }
         }
@@ -2936,6 +3476,96 @@ impl Walker<'_> {
         );
     }
 
+    /// `server.middlewares.use(cors())` in a development server's hook: every site the developer
+    /// visits may read what the server answers, the project's files with it. A development
+    /// server has no login, so it needs no credentials to be read. An allowlist, or a server of
+    /// its own whose routes have logins, is judged by the rules for those.
+    fn open_development_server(&mut self, callee: &Callee, call: &CallExpression<'_>, env: &Env) {
+        let Callee::Method { method, .. } = callee else {
+            return;
+        };
+        let through = call
+            .callee
+            .get_inner_expression()
+            .as_member_expression()
+            .and_then(|m| match m.object().get_inner_expression() {
+                Expression::StaticMemberExpression(via) => Some(via.property.name.as_str()),
+                _ => None,
+            });
+        let dev_server = through.is_some_and(|via| {
+            m().middleware_registrations
+                .iter()
+                .any(|r| r.kind == "dev-server" && has(&r.methods, method) && has(&r.via, via))
+        });
+        if !dev_server {
+            return;
+        }
+        for argument in call.arguments.iter().filter_map(Argument::as_expression) {
+            let Expression::CallExpression(made) = argument.get_inner_expression() else {
+                continue;
+            };
+            let from_cors = match made.callee.get_inner_expression() {
+                Expression::Identifier(id) => {
+                    self.modules.get(id.name.as_str()).map(|i| i.family) == Some("cors")
+                }
+                other => {
+                    require_spec(other).and_then(|spec| m().module_family(&spec)) == Some("cors")
+                }
+            };
+            if !from_cors {
+                continue;
+            }
+            let every_origin = match made.arguments.first().and_then(Argument::as_expression) {
+                None => true,
+                Some(options) => match options.get_inner_expression() {
+                    Expression::ObjectExpression(object) => {
+                        let spread = object
+                            .properties
+                            .iter()
+                            .any(|p| matches!(p, ObjectPropertyKind::SpreadProperty(_)));
+                        // `{ origin: true, credentials: true }` is the finding of `cross_origin`.
+                        let credentials = object_prop(options, &["credentials"]).is_some_and(|v| {
+                            matches!(v.get_inner_expression(), Expression::BooleanLiteral(b) if b.value)
+                        });
+                        match object_prop(options, &["origin"])
+                            .map(Expression::get_inner_expression)
+                        {
+                            None => !spread,
+                            Some(Expression::BooleanLiteral(b)) => b.value && !credentials,
+                            Some(Expression::StringLiteral(l)) => l.value == "*",
+                            Some(_) => false,
+                        }
+                    }
+                    _ => false,
+                },
+            };
+            if !every_origin {
+                continue;
+            }
+            let mut origin = Origin::source("http", made.span);
+            origin.object = false;
+            origin.prefix = false;
+            self.emit(
+                RawFinding {
+                    class: VulnClass::CrossOriginAccess,
+                    severity: Severity::Medium,
+                    api: DEVELOPMENT_SERVER_CORS.to_owned(),
+                    arg: made.span,
+                    call: made.span,
+                    function: env.owner.clone(),
+                    origin: origin.step(
+                        made.span.start,
+                        "every site may read this development server".to_owned(),
+                    ),
+                    ext: None,
+                    auth: Auth::NoneDetected,
+                    start: false,
+                },
+                env,
+            );
+        }
+    }
+
     /// A disk storage engine whose naming function keeps the client's file name
     /// (`multer.diskStorage({ filename: (req, file, cb) => cb(null, file.originalname) })`): the
     /// stored upload keeps the extension, so the type, its sender chose. A naming function that
@@ -2966,10 +3596,12 @@ impl Walker<'_> {
             return;
         }
         let text = naming.span().source_text(self.source);
+        // What a helper chooses from a list is not the client's to decide, whatever it is given.
+        let chosen = self.unlisted_text(naming);
         let keeps = storage
             .client_names
             .iter()
-            .any(|name| text.contains(name.as_str()));
+            .any(|name| chosen.contains(name.as_str()));
         let checks = [
             "includes(",
             "test(",
@@ -3012,11 +3644,11 @@ impl Walker<'_> {
             return;
         };
         let export = export.as_deref().unwrap_or_default();
-        let Some(verifier) = m()
-            .token_verifiers
-            .iter()
-            .find(|v| v.module == *family && v.exports.iter().any(|e| e == export))
-        else {
+        let Some(verifier) = m().token_verifiers.iter().find(|v| {
+            v.module == *family
+                && v.exports.iter().any(|e| e == export)
+                && v.arguments.is_none_or(|n| n == call.arguments.len())
+        }) else {
             return;
         };
         let argument = |index: Option<usize>| {
@@ -3047,6 +3679,20 @@ impl Walker<'_> {
             }
             _ => None,
         });
+        // The public half of a key pair is no secret, wherever it is written.
+        let written = written.filter(|_| {
+            let public = |text: &str| walker_tokens::is_public_key(text);
+            !secret.is_some_and(|secret| match secret.get_inner_expression() {
+                Expression::Identifier(id) => self
+                    .constants
+                    .get(id.name.as_str())
+                    .is_some_and(|t| public(t)),
+                Expression::LogicalExpression(l) => {
+                    literal_path(&l.right).is_some_and(|t| public(&t))
+                }
+                secret => literal_path(secret).is_some_and(|t| public(&t)),
+            })
+        });
         let none = options
             .and_then(|o| object_prop(o, &["algorithms"]))
             .is_some_and(|algorithms| {
@@ -3071,11 +3717,7 @@ impl Walker<'_> {
         let mut origin = Origin::source("http", span);
         origin.object = false;
         origin.prefix = false;
-        let api = if export.is_empty() {
-            format!("{family}()")
-        } else {
-            format!("{family}.{export}")
-        };
+        let api = walker_tokens::token_api(family, export);
         self.emit(
             RawFinding {
                 class: VulnClass::JwtForgery,
@@ -3092,4 +3734,23 @@ impl Walker<'_> {
             env,
         );
     }
+}
+
+/// `crypto.createHmac('sha256', key).update(body)`: bytes go into a digest, no fields into a
+/// model, whatever else the file imports.
+fn feeds_digest(call: &CallExpression<'_>) -> bool {
+    let mut at = call.callee.get_inner_expression();
+    while let Some(member) = at.as_member_expression() {
+        let Expression::CallExpression(inner) = member.object().get_inner_expression() else {
+            return false;
+        };
+        if callee_name(&inner.callee).is_some_and(|name| {
+            let last = name.rsplit('.').next().unwrap_or_default();
+            ["createHash", "createHmac", "createSign", "createVerify"].contains(&last)
+        }) {
+            return true;
+        }
+        at = inner.callee.get_inner_expression();
+    }
+    false
 }

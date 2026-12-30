@@ -9,22 +9,95 @@
 use super::mcp::{self, McpDiscovery};
 use super::payload::{self, Attempt, Canary, Signal};
 use super::plan::{Entry, Method, Probe};
+use super::program::{self, Setting};
 use super::{ControlObservation, Outcome, Reproduction};
 use fs2::FileExt;
 use serde::Deserialize;
 use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::process::{Child, Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// What an app was given until it started.
+#[derive(Clone, Default)]
+struct Lacked {
+    env: Vec<RequiredEnv>,
+    stub_missing_modules: bool,
+    mongodb_callback_promises: bool,
+    scratch_dirs: Vec<String>,
+    cert_files: Vec<(String, bool)>,
+    cred_files: Vec<String>,
+    config_files: Vec<ConfigStage>,
+}
+
+/// [`Lacked`] of each app that this process has started, by [`Session::identity`].
+static LACKED: std::sync::Mutex<std::collections::BTreeMap<String, Lacked>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The apps of this process, by [`Session::identity`], that could only be built again in an image.
+static BUILT_BY_IMAGE: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+impl Lacked {
+    fn of(identity: &str) -> Self {
+        let known = LACKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        known.get(identity).cloned().unwrap_or_default()
+    }
+
+    fn remember(self, identity: &str) {
+        let mut known = LACKED
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        known.insert(identity.to_owned(), self);
+    }
+}
 
 mod auth;
 mod browser;
+mod build_log;
+mod by_pattern;
+mod filter_code;
+mod helper;
 mod init_steps;
+mod look;
+mod marks;
 mod oracles;
+mod own_page;
+mod ownership;
+mod page_browser;
+mod production;
+mod project_tests;
+mod records;
+mod remedies;
+mod routes;
 mod runtime;
 mod settings;
+mod shell_line;
+mod start_model;
+mod start_needs;
+mod start_rounds;
+mod start_said;
+mod start_settings;
+mod start_targets;
+mod start_values;
+mod start_workspace;
+mod test_bench;
+mod test_script;
+mod wall;
+mod ways_in;
 pub(super) use browser::*;
+pub use marks::mark_all;
+use marks::{BUILD_FAILED, BUILD_LOG, CleanImage};
+pub use page_browser::{needs_page_browser, with_browser_for};
+pub(super) use project_tests::*;
 pub(super) use runtime::*;
+pub use start_model::Adviser;
+pub use start_rounds::{Launch, Start, start_told, started_by_rounds, tell_start};
+pub(super) use start_said::telling;
+pub use test_bench::TestRuns;
+pub(super) use test_bench::*;
 
 /// A monotonic request counter, used to give every driven request a distinct `X-Forwarded-For` so a
 /// per-IP rate limiter never throttles the scanner's own probe volume (see [`request_spec`]).
@@ -64,11 +137,24 @@ const DEFAULT_NODE_MAJOR: u32 = 22;
 const MIN_FALLBACK_NODE_MAJOR: u32 = 8;
 /// Seconds one launch attempt waits for the app to listen, when the startup budget allows it.
 const LISTEN_WAIT_S: u64 = 90;
+/// So long a command that nobody waits for has to start its program and call the marker.
+const LATE_CALL: Duration = Duration::from_secs(5);
 /// How long one readiness probe keeps retrying inside the container before it reports back.
 const LISTEN_PROBE_WINDOW_MS: u64 = 3_000;
 
+/// How often an app that a request ends is started again under one session's attacks.
+const MOST_STARTS: u32 = 6;
+
 const VERIFY_RUN_LABEL_KEY: &str = "ci.satori.jsspector.verify-run";
 const DB_IMAGE: &str = "mongo:6";
+/// Its files are in memory as well, and count: MongoDB lays out 300 MB of journal before anything
+/// happens. With 512 MB its shell was ended at once on a computer that has no swap to give.
+const DATABASE_MEMORY: &str = "1g";
+/// Of the app's container, in which it is also compiled again with the watched call or a repair. Node
+/// takes half of a gigabyte for its heap when there is one, and the compiler of a larger project ends
+/// for want of memory: [`REBUILD_HEAP`] gives it more.
+const APP_MEMORY: &str = "3g";
+const REBUILD_HEAP: &str = "export NODE_OPTIONS=--max-old-space-size=2048";
 const DB_ALIASES: [&str; 4] = ["mongo", "mongodb", "db", "database"];
 const DB_NAME: &str = "jssverifydb";
 const REDIS_IMAGE: &str = "redis:7-alpine";
@@ -101,9 +187,32 @@ const ENABLE_PROFILING_SCRIPT: &str = "db.getMongo().getDBNames().forEach(functi
 /// keeping the planted record reachable past the guard). `absent` is 24 hex characters, so it needs
 /// no escaping. Collection resolution covers find/count/findAndModify/update/delete/distinct; the
 /// profiler is then disabled and its capped log dropped.
-fn nosql_lookup_seed_script(absent: &str) -> String {
+///
+/// `value` is that present value: letters, digits and the signs of an address, so it needs no escaping either.
+/// The field may stand below one of the alternatives of an `$or`, or in a part of an `$and`.
+///
+/// A unique index on another field lets only one record be without it, and the one of the control before may
+/// be that one: the record then gets a value of its own for each such field.
+fn nosql_lookup_seed_script(absent: &str, value: &str) -> String {
     format!(
-        "var ABSENT='{absent}';var planted=0;\
+        "var ABSENT='{absent}';var planted=0,seen=0,said='';\
+         function put(col,doc){{\
+           try{{col.insertOne(doc);return true;}}catch(e1){{said=String(e1.code||e1.message).slice(0,60);}}\
+           var filled=false;\
+           col.getIndexes().forEach(function(index){{\
+             if(!index.unique||index.sparse||index.partialFilterExpression)return;\
+             Object.keys(index.key).forEach(function(name){{\
+               var steps=name.split('.'),last=steps.pop(),at=doc;\
+               steps.forEach(function(step){{if(at&&typeof at==='object'){{if(!(step in at))at[step]={{}};at=at[step];}}}});\
+               if(!at||typeof at!=='object'||last in at)return;\
+               at[last]='7'+String(Math.floor(Math.random()*1e9)+1e9).slice(1);filled=true;}});}});\
+           if(!filled)return false;\
+           try{{col.insertOne(doc);return true;}}catch(e2){{said=String(e2.code||e2.message).slice(0,60);return false;}}}}\
+         function flat(filter,out){{Object.keys(filter).forEach(function(k){{\
+           var v=filter[k];\
+           if((k==='$or'||k==='$and')&&Array.isArray(v)){{v.forEach(function(part){{\
+             if(part&&typeof part==='object'&&(k==='$and'||JSON.stringify(part).indexOf(ABSENT)>=0))flat(part,out);}});}}\
+           else{{out[k]=v;}}}});return out;}}\
          db.getMongo().getDBNames().forEach(function(n){{\
            if(['admin','local','config'].indexOf(n)>=0)return;\
            var d=db.getSiblingDB(n);\
@@ -118,6 +227,7 @@ fn nosql_lookup_seed_script(absent: &str) -> String {
              if(!filter&&c.deletes&&c.deletes[0])filter=c.deletes[0].q;\
              if(!filter||typeof filter!=='object')return;\
              if(JSON.stringify(filter).indexOf(ABSENT)<0)return;\
+             filter=flat(filter,{{}});seen++;\
              var doc={{jss_seed:1}};var injected=false;\
              Object.keys(filter).forEach(function(k){{\
                if(k.charAt(0)==='$')return;\
@@ -126,14 +236,14 @@ fn nosql_lookup_seed_script(absent: &str) -> String {
                  if(JSON.stringify(v).indexOf(ABSENT)>=0){{\
                    if(k==='_id'){{doc[k]=ObjectId();doc.id=doc[k].toString();\
                      doc.mid='/u/'+doc.id;doc.pl=[];}}\
-                   else{{doc[k]='jss_lookup_seed';}}injected=true;}}\
+                   else{{doc[k]='{value}';}}injected=true;}}\
                }}else if(v!==null&&typeof v!=='object'){{doc[k]=v;}}\
              }});\
-             if(injected){{try{{d.getCollection(coll).insertOne(doc);planted++;}}catch(e2){{}}}}\
+             if(injected&&put(d.getCollection(coll),doc))planted++;\
            }});}}catch(e){{}}\
            try{{d.setProfilingLevel(0);}}catch(e){{}}\
            try{{d.getCollection('system.profile').drop();}}catch(e){{}}\
-         }});print('planted='+planted);"
+         }});print('seen='+seen+(said?' refused='+said:'')+' planted='+planted);"
     )
 }
 
@@ -235,7 +345,23 @@ fn available_local_port() -> Result<u16, String> {
         .map_err(|error| format!("reading the local marker port: {error}"))
 }
 
+/// The TCP ports this host listens on, whoever owns them. The probe that looks for the
+/// application's port reads the kernel's table, so this has to know every port in it: `lsof` shows
+/// an ordinary user no process of others, and a service of root would be taken for the application.
 fn local_listening_ports() -> Vec<u16> {
+    listening_ports(&["/proc/net/tcp", "/proc/net/tcp6"])
+}
+
+/// The ports in these files of the kernel, else those that `lsof` shows.
+fn listening_ports(tables: &[&str]) -> Vec<u16> {
+    let table = tables
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(file).ok())
+        .collect::<String>();
+    if !table.is_empty() {
+        return proc_listening_ports(&table);
+    }
+    // No such table (macOS), and there the probe has only the ports of `lsof` as well.
     let Ok(output) = Command::new("lsof")
         .args(["-nP", "-iTCP", "-sTCP:LISTEN"])
         .output()
@@ -262,6 +388,24 @@ fn local_group_listening_ports(group: u32) -> Option<Vec<u16>> {
     // `lsof` exits 1 both when nothing matches and on errors; only the former prints nothing
     // and is still a known answer (the application does not listen yet).
     (output.status.success() || stdout.trim().is_empty()).then(|| lsof_listening_ports(&stdout))
+}
+
+fn proc_listening_ports(table: &str) -> Vec<u16> {
+    let mut ports = table
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace().skip(1);
+            let (address, port) = fields.next()?.rsplit_once(':')?;
+            // The probe looks at these only: every address, `127.0.0.1` and `::1`.
+            let probed = address.chars().all(|digit| digit == '0')
+                || ["0100007F", "00000000000000000000000001000000"].contains(&address);
+            // `0A` is a socket that listens.
+            (fields.nth(1)? == "0A" && probed).then(|| u16::from_str_radix(port, 16).ok())?
+        })
+        .collect::<Vec<_>>();
+    ports.sort_unstable();
+    ports.dedup();
+    ports
 }
 
 fn lsof_listening_ports(listing: &str) -> Vec<u16> {
@@ -414,6 +558,37 @@ fn benign_network(id: &str) -> BenignNetwork {
     }
 }
 
+/// Makes an internal network: DNS between its members, no route to the internet. Docker's own
+/// address pools have room for about thirty networks on a whole computer, and several engines side
+/// by side use them up: then a small subnet beside those pools serves as well.
+fn create_private_network(name: &str) -> Result<(), String> {
+    let mut tried = docker(&["network", "create", "--internal", name]);
+    for subnet in spare_subnets(name) {
+        if !matches!(&tried, Err(error) if error.contains("address pool")) {
+            break;
+        }
+        if let Ok(id) = docker(&["network", "create", "--internal", "--subnet", &subnet, name]) {
+            tried = Ok(id);
+        }
+    }
+    tried
+        .map(drop)
+        .map_err(|error| format!("could not create the private network: {error}"))
+}
+
+/// Small private subnets for one network, spread by its name like [`benign_network`].
+fn spare_subnets(name: &str) -> [String; 4] {
+    std::array::from_fn(|index| {
+        let mut hash = 0x811c_9dc5_u32;
+        for byte in name.bytes().chain(index.to_be_bytes()) {
+            hash ^= u32::from(byte);
+            hash = hash.wrapping_mul(0x0100_0193);
+        }
+        let [second, third, fourth, _] = hash.to_be_bytes();
+        format!("10.{second}.{third}.{}/27", fourth & 0xe0)
+    })
+}
+
 /// A built image, a private network, a marker service and a running app — launched fresh for one
 /// finding's own attempts, never shared with another finding's (see `acquire_http_session`, which
 /// tears down and relaunches rather than reusing a live session across findings, even on the same
@@ -427,6 +602,8 @@ pub struct Session {
     /// Docker runtime: the browser container a reflected XSS is loaded in, on the app's private
     /// network, started on the first reflected-XSS probe.
     xss_browser: Option<String>,
+    /// The browser that the app itself drives, when the finding is at its page.
+    page_browser: Option<page_browser::PageBrowser>,
     /// socket.io events whose emit was never acked (see [`Session::socket_ack_wait`]).
     socket_unacked: RefCell<std::collections::BTreeSet<String>>,
     /// MCP discovery by candidate paths; a failure is kept too, so it is not repeated.
@@ -438,10 +615,28 @@ pub struct Session {
     mcp_resolved: RefCell<Option<Probe>>,
     /// Requests left for the candidate being tried; `None` is unbounded.
     attempt_budget: std::cell::Cell<Option<usize>>,
+    /// How often the app was started again under the attacks, because one of them had ended it.
+    started_again: std::cell::Cell<u32>,
     /// The exact source expression this finding names.  Every positive proof must observe its token
     /// during the same driven request as the exploitation effect.
     sink_binding: Option<super::sink_binding::Binding>,
+    /// The markers of all findings of the run, which the app's image has.
+    marks: Option<std::rc::Rc<marks::Marks>>,
+    /// The marker of the finding at hand is one of them, and not one that was put into the running app.
+    marker_of_the_image: bool,
+    /// The same image without them, for the project's own tests.
+    clean_image: Option<CleanImage>,
+    /// The app cannot be built where it runs: each change of its code gets an image of its own.
+    built_by_image: bool,
+    /// What a launch of this app is known by in this process: its checkout and [`launch_identity`].
+    identity: String,
     last_sink_hit: std::cell::Cell<bool>,
+    /// How many requests in a row did not hit the marker, and what the last one was answered.
+    without_a_hit: std::cell::Cell<(u32, Option<Answered>)>,
+    /// What the app has asked for that only a page of its own has.
+    own_page: RefCell<own_page::OwnPage>,
+    /// The text of the project's sources, read once.
+    sources: std::cell::OnceCell<String>,
     proof_sink_hit: std::cell::Cell<bool>,
     unbound_effect: std::cell::Cell<bool>,
     /// The concrete request that most recently verified this finding. Fix proof replays this exact
@@ -457,6 +652,24 @@ pub struct Session {
     /// The exact three-leg path-read differential that verified. Fix trials replay this winner
     /// instead of regenerating every depth, extension and sibling combination.
     last_verified_read_oracle: RefCell<Option<payload::ReadOracle>>,
+    /// The attack that proved an SQL injection, with the others that fit its place.
+    last_verified_sql: RefCell<Option<look::SqlWinner>>,
+    /// Counts the requests of SQL proofs, so that each carries numbers of its own.
+    sql_serial: std::cell::Cell<u32>,
+    /// Every input that the finding names, for the case that the planned one does not arrive.
+    named_inputs: Vec<jss_core::InputLoc>,
+    /// The quote around the value in a shell command, once a look has seen it: a fix is tried with
+    /// the other spellings of the same place.
+    command_quote: RefCell<Option<Option<char>>>,
+    /// The refusals of the finding that is being attacked (see [`wall::Wall`]).
+    wall: RefCell<wall::Wall>,
+    /// What the marker wrote of the arguments during the last request.
+    last_look: RefCell<Vec<super::arrives::Call>>,
+    /// How this app was entered (see [`ways_in`]).
+    ways: RefCell<ways_in::WaysIn>,
+    /// Which routes this app has (see [`routes`]), and the records that they take (see [`records`]).
+    routes: RefCell<routes::Known>,
+    records: RefCell<records::Records>,
     /// A harmless resource-creation request needed before a query/evaluator route can run (for
     /// example, create one model cell before `/query` can evaluate an expression). Kept so fix
     /// relaunches and the displayed PoC repeat the same prerequisite deterministically.
@@ -510,6 +723,22 @@ pub struct Session {
     /// succeed honestly (the uid/gid/port variables a privilege-dropping app reads). Seeded into
     /// every launch attempt.
     base_env: Vec<RequiredEnv>,
+    /// The app was started again with the settings of its gate (see [`Self::configure_the_gate`]).
+    gate_configured: bool,
+    /// The names of the settings of the start that worked which the verifier made up.
+    given: Vec<String>,
+    /// These settings themselves, and the port that the app was asked to listen at, for a test that
+    /// starts it elsewhere (see [`Self::launch`]).
+    settings: Vec<RequiredEnv>,
+    asked_port: u16,
+    /// What the app was given after it did not start in any of the usual ways; `None` while those are
+    /// tried.
+    rounds: Option<start_rounds::Rounds>,
+    /// The app's folder and the file that the finding is declared in, from the root.
+    app_folder: std::path::PathBuf,
+    entry: Option<std::path::PathBuf>,
+    /// What the stdio bridge reported when no command started a server.
+    bridge_report: RefCell<String>,
     /// `NODE_PATH` for the launched module when its dependencies are installed in a sibling
     /// application package that bundles it (see [`dependency_provider`]), pointing at that package's
     /// `node_modules` so the module's bare `require(...)` resolves — the same resolution the real app
@@ -562,10 +791,8 @@ pub struct Session {
     /// [`init_steps`]), as the launch wrapper runs them; `None` when it has none, and always for
     /// the local runtime, which runs in the user's own checkout.
     init: Option<String>,
-    /// The project's own test command, run inside the app container to gate a fix (see
-    /// [`Session::run_project_tests`]); `None` without a real `test` script, and for the local
-    /// runtime.
-    test_command: Option<String>,
+    /// The folder whose packages are installed for the app, from the root.
+    installed: std::path::PathBuf,
     /// Whether the app serves TLS: set when startup needed a self-signed key/cert pair provisioned
     /// so its `https`/`tls` server could bind. The driver then speaks HTTPS to it (see
     /// [`request_spec`]); it also falls back across protocols, so this is an ordering hint, not a
@@ -670,6 +897,8 @@ struct StartupStaging<'a> {
     cert_files: &'a [(String, bool)],
     cred_files: &'a [String],
     config_files: &'a [ConfigStage],
+    /// What the rounds gave (see [`start_rounds`]); empty for an app that starts in a usual way.
+    given: &'a start_rounds::Given,
 }
 
 /// The settings a successful local launch ended up with (see `boot_local`'s retries).
@@ -758,6 +987,7 @@ impl Session {
             gating_sources,
             pinned.as_deref(),
             launch,
+            &mut None,
         );
         let Err(err) = first else {
             return first;
@@ -791,7 +1021,16 @@ impl Session {
                 "[verify] launch failed on the repository's {image}; retrying on the default Node"
             );
         }
-        Self::start_on(root, app_path, entry_file, gating_sources, None, launch).map_err(|retry| {
+        Self::start_on(
+            root,
+            app_path,
+            entry_file,
+            gating_sources,
+            None,
+            launch,
+            &mut None,
+        )
+        .map_err(|retry| {
             if retry == err {
                 err
             } else {
@@ -834,20 +1073,31 @@ impl Session {
             );
         }
         Some(
-            Self::start_on(root, &retry_path, None, gating_sources, node_image, None).map_err(
-                |retry| {
-                    if retry == err {
-                        err.to_owned()
-                    } else {
-                        format!("{err}\n(with the project's start script as well: {retry})")
-                    }
-                },
-            ),
+            Self::start_on(
+                root,
+                &retry_path,
+                None,
+                gating_sources,
+                node_image,
+                None,
+                &mut None,
+            )
+            .map_err(|retry| {
+                if retry == err {
+                    err.to_owned()
+                } else {
+                    format!("{err}\n(with the project's start script as well: {retry})")
+                }
+            }),
         )
     }
 
     /// One Docker launch of the app, on `node_image` when given (the repository's pinned runtime,
-    /// see [`repo_node_image`]) or else the image [`base_image`] chooses.
+    /// see [`repo_node_image`]) or else the image [`base_image`] chooses. With `rounds`, the app gets
+    /// what they gave it so far, and more while it is started again (see [`start_rounds`]).
+    ///
+    /// The image has the markers of all findings of the run. An app that did not start, and speaks of a
+    /// file with a marker, is started once more without.
     fn start_on(
         root: &std::path::Path,
         app_path: &std::path::Path,
@@ -855,50 +1105,126 @@ impl Session {
         gating_sources: &[String],
         node_image: Option<&str>,
         launch: Option<&str>,
+        rounds: &mut Option<start_rounds::Rounds>,
     ) -> Result<Self, String> {
+        loop {
+            let (marks, begun) = (marks::of_this_run(root), rounds.clone());
+            let started = Self::start_with(
+                marks.clone(),
+                root,
+                app_path,
+                entry_file,
+                gating_sources,
+                node_image,
+                launch,
+                rounds,
+            );
+            match (&started, marks) {
+                (Err((_, said)), Some(marks)) if marks.may_be_at_fault(said) => *rounds = begun,
+                _ => return started.map_err(|(error, _)| error),
+            }
+        }
+    }
+
+    /// One launch for [`Self::start_on`]. The error, and with it all that was said of the reason.
+    #[allow(clippy::too_many_arguments)]
+    fn start_with(
+        marks: Option<std::rc::Rc<marks::Marks>>,
+        root: &std::path::Path,
+        app_path: &std::path::Path,
+        entry_file: Option<&std::path::Path>,
+        gating_sources: &[String],
+        node_image: Option<&str>,
+        launch: Option<&str>,
+        rounds: &mut Option<start_rounds::Rounds>,
+    ) -> Result<Self, (String, String)> {
+        let unsaid = |error: String| (error, String::new());
         let id = run_id();
         let canary = Canary::new(format!("{id}{}", short_rand()))
-            .with_callback_host(configured_callback_host()?)
+            .with_callback_host(configured_callback_host().map_err(unsaid)?)
             .with_marker_host(Some(payload::MARKER_HOST.to_owned()));
         let tag = format!("jsspector-verify:{id}");
         let network = format!("jss-verify-net-{id}");
         let benign_network = benign_network(&id);
-        let app = format!("jss-verify-app-{id}");
+        let app = format!("{}{id}", runtime::APP_CONTAINER);
         let marker = format!("jss-verify-marker-{id}");
         let port = 3000;
 
         let app_root = root.join(app_path);
-        let db = db_service(&app_root).then(|| format!("jss-verify-db-{id}"));
+        let given = rounds
+            .as_ref()
+            .map(|rounds| rounds.given.clone())
+            .unwrap_or_default();
+        // The packages whose manifests say what the app needs beside it: its own, and those of its
+        // workspace once it is built with them.
+        let packages = given.packages(root, app_path);
+        let any = |service: fn(&std::path::Path) -> bool| {
+            service(&app_root) || packages.iter().any(|package| service(package))
+        };
+        let db = (any(db_service) || given.has("mongo")).then(|| format!("jss-verify-db-{id}"));
         let db_env = if db.is_some() {
             db_connection_env()
         } else {
             Vec::new()
         };
-        let redis = redis_service(&app_root).then(|| format!("jss-verify-redis-{id}"));
+        let redis =
+            (any(redis_service) || given.has("redis")).then(|| format!("jss-verify-redis-{id}"));
         let redis_env = if redis.is_some() {
             redis_connection_env()
         } else {
             Vec::new()
         };
         // The SQL databases the app needs (its Compose file, else its drivers) and how it finds them.
-        let services = super::services::plan(root, &app_root, db.is_some());
+        let services = given.databases(
+            super::services::plan(root, &app_root, db.is_some()),
+            root,
+            &app_root,
+            &packages,
+            db.is_some(),
+        );
+        let at_hand = |image: &str| {
+            let present = docker(&["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
+                .unwrap_or_default();
+            // Those that another daemon of this computer lends to this one (`JSS_VERIFY_IMAGES`: a
+            // file with their names) come without the line as well.
+            let lent = std::env::var_os("JSS_VERIFY_IMAGES")
+                .and_then(|file| std::fs::read_to_string(file).ok())
+                .unwrap_or_default();
+            let present: Vec<String> = present
+                .lines()
+                .chain(lent.lines())
+                .map(str::to_owned)
+                .collect();
+            super::services::image_at_hand(image, &present)
+        };
         let sql: Vec<(String, super::services::SqlSidecar)> = services
             .sql
             .iter()
             .enumerate()
-            .map(|(index, sidecar)| (format!("jss-verify-sql{index}-{id}"), sidecar.clone()))
+            .map(|(index, sidecar)| {
+                let mut sidecar = sidecar.clone();
+                sidecar.image = at_hand(&sidecar.image);
+                (format!("jss-verify-sql{index}-{id}"), sidecar)
+            })
             .collect();
-        let mongo_aliases = services.mongo_aliases.clone();
-        let mongo_image = services.mongo_image.clone();
+        let mongo_aliases = [
+            services.mongo_aliases.clone(),
+            given.aliases("mongo", &DB_ALIASES),
+        ]
+        .concat();
+        let mongo_image = services.mongo_image.as_deref().map(at_hand);
         let service_env = services.app_env.clone();
         let entry_rel = entry_file.and_then(|file| file.strip_prefix(app_path).ok());
         let start_command = match launch {
             Some(command) => command.to_owned(),
             None => start_command(&app_root, entry_rel)
-                .ok_or_else(|| "no launchable script or `main` file in package.json".to_owned())?,
+                .ok_or_else(|| "no launchable script or `main` file in package.json".to_owned())
+                .map_err(unsaid)?,
         };
+        let start_command = given.with_arguments(start_command);
         let workdir = container_dir(app_path)
-            .ok_or_else(|| format!("unsupported app directory `{}`", app_path.display()))?;
+            .ok_or_else(|| format!("unsupported app directory `{}`", app_path.display()))
+            .map_err(unsaid)?;
         // Install dependencies where they are declared: the nearest manifest ancestor of the launch
         // directory. A standalone server launched from a manifest-less subdirectory draws its
         // dependencies from an ancestor package, so installing in the launch directory alone would
@@ -919,7 +1245,8 @@ impl Session {
             });
         let install_root = root.join(&install_rel);
         let install_workdir = container_dir(&install_rel)
-            .ok_or_else(|| format!("unsupported install directory `{}`", install_rel.display()))?;
+            .ok_or_else(|| format!("unsupported install directory `{}`", install_rel.display()))
+            .map_err(unsaid)?;
 
         let build_env: Vec<(String, String)> = db_env
             .iter()
@@ -943,23 +1270,32 @@ impl Session {
                 build_command(package_manager(&install_root), script),
             )
         });
-        build_image(
-            root,
-            &app_root,
-            &install_root,
-            &install_workdir,
-            &workdir,
-            &tag,
-            &canary,
-            &start_command,
+        let rebuild = given.rebuild(root, app_path).or(rebuild);
+        let image = CleanImage {
+            root: root.to_path_buf(),
+            app: app_path.to_path_buf(),
+            app_root: app_root.clone(),
+            install_root: install_root.clone(),
+            install_workdir: install_workdir.clone(),
+            workdir: workdir.clone(),
+            start_command: start_command.clone(),
             port,
-            &build_env,
-            node_image,
-        )?;
+            build_env,
+            node_image: node_image.map(str::to_owned),
+            given: given.clone(),
+            tag: format!("{tag}-clean"),
+            built: std::cell::OnceCell::new(),
+        };
+        let steps = marks.as_ref().map(|marks| marks.steps());
+        let steps = steps.unwrap_or_default();
+        image.build(&tag, &steps).map_err(|error| {
+            let said = marks::made_the_image_fail(&error).then_some("__jsspectorRecordSink");
+            (error, said.unwrap_or_default().to_owned())
+        })?;
+        let clean_image = marks.is_some().then_some(image);
 
         // An internal network: DNS between its members, no route to the internet.
-        docker(&["network", "create", "--internal", &network])
-            .map_err(|e| format!("could not create the private network: {e}"))?;
+        create_private_network(&network).map_err(unsaid)?;
         if let Err(error) = docker(&[
             "network",
             "create",
@@ -969,9 +1305,9 @@ impl Session {
             &benign_network.name,
         ]) {
             let _ = docker(&["network", "rm", &network]);
-            return Err(format!(
+            return Err(unsaid(format!(
                 "could not create the isolated public-control network: {error}"
-            ));
+            )));
         }
 
         // An app that drops root at startup needs a matching runtime user and the uid/gid/port
@@ -1039,6 +1375,14 @@ impl Session {
             nonce: 0,
             run_as,
             base_env,
+            gate_configured: false,
+            given: Vec::new(),
+            settings: Vec::new(),
+            asked_port: port,
+            rounds: rounds.take(),
+            app_folder: app_path.to_path_buf(),
+            entry: entry_file.map(std::path::Path::to_path_buf),
+            bridge_report: RefCell::default(),
             node_path,
             node_sqlite: uses_node_sqlite(root, &app_root),
             electron_main: entry_file
@@ -1050,10 +1394,13 @@ impl Session {
             guarded_modules,
             start_command: start_command.clone(),
             init: init_steps::init_fragment(
-                &init_steps::init_steps(&app_root, package_manager(&install_root)),
+                &init_steps::init_steps(&app_root, package_manager(&install_root))
+                    .into_iter()
+                    .chain(given.steps(root, &packages))
+                    .collect::<Vec<_>>(),
                 &install_workdir,
             ),
-            test_command: project_test_command(&app_root, package_manager(&install_root)),
+            installed: given.installed(root, app_path).unwrap_or(install_rel),
             tls: false,
             rebuild,
             typescript: typescript_build(&app_root).map(|no_emit_on_error| TypescriptBuild {
@@ -1068,19 +1415,42 @@ impl Session {
             service_path: None,
             torn_down: false,
             xss_browser: None,
+            page_browser: page_browser::wanted(),
             socket_unacked: RefCell::new(std::collections::BTreeSet::new()),
             mcp_discovery: RefCell::new(std::collections::BTreeMap::new()),
             mcp_endpoint: RefCell::new(None),
             mcp_resolved: RefCell::new(None),
             attempt_budget: std::cell::Cell::new(None),
+            started_again: std::cell::Cell::new(0),
             sink_binding: None,
+            marks,
+            marker_of_the_image: false,
+            clean_image,
+            built_by_image: false,
+            identity: format!(
+                "{} {}",
+                root.display(),
+                launch_identity(root, app_path, entry_file, gating_sources, launch)
+            ),
             last_sink_hit: std::cell::Cell::new(false),
+            without_a_hit: std::cell::Cell::default(),
+            own_page: RefCell::default(),
+            sources: std::cell::OnceCell::new(),
+            ways: RefCell::new(ways_in::WaysIn::default()),
+            routes: RefCell::default(),
+            records: RefCell::default(),
             proof_sink_hit: std::cell::Cell::new(false),
             unbound_effect: std::cell::Cell::new(false),
             last_verified_attempt: RefCell::new(None),
             slow_timings: std::cell::Cell::new(None),
             persisted_evidence: RefCell::new(None),
             last_verified_read_oracle: RefCell::new(None),
+            last_verified_sql: RefCell::new(None),
+            sql_serial: std::cell::Cell::new(0),
+            named_inputs: Vec::new(),
+            last_look: RefCell::new(Vec::new()),
+            command_quote: RefCell::default(),
+            wall: RefCell::default(),
             probe_setup: RefCell::new(Vec::new()),
             driver_errors: RefCell::new(Vec::new()),
             driver_successes: std::cell::Cell::new(0),
@@ -1088,9 +1458,18 @@ impl Session {
             stdio_bridge: launch.is_some_and(is_bridge_command),
             mcp_stdio: RefCell::new(None),
         };
-        if let Err(err) = session.boot() {
+        let booted = session.boot();
+        rounds.clone_from(&session.rounds);
+        if let Err(err) = booted {
+            // The app may miss what a build did not make: its output says why.
+            let built = session.marks.as_ref().and_then(|_| session.build_log());
             session.teardown();
-            return Err(err);
+            let said = format!("{err}\n{}", built.unwrap_or_default());
+            return Err((err, said));
+        }
+        if let Some(log) = session.build_broken_by_a_mark() {
+            session.teardown();
+            return Err(("a marker of this verifier broke the build".to_owned(), log));
         }
         if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
             eprintln!(
@@ -1219,7 +1598,8 @@ impl Session {
         // directly with its own local compiler. Accept a nonzero compiler exit only when it emitted
         // the exact target anyway, matching TypeScript's `noEmitOnError: false` behavior.
         if local_typescript.is_some() && missing_node_start_target(&app_root) {
-            let compiled = run_local_setup(&app_root, TSC_COMMAND, tool_dir.as_deref(), &home_dir);
+            let compiled =
+                run_local_setup(&app_root, TSC_COMMAND, tool_dir.as_deref(), &home_dir, None);
             if missing_node_start_target(&app_root) {
                 compiled?;
                 return Err(
@@ -1354,6 +1734,14 @@ impl Session {
             nonce: 0,
             run_as,
             base_env,
+            gate_configured: false,
+            given: Vec::new(),
+            settings: Vec::new(),
+            asked_port: port,
+            rounds: None,
+            app_folder: app_path.to_path_buf(),
+            entry: entry_file.map(std::path::Path::to_path_buf),
+            bridge_report: RefCell::default(),
             node_path,
             node_sqlite: uses_node_sqlite(root, &root.join(app_path)),
             electron_main: entry_file
@@ -1365,7 +1753,7 @@ impl Session {
             guarded_modules,
             start_command: start_command.clone(),
             init: None,
-            test_command: None,
+            installed: install_rel,
             tls: false,
             rebuild: local_rebuild,
             typescript: local_typescript,
@@ -1377,19 +1765,42 @@ impl Session {
             service_path,
             torn_down: false,
             xss_browser: None,
+            page_browser: None,
             socket_unacked: RefCell::new(std::collections::BTreeSet::new()),
             mcp_discovery: RefCell::new(std::collections::BTreeMap::new()),
             mcp_endpoint: RefCell::new(None),
             mcp_resolved: RefCell::new(None),
             attempt_budget: std::cell::Cell::new(None),
+            started_again: std::cell::Cell::new(0),
             sink_binding: None,
+            marks: None,
+            marker_of_the_image: false,
+            clean_image: None,
+            built_by_image: false,
+            identity: format!(
+                "{} {}",
+                root.display(),
+                launch_identity(root, app_path, entry_file, gating_sources, launch)
+            ),
             last_sink_hit: std::cell::Cell::new(false),
+            without_a_hit: std::cell::Cell::default(),
+            own_page: RefCell::default(),
+            sources: std::cell::OnceCell::new(),
+            ways: RefCell::new(ways_in::WaysIn::default()),
+            routes: RefCell::default(),
+            records: RefCell::default(),
             proof_sink_hit: std::cell::Cell::new(false),
             unbound_effect: std::cell::Cell::new(false),
             last_verified_attempt: RefCell::new(None),
             slow_timings: std::cell::Cell::new(None),
             persisted_evidence: RefCell::new(None),
             last_verified_read_oracle: RefCell::new(None),
+            last_verified_sql: RefCell::new(None),
+            sql_serial: std::cell::Cell::new(0),
+            named_inputs: Vec::new(),
+            last_look: RefCell::new(Vec::new()),
+            command_quote: RefCell::default(),
+            wall: RefCell::default(),
             probe_setup: RefCell::new(Vec::new()),
             driver_errors: RefCell::new(Vec::new()),
             driver_successes: std::cell::Cell::new(0),
@@ -1517,6 +1928,11 @@ impl Session {
         Ok(())
     }
 
+    /// The names of the settings that the verifier made up for the app to start.
+    pub fn given(&self) -> &[String] {
+        &self.given
+    }
+
     fn boot_local(&mut self) -> Result<(), String> {
         let mut env = self.base_env.clone();
         let mut stub_missing_modules = false;
@@ -1541,6 +1957,8 @@ impl Session {
             let err = match self.wait_until_listening() {
                 Ok(port) => {
                     self.port = port;
+                    self.given = names_of(&env);
+                    self.settings.clone_from(&env);
                     restore_local_read_canaries(&self.canary)?;
                     self.seed_db();
                     self.local_launch = Some(LocalLaunch {
@@ -1774,6 +2192,7 @@ impl Session {
         if let Some(mut previous) = process.borrow_mut().take() {
             stop_local_process(&mut previous);
         }
+        routes::remove_tables();
         for var in env {
             if var.directory {
                 let value = localize_helper_paths(&var.value);
@@ -1860,7 +2279,10 @@ impl Session {
         if let Some(node_path) = &self.node_path {
             child.env("NODE_PATH", node_path);
         }
-        let mut node_options = vec!["--require=/tmp/jss-sink-binding.js"];
+        let mut node_options = vec![
+            "--require=/tmp/jss-sink-binding.js",
+            "--require=/tmp/jss-routes.js",
+        ];
         if self.node_sqlite {
             node_options.push("--experimental-sqlite");
         }
@@ -1870,7 +2292,8 @@ impl Session {
         if self.electron_main {
             node_options.push("--require=/tmp/jss-electron-shim.js");
         }
-        if stub_missing_modules && !self.guarded_modules.is_empty() {
+        if stub_missing_modules {
+            child.env("JSS_STUB_MISSING_MODULES", "1");
             child.env("JSS_GUARDED_MODULES", self.guarded_modules.join(","));
         }
         if mongodb_callback_promises {
@@ -1975,8 +2398,8 @@ impl Session {
             "--entrypoint".to_owned(),
             "node".to_owned(),
             self.tag.clone(),
-            "/jss-marker.js".to_owned(),
         ]);
+        marker_args.extend(self.marker_command());
         let marker_args: Vec<&str> = marker_args.iter().map(String::as_str).collect();
         docker(&marker_args).map_err(|e| format!("could not start the marker service: {e}"))?;
         if let Some(network) = &self.benign_network
@@ -2007,36 +2430,60 @@ impl Session {
             self.start_redis()?;
         }
         self.start_sql()?;
+        self.start_from_image()?;
+        self.seed_db();
+        Ok(())
+    }
 
+    /// Starts the app in a container of its own, a few times at most, each time with what the last
+    /// start asked for.
+    fn start_from_image(&mut self) -> Result<(), String> {
         // An app that refuses to start without an environment variable its deployment supplies
         // (`NOOBOT_WORKSPACE_ROOT is required`) is started again with it set to a neutral value
         // (see [`required_env`]), a few times at most.
+        // What it took to start it for an earlier finding is there from the first attempt on.
+        let known = Lacked::of(&self.identity);
         let mut env: Vec<RequiredEnv> = self.base_env.clone();
-        let mut stub_missing_modules = false;
-        let mut mongodb_callback_promises = false;
+        for setting in known.env {
+            if env.iter().all(|have| have.name != setting.name) {
+                env.push(setting);
+            }
+        }
+        let mut stub_missing_modules = known.stub_missing_modules;
+        let mut mongodb_callback_promises = known.mongodb_callback_promises;
         // Directories the app tried to write into on startup before their parent existed
         // (see [`missing_write_dir`]); mounted as empty writable scratch on the next attempt.
-        let mut scratch_dirs: Vec<String> = Vec::new();
+        let mut scratch_dirs: Vec<String> = known.scratch_dirs;
         // TLS key/cert files the app reads to stand up an `https`/`tls` server before it listens
         // (see [`missing_tls_material`]); staged from the self-signed marker pair on the next
         // attempt so the server can bind. Each entry is (container path, is_key).
-        let mut cert_files: Vec<(String, bool)> = Vec::new();
+        let mut cert_files: Vec<(String, bool)> = known.cert_files;
         // Service-account credential JSON files the app reads to initialize the Firebase Admin SDK
         // before it listens (see [`missing_service_account_json`]); staged from the inert placeholder
         // on the next attempt so the app can bind.
-        let mut cred_files: Vec<String> = Vec::new();
+        let mut cred_files: Vec<String> = known.cred_files;
         // Runtime configuration files the app refused to start without (see
         // [`missing_config_file_container`]); staged on the next attempt by copying the deployment's
         // own committed template to the path the loader expected.
-        let mut config_files: Vec<ConfigStage> = Vec::new();
+        let mut config_files: Vec<ConfigStage> = known.config_files;
         let mut generated_config_retry = false;
         // Every value already given to a variable the app's validation rejected (see
         // [`settings::apply_rejected_settings`]), so none is tried twice.
         let mut tried_settings: Vec<(String, String)> = Vec::new();
-        for _ in 0..5 {
+        let more = self
+            .rounds
+            .as_ref()
+            .map_or(0, |_| start_rounds::MOST_ROUNDS);
+        for _ in 0..5 + more {
             self.tls = !cert_files.is_empty();
+            let given = self
+                .rounds
+                .as_ref()
+                .map(|rounds| rounds.given.clone())
+                .unwrap_or_default();
+            let set = given.over(&env, &self.addresses());
             self.run_app(
-                &env,
+                &set,
                 stub_missing_modules,
                 mongodb_callback_promises,
                 &scratch_dirs,
@@ -2044,12 +2491,26 @@ impl Session {
                     cert_files: &cert_files,
                     cred_files: &cred_files,
                     config_files: &config_files,
+                    given: &given,
                 },
             )?;
-            let err = match self.wait_until_listening() {
+            let err = match self.wait_until_serving() {
                 Ok(port) => {
                     self.port = port;
-                    self.seed_db();
+                    self.given = given.report(&set);
+                    self.settings = set;
+                    let base = &self.base_env;
+                    env.retain(|setting| !base.contains(setting));
+                    Lacked {
+                        env,
+                        stub_missing_modules,
+                        mongodb_callback_promises,
+                        scratch_dirs,
+                        cert_files,
+                        cred_files,
+                        config_files,
+                    }
+                    .remember(&self.identity);
                     return Ok(());
                 }
                 Err(err) => err,
@@ -2058,7 +2519,7 @@ impl Session {
                 &mut env,
                 &format!("{}\n{err}", self.long_tail_logs()),
                 &self.root,
-                &self.service_env_names(),
+                &[self.service_env_names(), given.names()].concat(),
                 &mut tried_settings,
             );
             let mut missing: Vec<RequiredEnv> = Vec::new();
@@ -2067,8 +2528,9 @@ impl Session {
                 .chain(config_env(&err, &self.root))
                 .chain(helper_env(&err, &self.root))
             {
-                if env.iter().all(|have| have.name != wanted.name)
+                if set.iter().all(|have| have.name != wanted.name)
                     && missing.iter().all(|have| have.name != wanted.name)
+                    && !given.replaces(&wanted.name)
                 {
                     missing.push(wanted);
                 }
@@ -2093,6 +2555,7 @@ impl Session {
                 && new_config.is_none()
                 && !retry_generated_config
                 && !corrected_settings
+                && self.next_round(&err, &set) != start_rounds::Next::Again
             {
                 return Err(err);
             }
@@ -2134,8 +2597,6 @@ impl Session {
         // The app: on the private network, hardened, its scratch space in tmpfs, no extra
         // privileges, bounded memory, CPUs and processes.
         let mut args: Vec<String> = [
-            "run",
-            "-d",
             "--name",
             &self.app,
             "--network",
@@ -2147,7 +2608,7 @@ impl Session {
             "--pids-limit",
             "256",
             "--memory",
-            "1g",
+            APP_MEMORY,
             "--cpus",
             "2",
             "--tmpfs",
@@ -2162,6 +2623,12 @@ impl Session {
         .iter()
         .map(|s| (*s).to_owned())
         .collect();
+        if has_init() {
+            args.push("--init".to_owned());
+        }
+        if staging.given.input {
+            args.push("--interactive".to_owned());
+        }
         // Dependencies installed in a sibling package that bundles this module: point the module's
         // module resolution at that package's `node_modules`, the way the real app does for its
         // bundled code.
@@ -2188,7 +2655,10 @@ impl Session {
         // same MongoDB/Redis/SQL instance the env-configured apps use. Empty (and inert) when no
         // backing service is running.
         let loopback_forward = self.loopback_forward_spec();
-        let mut node_options: Vec<String> = vec!["--require=/jss-sink-binding.js".to_owned()];
+        let mut node_options: Vec<String> = vec![
+            "--require=/jss-sink-binding.js".to_owned(),
+            "--require=/jss-routes.js".to_owned(),
+        ];
         if self.node_sqlite {
             node_options.push("--experimental-sqlite".to_owned());
         }
@@ -2200,11 +2670,21 @@ impl Session {
         if self.electron_main {
             node_options.push("--require=/jss-electron-shim.js".to_owned());
         }
+        if self.page_browser.is_some() {
+            node_options.push(page_browser::HOOK.to_owned());
+        }
+        node_options.extend(staging.given.node_option().map(str::to_owned));
+        // The shim is also loaded only to forward ports: it stands in for missing modules when the app
+        // did not start without them, and never otherwise.
+        if stub_missing_modules {
+            args.push("-e".to_owned());
+            args.push("JSS_STUB_MISSING_MODULES=1".to_owned());
+        }
         // Modules the entry file `require`s inside a `try`/`catch` are ones it tolerates the absence
-        // of: whenever the shim is active, let it re-throw their `MODULE_NOT_FOUND` so the app's own
+        // of: whenever stand-ins are used, let it re-throw their `MODULE_NOT_FOUND` so the app's own
         // fallback runs, instead of handing back an inert stub whose truthy value crashes that
         // fallback.
-        if load_launch_shim && !self.guarded_modules.is_empty() {
+        if stub_missing_modules && !self.guarded_modules.is_empty() {
             args.push("-e".to_owned());
             args.push(format!(
                 "JSS_GUARDED_MODULES={}",
@@ -2223,33 +2703,36 @@ impl Session {
             args.push("-e".to_owned());
             args.push(format!("NODE_OPTIONS={}", node_options.join(" ")));
         }
+        // A directory the app names by a variable: its own empty scratch space.
+        let mut own_dirs: Vec<&String> = Vec::new();
         for var in env {
-            // A directory the app names by a variable: its own empty scratch space.
             if var.directory {
-                args.push("--tmpfs".to_owned());
-                args.push(var.value.clone());
+                own_dirs.push(&var.value);
             }
             args.push("-e".to_owned());
             args.push(format!("{}={}", var.name, var.value));
         }
         // A directory the app writes into at startup before ensuring it exists: its own empty,
         // writable scratch space, so the app's own state seeding succeeds instead of crashing.
-        for dir in scratch_dirs {
+        own_dirs.extend(scratch_dirs);
+        own_dirs.extend(&staging.given.mounts);
+        own_dirs.sort();
+        own_dirs.dedup();
+        for dir in own_dirs {
             args.push("--tmpfs".to_owned());
             args.push(dir.clone());
         }
-        for (name, value) in &self.db_env {
+        for (name, value) in self
+            .db_env
+            .iter()
+            .chain(&self.redis_env)
+            .chain(&self.service_env)
+            .filter(|(name, _)| !staging.given.replaces(name))
+        {
             args.push("-e".to_owned());
             args.push(format!("{name}={value}"));
         }
-        for (name, value) in &self.redis_env {
-            args.push("-e".to_owned());
-            args.push(format!("{name}={value}"));
-        }
-        for (name, value) in &self.service_env {
-            args.push("-e".to_owned());
-            args.push(format!("{name}={value}"));
-        }
+        args.extend(self.browser_options());
         args.push(self.tag.clone());
         // A TLS server reads its key/cert off the filesystem before it listens; when those files are
         // absent the app exits on startup. Stage the self-signed marker pair (already baked into the
@@ -2261,13 +2744,14 @@ impl Session {
             staging.cert_files,
             staging.cred_files,
             staging.config_files,
+            staging.given,
         ) {
             args.push("sh".to_owned());
             args.push("-c".to_owned());
             args.push(command);
         }
-        let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        docker(&args).map_err(|e| format!("could not start the app: {e}"))?;
+        self.start_app(&args)
+            .map_err(|e| format!("could not start the app: {e}"))?;
         if let Some(network) = &self.benign_network
             && let Err(error) = docker(&["network", "connect", &network.name, &self.app])
         {
@@ -2291,6 +2775,7 @@ impl Session {
         cert_files: &[(String, bool)],
         cred_files: &[String],
         config_files: &[ConfigStage],
+        given: &start_rounds::Given,
     ) -> Option<String> {
         let argv: Vec<String> = serde_json::from_str(&self.start_command).ok()?;
         if argv.is_empty() {
@@ -2301,7 +2786,8 @@ impl Session {
             .map(|word| shell_quote(word))
             .collect::<Vec<_>>()
             .join(" ");
-        let mut script = canary_staging_command(&self.canary);
+        let mut script = self.browser_links().to_owned();
+        script.push_str(&canary_staging_command(&self.canary));
         for (path, is_key) in cert_files {
             let source = if *is_key {
                 "/jss-marker.key"
@@ -2327,6 +2813,7 @@ impl Session {
                 template = shell_quote(&stage.template)
             ));
         }
+        script.push_str(&given.staging());
         // Apply the app's database schema the way its own tooling does, now that its databases run.
         if let Some(init) = &self.init {
             script.push_str(init);
@@ -2373,7 +2860,7 @@ impl Session {
             "--network",
             &self.network,
             "--memory",
-            "512m",
+            DATABASE_MEMORY,
             "--tmpfs",
             "/data/db",
         ];
@@ -2409,18 +2896,29 @@ impl Session {
         }
         let deadline =
             std::time::Instant::now() + super::startup::bounded(std::time::Duration::from_secs(40));
-        while std::time::Instant::now() < deadline {
-            let ping = self.exec(
-                db,
-                &[
-                    self.mongo_shell(),
-                    "--quiet",
-                    "--eval",
-                    "db.runCommand({ping:1}).ok",
-                ],
-            );
+        for turn in 1.. {
+            if std::time::Instant::now() >= deadline {
+                break;
+            }
+            // The server says so itself. Its shell is asked only now and then: that is a program of
+            // Node, which takes a second to begin.
+            let logs = self.tail_logs(db).to_lowercase();
+            if logs.contains("waiting for connections") {
+                return Ok(());
+            }
+            let ping = (turn % 8 == 0).then(|| {
+                self.exec(
+                    db,
+                    &[
+                        self.mongo_shell(),
+                        "--quiet",
+                        "--eval",
+                        "db.runCommand({ping:1}).ok",
+                    ],
+                )
+            });
             if ping
-                .ok()
+                .and_then(Result::ok)
                 .filter(|output| output.status.success())
                 .is_some_and(|output| String::from_utf8_lossy(&output.stdout).trim() == "1")
             {
@@ -2432,7 +2930,7 @@ impl Session {
                     self.tail_logs(db)
                 ));
             }
-            std::thread::sleep(std::time::Duration::from_secs(1));
+            std::thread::sleep(std::time::Duration::from_millis(400));
         }
         Err(
             super::startup::stop("the database sidecar was not ready yet").unwrap_or_else(|| {
@@ -2455,7 +2953,7 @@ impl Session {
                 "--network",
                 &self.network,
                 "--memory",
-                "512m",
+                DATABASE_MEMORY,
             ]
             .iter()
             .map(|s| (*s).to_owned())
@@ -2606,7 +3104,13 @@ impl Session {
             "--memory",
             "256m",
         ];
-        for alias in REDIS_ALIASES {
+        let named = self.rounds.as_ref().map_or_else(Vec::new, |rounds| {
+            rounds.given.aliases("redis", &REDIS_ALIASES)
+        });
+        for alias in REDIS_ALIASES
+            .into_iter()
+            .chain(named.iter().map(String::as_str))
+        {
             args.push("--network-alias");
             args.push(alias);
         }
@@ -2681,6 +3185,9 @@ impl Session {
         }
     }
 
+    /// Not a collection of accounts: with a record in there an app takes itself for one that is set
+    /// up already and makes no first account any more. A query of the attack's own on it gets a record
+    /// later (see [`Self::enable_db_profiling`]).
     fn seed_db(&self) {
         let Some(db) = self.db.as_deref() else {
             return;
@@ -2689,6 +3196,7 @@ impl Session {
             if(['admin','local','config'].indexOf(n)>=0)return;\
             var d=db.getSiblingDB(n);\
             d.getCollectionNames().forEach(function(c){\
+              if(/user|account|admin|owner|member/i.test(c))return;\
               try{if(d.getCollection(c).countDocuments({})===0)\
                 d.getCollection(c).insertOne({jss_seed:1});}catch(e){}\
             });\
@@ -2780,28 +3288,31 @@ impl Session {
     /// reference the sentinel — an earlier `{verified:true}` pre-check that must *not* match for the
     /// sink to run — contribute no fields, so the planted record stays reachable. Every collection,
     /// field and value comes from the query the app actually ran; nothing is derived from a name.
-    fn seed_nosql_lookup_record(&self, cases: &[payload::NosqlCase]) {
-        let Some(db) = self.db.as_deref() else {
-            return;
-        };
-        let Some(first) = cases.first() else {
-            return;
+    ///
+    /// `value` is what the field gets. Whether a record was planted.
+    fn seed_nosql_lookup_record(&self, cases: &[payload::NosqlCase], value: &str) -> bool {
+        let (Some(db), Some(first)) = (self.db.as_deref(), cases.first()) else {
+            return false;
         };
         self.enable_db_profiling();
         let _ = self.fetch(&first.match_none_eq);
         std::thread::sleep(std::time::Duration::from_secs(2));
-        let script = nosql_lookup_seed_script(&first.absent);
+        let script = nosql_lookup_seed_script(&first.absent, value);
         let output = self.exec(db, &[self.mongo_shell(), "--quiet", "--eval", &script]);
+        let (code, message) = match output {
+            Ok(output) => (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+            ),
+            Err(error) => (None, error),
+        };
         if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
-            let (code, message) = match output {
-                Ok(output) => (
-                    output.status.code(),
-                    String::from_utf8_lossy(&output.stdout).trim().to_owned(),
-                ),
-                Err(error) => (None, error),
-            };
             eprintln!("[verify] nosql lookup seed -> {code:?} {message}");
         }
+        let planted = message
+            .rsplit_once("planted=")
+            .map(|(_, count)| count.trim());
+        planted.is_some_and(|count| count != "0")
     }
 
     /// Polls from inside the app's own container until the app answers on a port, or the
@@ -2910,8 +3421,12 @@ impl Session {
                 "the app had not listened yet:\n{logs}"
             )));
         }
+        // Also when it could: another program may have the port on one address only.
+        let taken = self.local_baseline_ports.contains(&self.port);
+        let taken = taken.then(|| format!(", and its port {} was in use before", self.port));
         Err(format!(
-            "the app did not listen within {LISTEN_WAIT_S}s:\n{logs}"
+            "the app did not listen within {LISTEN_WAIT_S}s{}:\n{logs}",
+            taken.unwrap_or_default()
         ))
     }
 
@@ -2926,34 +3441,6 @@ impl Session {
     /// Whether the app can be relaunched with a changed file: always in Docker (its container is
     /// restarted), and in the local runtime once a launch has succeeded (the process is relaunched
     /// with the same settings).
-    /// Runs the project's own test suite inside the app container, as the app currently is, for at
-    /// most `limit`. `None` when the project has no test script or the runtime cannot run one.
-    pub fn run_project_tests(&self, limit: std::time::Duration) -> Option<ProjectTests> {
-        let command = self.test_command.as_deref()?;
-        if !matches!(self.runtime, Runtime::Docker) {
-            return None;
-        }
-        let mut docker_exec = Command::new("docker");
-        docker_exec.args(["exec", "-e", "CI=true", &self.app, "sh", "-c", command]);
-        match run_within(docker_exec, Some(limit)) {
-            Ok(output) => {
-                let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
-                log.push_str(&String::from_utf8_lossy(&output.stderr));
-                Some(ProjectTests {
-                    passed: output.status.success(),
-                    timed_out: false,
-                    tail: tail(&log, 15),
-                })
-            }
-            Err(BuildStop::TimedOut(log)) => Some(ProjectTests {
-                passed: false,
-                timed_out: true,
-                tail: tail(&log, 15),
-            }),
-            Err(BuildStop::NotRun(_)) => None,
-        }
-    }
-
     pub fn can_relaunch(&self) -> bool {
         matches!(self.runtime, Runtime::Docker) || self.local_launch.is_some()
     }
@@ -2964,6 +3451,8 @@ impl Session {
     /// value planted through its write route. The latter is a functional control strong enough to
     /// prove a fix that replaces an unnecessary dangerous sink instead of merely wrapping it.
     pub fn benign_status_and_value(&mut self, probe: &Probe) -> Option<(u16, bool)> {
+        // The attack may have ended the app, more often than it is started again during one.
+        self.stand_up();
         if let Some(write) = &probe.stored_write {
             return self.stored_benign_status(probe, write);
         }
@@ -2986,6 +3475,9 @@ impl Session {
         // instance before observing the benign request; otherwise an auth rejection can look like
         // preserved behavior or a successful fix.
         let credential = self.credential_for(probe).ok()?;
+        // The exploit was sent with the fields the app asked for: its ordinary request has them too.
+        let completed = self.completed(probe, credential.as_ref());
+        let probe = &completed;
         let marker_before =
             (probe.class == jss_core::VulnClass::Ssrf).then(|| self.begin_sink_observation());
         // A proxy whose exploit put the attacker's host in the request path itself forwards to an
@@ -3008,17 +3500,25 @@ impl Session {
         // A token never sent before, for the same reason every exploit replay gets one: an app
         // that refuses a URL it has already stored would answer every benign control after the
         // first one differently, and a correct candidate would look like it broke the route.
+        // Text for the page of a browser names no address: it is kept when it still gets to the page.
+        let only_text = probe.page.is_some_and(|page| !page.names_an_address());
         let isolated_token = (probe.class == jss_core::VulnClass::Ssrf
             && self.benign_network.is_some()
-            && fixed_upstream.is_none())
-        .then(|| self.fresh_replay_token());
+            && fixed_upstream.is_none()
+            && !only_text)
+            .then(|| self.fresh_replay_token());
         let isolated_before = isolated_token
             .as_deref()
             .map(|token| marker_hit_count(&self.tail_logs(&self.marker), token));
         let benign = if let Some(fixed) = fixed_upstream.clone() {
             fixed
-        } else if let Some(token) = &isolated_token {
-            let value = format!("{BENIGN_SSRF_URL}{token}");
+        } else if isolated_token.is_some() || only_text {
+            let token = isolated_token.as_deref().unwrap_or_default();
+            let address = format!("{BENIGN_SSRF_URL}{token}");
+            let value = match probe.page {
+                Some(page) => page.ordinary(&address),
+                None => address,
+            };
             self.last_verified_attempt
                 .borrow()
                 .as_ref()
@@ -3044,8 +3544,23 @@ impl Session {
             payload::benign(probe)
         };
         let benign = self.with_credential(&benign, credential.as_ref());
-        let (benign_body, status, _) = self.fetch_meta(&benign)?;
+        // A redirect is kept only when the harmless path of the app is still where it leads: a fix that
+        // sends every request to one place answers with the same status.
+        let (benign_body, status, leads_to) = if probe.class == jss_core::VulnClass::OpenRedirect {
+            let output = self.drive(&benign).ok()?;
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            (
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                parse_driver_meta(&stderr).0,
+                runtime::driver_header(&stderr, "location"),
+            )
+        } else {
+            let (body, status, _) = self.fetch_meta(&benign)?;
+            (body, status, None)
+        };
         let status = status?;
+        let still_leads =
+            leads_to.is_some_and(|location| payload::keeps_redirect_target(status, &location));
         if let Some(marker_before) = marker_before {
             self.finish_sink_observation(marker_before);
         }
@@ -3054,7 +3569,7 @@ impl Session {
                 .as_deref()
                 .zip(isolated_before)
                 .is_some_and(|(token, before)| {
-                    for _ in 0..20 {
+                    for _ in 0..self.looks_for_a_page().max(20) {
                         if marker_hit_count(&self.tail_logs(&self.marker), token) > before {
                             return true;
                         }
@@ -3078,11 +3593,28 @@ impl Session {
         // break, so it gives no control at all, the same as a route that answers nothing.
         (!(probe.method == Method::Socket && status == 204)).then_some((
             status,
-            probe.class == jss_core::VulnClass::Ssrf
-                && (isolated_reached
-                    || ((self.benign_network.is_none() || fixed_upstream.is_some())
-                        && self.last_sink_hit.get())),
+            still_leads
+                || probe.class == jss_core::VulnClass::Ssrf
+                    && (isolated_reached
+                        || ((self.benign_network.is_none()
+                            || fixed_upstream.is_some()
+                            || only_text)
+                            && self.last_sink_hit.get())),
         ))
+    }
+
+    /// The status that the probe's route answers a request without the reported value with.
+    pub fn status_without_value(&self, probe: &Probe) -> Option<u16> {
+        let credential = self.credential_for(probe).ok()?;
+        let request = payload::without_value(&self.with_known_records(probe))?;
+        let request = self.with_credential(&request, credential.as_ref());
+        self.fetch_meta(&request)?.1
+    }
+
+    /// The same for a page that shows the value.
+    pub fn page_status_without_value(&self, probe: &super::plan::ReflectedXss) -> Option<u16> {
+        let request = super::reflected::request_without_value(probe)?;
+        self.fetch_meta(&self.page_request(probe, request))?.1
     }
 
     /// Exercise the legitimate HTML contract of an SSRF route whose direct fallback is being
@@ -3102,6 +3634,7 @@ impl Session {
         if probe.class != jss_core::VulnClass::Ssrf {
             return None;
         }
+        self.resume_local_app().ok()?;
         let marker = format!("JSSPECTOR_GATEWAY_HTML_{}", self.nonce);
         let fixture_url = format!("https://jsspector.invalid/{marker}");
         let credential = self.credential_for(probe).ok()?;
@@ -3145,17 +3678,16 @@ impl Session {
     ) -> Option<(u16, bool)> {
         let credential = self.credential_for(probe).ok()?;
         let request = self.with_credential(
-            &payload::benign_with_value(probe, value),
+            &payload::benign_with_value(&self.with_known_records(probe), value),
             credential.as_ref(),
         );
         let marker_before = self.begin_sink_observation();
         let (_, status, _) = self.fetch_meta(&request)?;
         self.finish_sink_observation(marker_before);
         let status = status?;
-        Some((
-            status,
-            (200..400).contains(&status) && self.last_sink_hit.get(),
-        ))
+        // The service of an SSRF may be out of reach here.
+        let served = probe.class == jss_core::VulnClass::Ssrf || (200..400).contains(&status);
+        Some((status, served && self.last_sink_hit.get()))
     }
 
     /// Exercises the legitimate two-request behavior of a stored finding. A plain value must be
@@ -3212,19 +3744,11 @@ impl Session {
         probe: &super::plan::ReflectedXss,
         value: &str,
     ) -> Option<(u16, bool)> {
-        let (target, body) = super::reflected::benign_request(probe, value);
-        let mut headers = self.reflected_session_headers(probe);
-        if let Some(body) = &body {
-            headers.push(("Content-Type".to_owned(), body.content_type.to_owned()));
+        if probe.in_browser.is_some() {
+            return self.page_benign(probe, value);
         }
-        let attempt = Attempt {
-            verb: probe.method.verb(&probe.entry),
-            target,
-            body: body.map(|body| body.text),
-            headers,
-            signal: Signal::InResponse,
-        };
-        let output = self.drive(&attempt).ok()?;
+        let request = super::reflected::benign_request(probe, value);
+        let output = self.drive(&self.page_request(probe, request)).ok()?;
         let body = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
         let (status, _) = parse_driver_meta(&stderr);
@@ -3232,25 +3756,216 @@ impl Session {
         Some((status?, html && body.contains(value)))
     }
 
+    /// The same for a page whose own code shows the value: the browser says what is in it. An address
+    /// that the page navigates to shows nothing.
+    fn page_benign(&self, probe: &super::plan::ReflectedXss, value: &str) -> Option<(u16, bool)> {
+        let (target, _) = super::reflected::benign_request(probe, value);
+        let (_, status, _) = self.fetch_meta(&self.page_request(probe, (target.clone(), None)))?;
+        let browser = self.xss_browser.as_ref()?;
+        let url = format!("{}{target}", self.origin_for_a_browser());
+        let dom = docker_browser_capture(browser, &url).ok()?;
+        if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
+            eprintln!(
+                "[verify] the page {url} with a harmless value: {}",
+                tail(&dom, 20)
+            );
+        }
+        let shows = probe.in_browser == Some(super::plan::BrowserSink::Html) && dom.contains(value);
+        Some((status?, shows))
+    }
+
+    /// Where a browser on the app's network finds it.
+    fn origin_for_a_browser(&self) -> String {
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://{}:{}", self.app, self.port_of_route())
+    }
+
+    /// A request for a page that shows the value: its target and its form, with the app's session.
+    fn page_request(
+        &self,
+        probe: &super::plan::ReflectedXss,
+        (target, body): (String, Option<super::reflected::ReflectedBody>),
+    ) -> Attempt {
+        // What is behind the `#` stays in the browser.
+        let target = match (probe.in_browser, target.split_once('#')) {
+            (Some(_), Some((sent, _))) => sent.to_owned(),
+            _ => target,
+        };
+        let mut headers = self.reflected_session_headers(probe);
+        if let Some(body) = &body {
+            headers.push(("Content-Type".to_owned(), body.content_type.to_owned()));
+        }
+        Attempt {
+            verb: probe.method.verb(&probe.entry),
+            target,
+            body: body.map(|body| body.text),
+            headers,
+            signal: Signal::InResponse,
+        }
+    }
+
     /// Binds this disposable session to the finding's exact source expression and relaunches the
     /// app with only that controller marker added.  The caller invokes this once, before any
     /// exploit request.  A failure is a skipped verification rather than permission to accept an
     /// effect from some other compatible sink on the route.
+    ///
+    /// An app whose image has the marker of `finding` already (see [`marks`]) goes on as it is.
     pub fn activate_sink(&mut self, finding: &jss_core::Finding) -> Result<(), String> {
-        // CORS middleware and an upload storage engine are configured once, when the app starts,
-        // never during the request: their proofs are the response granting a per-run origin with
-        // credentials, and the per-run upload served back as a page.
-        let configured_once = (finding.class == jss_core::VulnClass::CrossOriginAccess
-            && finding.sink.api.ends_with("()"))
-            || (finding.class == jss_core::VulnClass::UnrestrictedUpload
-                && finding.sink.api.ends_with("Storage"));
-        if configured_once {
-            self.sink_binding = None;
+        self.without_a_hit.take();
+        self.sink_binding = self.marked_in_the_image(finding);
+        self.marker_of_the_image = self.sink_binding.is_some();
+        if let Some(binding) = &self.sink_binding {
+            if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
+                eprintln!(
+                    "[verify] exact-sink binding {}:{}:{} api={} in the image",
+                    binding.file, binding.line, binding.col, binding.api
+                );
+            }
+            self.named_inputs = finding.source.inputs.clone();
+            self.await_port_of_route();
             return Ok(());
+        }
+        let Some((binding, marked)) = self.marker_of(finding)? else {
+            return Ok(());
+        };
+        if binding.look.is_some() {
+            self.plant_recorder();
+        }
+        self.relaunch_raw(&[(binding.file.clone(), marked)])?;
+        self.sink_binding = Some(binding);
+        Ok(())
+    }
+
+    /// The marker of `finding` that the app has had since its image was built.
+    fn marked_in_the_image(
+        &self,
+        finding: &jss_core::Finding,
+    ) -> Option<super::sink_binding::Binding> {
+        let binding = self.marks.as_ref()?.binding(finding)?;
+        let path = container_dir(std::path::Path::new(&binding.file))?;
+        // A step of the build may have written the file anew.
+        let there = self.exec(&self.app, &["cat", &path]).ok()?;
+        let there = String::from_utf8_lossy(&there.stdout);
+        if !there.contains(&binding.token) {
+            return None;
+        }
+        // An app that runs what the compiler wrote may have been compiled while it was installed, before the
+        // marks, or not at all with them.
+        let runs = self.typescript.is_none() || self.compiled_with(&binding.token, &path);
+        runs.then_some(binding)
+    }
+
+    /// What the build said of an app that listens, but was not built because of a mark.
+    fn build_broken_by_a_mark(&self) -> Option<String> {
+        let marks = self.marks.as_ref()?;
+        let log = self.exec(&self.app, &["cat", BUILD_LOG]).ok()?;
+        let log = String::from_utf8_lossy(&log.stdout).into_owned();
+        marks.broke_the_build(&log).then_some(log)
+    }
+
+    /// Whether what runs in the app was made from code with `token` in it: a program that a compiler wrote.
+    fn compiled_with(&self, token: &str, source: &str) -> bool {
+        const LOOK: &str = "grep -rlF --include='*.js' --include='*.mjs' --include='*.cjs' \
+             --exclude-dir=node_modules -- \"$1\" /app";
+        let compiled = self.exec(&self.app, &["sh", "-c", LOOK, "sh", token]);
+        let compiled = compiled.map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+        compiled.is_ok_and(|files| files.lines().any(|file| !file.is_empty() && file != source))
+    }
+
+    /// Whether the app can be built again where it runs, with its code as it is. The change of a fix is judged
+    /// there. An app whose marker came with its image has not been built like that before: a build that needs
+    /// more memory than it has, or a compiler that writes what the app does not run, would speak against
+    /// every change, also the right one.
+    pub fn builds_in_place_again(&mut self) -> Result<(), String> {
+        let Some(mut own) = self.sink_binding.clone() else {
+            return Ok(());
+        };
+        if !self.marker_of_the_image || !matches!(self.runtime, Runtime::Docker) {
+            return Ok(());
+        }
+        let unchanged = [(own.file.clone(), self.original_file(&own.file)?)];
+        if self.rebuild_for(&unchanged).is_none() {
+            return Ok(());
+        }
+        // Another token than the one in the image: what still has that one was not built again.
+        self.marker_of_the_image = false;
+        let before = own.token.clone();
+        own.token = format!("again-{}", before.trim_start_matches(marks::TOKEN));
+        own.callback_url = self.canary.service_url_for_token(&own.token);
+        let path = container_dir(std::path::Path::new(&own.file)).unwrap_or_default();
+        let token = own.token.clone();
+        self.sink_binding = Some(own);
+        let compiled = self.typescript.is_some();
+        // Whether nothing is left of what was built before.
+        let again = |session: &mut Self| -> Result<bool, String> {
+            session.relaunch_with_files_allowing_removed_sink(&unchanged, false)?;
+            if compiled && !session.compiled_with(&token, &path) {
+                return Err(
+                    "a change of the source does not reach the program that runs".to_owned(),
+                );
+            }
+            Ok(!compiled || !session.compiled_with(&before, &path))
+        };
+        let why = |error: String| format!("the app cannot be built again where it runs: {error}");
+        // What an earlier finding of this app has shown.
+        let known = || {
+            BUILT_BY_IMAGE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        self.built_by_image = known().contains(&self.identity);
+        let by_the_compiler = again(self);
+        if by_the_compiler == Ok(true) {
+            return Ok(());
+        }
+        // The project may do more than its compiler does.
+        if self.rebuild.is_some()
+            && let Some(compiler) = self.typescript.take()
+        {
+            if again(self).is_ok() {
+                return Ok(());
+            }
+            self.typescript = Some(compiler);
+            if by_the_compiler.is_ok() {
+                return again(self).map(|_| ()).map_err(why);
+            }
+        }
+        // The build may need what the container has not: the network, for a font, or more memory.
+        if by_the_compiler.is_err() && !self.built_by_image && self.clean_image.is_some() {
+            self.built_by_image = true;
+            if again(self).is_ok() {
+                known().insert(self.identity.clone());
+                return Ok(());
+            }
+            self.built_by_image = false;
+        }
+        by_the_compiler.map(|_| ()).map_err(why)
+    }
+
+    /// What the build of an app with marks said, when it speaks of an error.
+    fn build_log(&self) -> Option<String> {
+        let args = ["run", "--rm", "--network", "none", "--entrypoint", "cat"];
+        let args = args.into_iter().chain([self.tag.as_str(), BUILD_LOG]);
+        let log = docker(&args.collect::<Vec<_>>()).ok()?;
+        let lower = log.to_ascii_lowercase();
+        (lower.contains("error") || lower.contains("failed")).then_some(log)
+    }
+
+    /// The marker for the sink of `finding`, and its source with that in it. `None` for a sink that
+    /// runs when the app starts, and never during a request.
+    fn marker_of(
+        &mut self,
+        finding: &jss_core::Finding,
+    ) -> Result<Option<(super::sink_binding::Binding, String)>, String> {
+        if marks::configured_once(finding) {
+            return Ok(None);
         }
         let token = format!("{}-sink-{}", self.canary.token, finding.fingerprint);
         let callback = self.canary.service_url_for_token(&token);
         let mut binding = super::sink_binding::Binding::for_finding(finding, token, callback);
+        self.named_inputs = finding.source.inputs.clone();
+        let looks = marks::looks(finding);
+        binding.look = looks.then(|| super::arrives::Mark::of(&self.canary.token));
         let source = std::fs::read_to_string(self.root.join(&binding.file)).map_err(|error| {
             format!(
                 "could not read {} for exact runtime binding: {error}",
@@ -3278,9 +3993,56 @@ impl Session {
                     .collect::<String>()
             );
         }
-        self.relaunch_raw(&[(binding.file.clone(), instrumented)])?;
-        self.sink_binding = Some(binding);
-        Ok(())
+        Ok(Some((binding, instrumented)))
+    }
+
+    /// Starts the app from its image again, with the settings that it has now, and marks the sink of
+    /// the finding at hand in it. Its services go on, and keep what they have.
+    fn start_anew(&mut self) -> Result<(), String> {
+        remove_container(&self.app);
+        self.own_page.borrow_mut().forget_token();
+        self.note_other_process();
+        self.note_restart();
+        self.start_from_image()?;
+        let Some(mut binding) = self.sink_binding.clone() else {
+            return Ok(());
+        };
+        // The marker that its image has came with it.
+        if self.marker_of_the_image {
+            self.await_port_of_route();
+            return Ok(());
+        }
+        if binding.look.is_some() {
+            self.plant_recorder();
+        }
+        let source = std::fs::read_to_string(self.root.join(&binding.file))
+            .map_err(|error| format!("could not read {} again: {error}", binding.file))?;
+        let instrumented = binding.instrument_original(&source)?;
+        self.relaunch_raw(&[(binding.file, instrumented)])
+    }
+
+    /// Puts the marker that also shows the arguments in the place of the one in the image. The app
+    /// starts again right after; should the copy fail, the look sees nothing and the rest goes on.
+    /// The local runtime has it from the start.
+    fn plant_recorder(&self) {
+        if !matches!(self.runtime, Runtime::Docker) {
+            return;
+        }
+        let planted = tempfile::NamedTempFile::new().and_then(|staged| {
+            std::fs::write(staged.path(), super::sink_binding::RECORDER_JS)?;
+            // Readable by the app whatever uid it runs as: the copy keeps the staged file's mode.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(staged.path(), std::fs::Permissions::from_mode(0o644))?;
+            }
+            Ok(staged)
+        });
+        if let Ok(staged) = planted {
+            let source = staged.path().display().to_string();
+            let target = format!("{}:/jss-sink-binding.js", self.app);
+            let _ = docker(&["cp", &source, &target]);
+        }
     }
 
     /// Replaces each `(path, content)` (relative to the repository root), runs the app's build step
@@ -3340,15 +4102,64 @@ impl Session {
         docker(&["start", &self.app])
             .map_err(|error| format!("could not restart the app after resetting state: {error}"))?;
         self.port = self.wait_until_listening()?;
+        self.note_other_process();
+        self.await_port_of_route();
         self.seed_db();
         Ok(true)
     }
 
+    /// Whether a request could not even be sent, because the one before it had ended the app: so many of
+    /// them are sent again, to the app started anew. All that came after it was sent to nobody before.
+    fn met_nobody(&self, output: &Output) -> bool {
+        let again = self.started_again.get();
+        let ended = again < MOST_STARTS
+            && !output.status.success()
+            && helper::says_it_has_ended(&String::from_utf8_lossy(&output.stderr));
+        self.started_again.set(again + u32::from(ended));
+        ended
+    }
+
+    /// An app that takes no more commands may count as running for a moment.
+    fn await_the_end(&self) {
+        const TURNS: u32 = 100;
+        for _ in 0..TURNS {
+            if !self.container_running(&self.app) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Starts the app when a request before has ended it. The next one would meet nobody: an attack that
+    /// was proven looks repaired then, and a control that changes nothing says nothing.
+    pub(super) fn stand_up(&self) {
+        if !matches!(self.runtime, Runtime::Docker) {
+            return;
+        }
+        // What nobody waits for may fail so long after the answer, and end the app.
+        std::thread::sleep(by_pattern::AFTERWARDS);
+        if self.container_running(&self.app) || docker(&["start", &self.app]).is_err() {
+            return;
+        }
+        self.own_page.borrow_mut().forget_token();
+        self.note_restart();
+        let listens = self.wait_until_listening();
+        if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
+            eprintln!("[verify] a request had ended the app; started again: {listens:?}");
+        }
+    }
+
     fn relaunch_raw(&mut self, files: &[(String, String)]) -> Result<(), String> {
+        // The app that starts now has given out no token yet.
+        self.own_page.borrow_mut().forget_token();
+        self.note_other_process();
+        self.note_restart();
         match &self.runtime {
             Runtime::Docker => self.relaunch_docker(files),
             Runtime::Local { .. } => self.relaunch_local(files),
-        }
+        }?;
+        self.await_port_of_route();
+        Ok(())
     }
 
     fn instrument_changed_sink(
@@ -3404,13 +4215,160 @@ impl Session {
         }
     }
 
+    /// The build step that makes `files` take effect, as a command for the root of a copy of the code.
+    pub fn rebuild_step(&self, files: &[(String, String)]) -> Option<String> {
+        let build = self.rebuild_for(files)?;
+        let root = match &self.runtime {
+            Runtime::Docker => std::path::Path::new("/app"),
+            Runtime::Local { .. } => &self.root,
+        };
+        let folder = std::path::Path::new(&build.workdir)
+            .strip_prefix(root)
+            .ok()?;
+        let folder = shell_quote(&format!("./{}", folder.display()));
+        Some(format!("cd {folder} && {}", build.command))
+    }
+
+    /// The folder whose packages are installed for the app, from the root.
+    pub fn installed(&self) -> &std::path::Path {
+        &self.installed
+    }
+
+    /// How the app was started, for a test that has to do the same on another computer.
+    pub fn launch(&self) -> Option<program::Launch> {
+        let stdio = self.mcp_stdio.borrow().clone();
+        let port = stdio.is_none().then_some(self.port);
+        let command = stdio.or_else(|| serde_json::from_str(&self.start_command).ok())?;
+        let given = self.rounds.as_ref().map(|rounds| &rounds.given);
+        let asked = |setting: &RequiredEnv| {
+            let mut own = self.base_env.iter();
+            own.all(|other| other.name != setting.name)
+                || given.is_some_and(|given| given.replaces(&setting.name))
+        };
+        let of_services = |name: &str| given.is_some_and(|given| given.is_address(name));
+        let settings = self.settings.iter();
+        let settings = settings.filter(|setting| !of_services(&setting.name));
+        let settings = settings.map(|setting| Setting {
+            name: setting.name.clone(),
+            value: setting.value.clone(),
+            folder: setting.directory,
+            needed: asked(setting),
+        });
+        let sql = self.sql.iter().map(|(_, sidecar)| sidecar.kind.title());
+        let services = [
+            self.db.as_ref().map(|_| "MongoDB"),
+            self.redis.as_ref().map(|_| "Redis"),
+        ];
+        let services = services.into_iter().flatten().chain(sql);
+        let variables = [&self.db_env, &self.redis_env, &self.service_env];
+        let variables = variables.into_iter().flatten().map(|(name, _)| name);
+        let given = self.settings.iter().map(|setting| &setting.name);
+        let variables = variables.chain(given.filter(|name| of_services(name)));
+        let shell = |ch: char| ch.is_ascii_alphanumeric() || ch == '_';
+        let variables = variables.filter(|name| name.chars().all(shell));
+        Some(program::Launch {
+            folder: self.app_folder.clone(),
+            command,
+            port,
+            asked: self.port == self.asked_port,
+            settings: settings.collect(),
+            services: services.map(str::to_owned).collect(),
+            variables: variables.cloned().collect(),
+        })
+    }
+
+    /// Where the project's own tests run for this app.
+    pub fn test_bench(&self) -> Bench {
+        let Runtime::Local {
+            home_dir, tool_dir, ..
+        } = &self.runtime
+        else {
+            let clean = self.clean_image.as_ref().and_then(CleanImage::ready);
+            return Bench::in_image(clean.unwrap_or(&self.tag), &self.network);
+        };
+        let build = self.rebuild_step(&[]);
+        let build = build.or_else(|| self.rebuild_step(&self.overwritten));
+        Bench::Local {
+            packages: self.root.clone(),
+            home: home_dir.to_path_buf(),
+            tool_dir: tool_dir.as_deref().map(std::path::Path::to_path_buf),
+            env: self.db_env.iter().chain(&self.redis_env).cloned().collect(),
+            // As when the app was built, a type error does not stop the compiler from emitting.
+            build: build.map(|build| format!("({build}) || true")),
+        }
+    }
+
+    /// Stops the app that runs on this machine, so that the project's tests find its port free. The
+    /// next relaunch starts it again. A container has its own ports.
+    pub fn free_local_port(&self) {
+        if let Runtime::Local { process, .. } = &self.runtime
+            && let Some(mut app) = process.borrow_mut().take()
+        {
+            stop_local_process(&mut app);
+        }
+    }
+
+    /// Starts the app again as it was, if [`Self::free_local_port`] stopped it.
+    fn resume_local_app(&mut self) -> Result<(), String> {
+        match &self.runtime {
+            Runtime::Local { process, .. } if process.borrow().is_none() => {
+                self.relaunch_local(&[])
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The change before may have been one that the app does not start with. Its container has ended then, and
+    /// what comes next could not be built in it: it is started once more, with the app held back.
+    fn hold_an_app_that_ended(&self) {
+        if self.container_running(&self.app) {
+            return;
+        }
+        let Ok(empty) = tempfile::NamedTempFile::new() else {
+            return;
+        };
+        let to = format!("{}:{}", self.app, super::sink_binding::HOLD);
+        if let Some(from) = empty.path().to_str()
+            && docker(&["cp", from, &to]).is_ok()
+        {
+            let _ = docker(&["start", &self.app]);
+        }
+    }
+
+    /// [`Self::relaunch_docker`] from an image that was made as the first one was, with these files.
+    fn relaunch_from_its_own_image(&mut self, files: &[(String, String)]) -> Result<(), String> {
+        let image = self.clean_image.as_ref();
+        let image = image.ok_or_else(|| "the app has no image to begin with".to_owned())?;
+        let tag = format!("{}{}", self.tag, runtime::OF_A_CHANGE);
+        let steps = marks::written(files)?;
+        remove_container(&self.app);
+        let _ = docker(&["rmi", "-f", &tag]);
+        image.build(&tag, &steps)?;
+        let first = std::mem::replace(&mut self.tag, tag);
+        let started = self.start_from_image();
+        self.tag = first;
+        started?;
+        let log = self.exec(&self.app, &["cat", BUILD_LOG]);
+        let log = log.map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+        match log {
+            Ok(log) if log.contains(BUILD_FAILED) => Err(format!(
+                "the app's build fails with it:\n{}",
+                tail(&log, 20)
+            )),
+            _ => Ok(()),
+        }
+    }
+
     fn relaunch_docker(&mut self, files: &[(String, String)]) -> Result<(), String> {
+        if self.built_by_image && !files.is_empty() {
+            return self.relaunch_from_its_own_image(files);
+        }
         for (rel, content) in files {
             let target = container_dir(std::path::Path::new(rel))
                 .ok_or_else(|| format!("unsupported path `{rel}`"))?;
             let staged = tempfile::NamedTempFile::new()
                 .map_err(|e| format!("could not stage {rel}: {e}"))?;
-            std::fs::write(staged.path(), content)
+            std::fs::write(staged.path(), super::sink_binding::quieted(content))
                 .map_err(|e| format!("could not stage {rel}: {e}"))?;
             // Readable by the app whatever uid it runs as: the copy keeps the staged file's mode.
             #[cfg(unix)]
@@ -3427,14 +4385,18 @@ impl Session {
                 .map_err(|e| format!("could not copy {rel} into the app: {e}"))?;
         }
         if let Some(build) = self.rebuild_for(files) {
-            let output = self.exec(
-                &self.app,
-                &[
-                    "sh",
-                    "-c",
-                    &format!("cd {} && {}", shell_quote(&build.workdir), build.command),
-                ],
-            )?;
+            let heap = match &self.runtime {
+                Runtime::Docker => format!("{REBUILD_HEAP}; "),
+                Runtime::Local { .. } => String::new(),
+            };
+            let command = format!(
+                "rm -f {}; export JSS_BUILD=1; {heap}cd {} && {}",
+                super::sink_binding::HOLD,
+                shell_quote(&build.workdir),
+                build.command
+            );
+            self.hold_an_app_that_ended();
+            let output = self.exec(&self.app, &["sh", "-c", &command])?;
             let mut log = String::from_utf8_lossy(&output.stdout).into_owned();
             log.push_str(&String::from_utf8_lossy(&output.stderr));
             build.check(output.status.success(), &log)?;
@@ -3457,7 +4419,8 @@ impl Session {
                     .map_err(|e| format!("could not read {rel}: {e}"))?;
                 self.overwritten.push((rel.clone(), original));
             }
-            std::fs::write(&path, content).map_err(|e| format!("could not write {rel}: {e}"))?;
+            std::fs::write(&path, super::sink_binding::quieted(content))
+                .map_err(|e| format!("could not write {rel}: {e}"))?;
         }
         if let (
             Some(build),
@@ -3546,32 +4509,68 @@ impl Session {
         probe: &Probe,
         preferred_profile: Option<&str>,
     ) -> Outcome {
+        self.exercise_with(probe, preferred_profile, wall::Wall::default())
+    }
+
+    fn exercise_with(
+        &mut self,
+        probe: &Probe,
+        preferred_profile: Option<&str>,
+        wall: wall::Wall,
+    ) -> Outcome {
+        *self.wall.borrow_mut() = wall;
+        self.without_a_hit.take();
         self.driver_errors.borrow_mut().clear();
         self.driver_successes.set(0);
         self.proof_sink_hit.set(false);
         self.unbound_effect.set(false);
         *self.last_verified_attempt.borrow_mut() = None;
         *self.last_verified_read_oracle.borrow_mut() = None;
+        *self.last_verified_sql.borrow_mut() = None;
+        *self.command_quote.borrow_mut() = None;
         self.probe_setup.borrow_mut().clear();
+        self.forget_refusals();
+        if let Some(outcome) = self.route_is_nowhere() {
+            return outcome;
+        }
         self.prepare_probe_resources(probe);
-        // An MCP probe is aimed at the endpoint found for its own hints and resolved against the
-        // server's own tool list: the tool and argument the source did not settle, and the other
-        // arguments the tool requires, come from its schema, one concrete pair at a time.
-        let outcome = if probe.method == Method::Mcp {
-            match self.mcp_discover(probe) {
-                Ok(discovery) => self.exercise_mcp(probe, &discovery),
-                Err(reason) => Outcome::Skipped { reason },
+        let mut outcome = self.exercise_once(probe, preferred_profile);
+        if !matches!(outcome, Outcome::Verified { .. }) && self.configure_the_gate() {
+            self.forget_refusals();
+            self.wall.borrow_mut().again();
+            self.without_a_hit.take();
+            outcome = self.exercise_once(probe, preferred_profile);
+        }
+        // Behind a wall the rest of the list was not sent.
+        let outcome = match outcome {
+            Outcome::NotReproduced { .. } if self.wall.borrow().stands() => {
+                Outcome::NotReproduced {
+                    tried: self.wall.borrow().sent,
+                }
             }
-        } else {
-            self.exercise_generic(probe, preferred_profile)
+            outcome => outcome,
         };
         let outcome = qualify_driver_health(
             outcome,
             self.driver_errors.borrow().as_slice(),
             self.driver_successes.get(),
         );
-        let outcome = self.qualify_sink_binding(outcome);
-        self.attach_exact_command_transcript(outcome)
+        let outcome = self.qualify_gate(self.qualify_sink_binding(outcome));
+        self.say_whose_record(self.attach_exact_command_transcript(outcome))
+    }
+
+    fn exercise_once(&mut self, probe: &Probe, preferred_profile: Option<&str>) -> Outcome {
+        // An MCP probe is aimed at the endpoint found for its own hints and resolved against the
+        // server's own tool list: the tool and argument the source did not settle, and the other
+        // arguments the tool requires, come from its schema, one concrete pair at a time.
+        if probe.method == Method::Mcp {
+            match self.mcp_discover(probe) {
+                Ok(discovery) => self.exercise_mcp(probe, &discovery),
+                Err(reason) => Outcome::Skipped { reason },
+            }
+        } else {
+            self.exercise_generic(probe, preferred_profile)
+        }
     }
 
     /// Anonymous proof family of the exact request that verified, if the proof used one concrete
@@ -3631,21 +4630,24 @@ impl Session {
         // instance after a fix relaunch. Replaying that request alone would make every candidate
         // appear to stop the exploit. Rebuild the complete sequence instead.
         if probe.stored_write.is_some() {
-            return self.exercise(probe);
+            return self.exercise_with(probe, None, wall::Wall::off());
         }
         let attempt = self.last_verified_attempt.borrow().clone();
         let read_oracle = self.last_verified_read_oracle.borrow().clone();
-        if attempt.is_none() && read_oracle.is_none() {
-            return self.exercise(probe);
+        let sql = self.last_verified_sql.borrow().clone();
+        if attempt.is_none() && read_oracle.is_none() && sql.is_none() {
+            return self.exercise_with(probe, None, wall::Wall::off());
         }
+        *self.wall.borrow_mut() = wall::Wall::off();
         self.driver_errors.borrow_mut().clear();
         self.driver_successes.set(0);
         self.proof_sink_hit.set(false);
         self.unbound_effect.set(false);
         self.probe_setup.borrow_mut().clear();
         self.prepare_probe_resources(probe);
-        let outcome = match (attempt, read_oracle) {
-            (Some(attempt), _) => {
+        let outcome = match (sql, attempt, read_oracle) {
+            (Some(winner), _, _) => self.replay_sql(&winner),
+            (None, Some(attempt), _) => {
                 // The retained request belongs to the app instance that established the proof.
                 // Relaunching after a candidate commonly invalidates its cookie/JWT. Refresh only
                 // the credential headers, keeping the method, target, body, and oracle identical.
@@ -3660,17 +4662,20 @@ impl Session {
                     payload::with_fresh_service_token(&attempt, &self.fresh_replay_token())
                         .unwrap_or(attempt);
                 match self.prepare_exact_replay_fixture(probe, &attempt, None) {
-                    Ok(()) => match self.send(&attempt) {
-                        Some(poc) => Outcome::Verified {
-                            how: format!("{} {}", poc.method, poc.target),
-                            poc,
-                        },
-                        None => Outcome::NotReproduced { tried: 1 },
-                    },
+                    Ok(()) => {
+                        self.stand_up();
+                        match self.send(&attempt) {
+                            Some(poc) => Outcome::Verified {
+                                how: format!("{} {}", poc.method, poc.target),
+                                poc,
+                            },
+                            None => Outcome::NotReproduced { tried: 1 },
+                        }
+                    }
                     Err(reason) => Outcome::Skipped { reason },
                 }
             }
-            (None, Some(oracle)) => {
+            (None, None, Some(oracle)) => {
                 match self.prepare_exact_replay_fixture(probe, &oracle.present, Some(&oracle)) {
                     Ok(()) => match self.credential_for(probe) {
                         Ok(credential) => {
@@ -3687,7 +4692,7 @@ impl Session {
                     Err(reason) => Outcome::Skipped { reason },
                 }
             }
-            (None, None) => unreachable!("checked above"),
+            (None, None, None) => unreachable!("checked above"),
         };
         let outcome = qualify_driver_health(
             outcome,
@@ -3788,8 +4793,15 @@ impl Session {
     /// verified. The first sibling that reproduces is returned; None when the class has none. The
     /// original exact winner is restored so later controls keep replaying the reportable exploit.
     pub fn replay_sibling_attempts(&mut self, probe: &Probe) -> Option<Outcome> {
+        if self.last_verified_sql.borrow().is_some() {
+            return self.replay_sql_siblings();
+        }
         let original = self.last_verified_attempt.borrow().clone()?;
-        let siblings = payload::sibling_attempts(probe, &original, &self.canary);
+        let mut in_place = probe.clone();
+        if let Some(quote) = *self.command_quote.borrow() {
+            in_place.cmd_quote = quote;
+        }
+        let siblings = payload::sibling_attempts(&in_place, &original, &self.canary);
         if siblings.is_empty() {
             return None;
         }
@@ -3830,35 +4842,7 @@ impl Session {
     /// names while remaining vulnerable to DNS rebinding. The original exact winner is restored so
     /// later sandwich controls keep replaying the reportable exploit.
     pub fn replay_ssrf_rebinding_attempt(&mut self, probe: &Probe) -> Option<Outcome> {
-        if probe.class != jss_core::VulnClass::Ssrf || !matches!(self.runtime, Runtime::Docker) {
-            return None;
-        }
-        let original = self.last_verified_attempt.borrow().clone()?;
-        let Signal::ServiceReached(token) = &original.signal else {
-            return None;
-        };
-        let attempt =
-            payload::rebinding_from_verified_ssrf(&original, &format!("{SSRF_REBIND_URL}{token}"))?;
-        let attempt = match self.credential_for(probe) {
-            Ok(credential) => self.with_credential(&attempt, credential.as_ref()),
-            Err(outcome) => return Some(*outcome),
-        };
-        self.driver_errors.borrow_mut().clear();
-        self.driver_successes.set(0);
-        self.proof_sink_hit.set(false);
-        self.unbound_effect.set(false);
-        let outcome = match self.prepare_exact_replay_fixture(probe, &attempt, None) {
-            Ok(()) => match self.send(&attempt) {
-                Some(poc) => Outcome::Verified {
-                    how: format!("{} {}", poc.method, poc.target),
-                    poc,
-                },
-                None => Outcome::NotReproduced { tried: 1 },
-            },
-            Err(reason) => Outcome::Skipped { reason },
-        };
-        *self.last_verified_attempt.borrow_mut() = Some(original);
-        Some(self.qualify_sink_binding(outcome))
+        self.replay_ssrf_at(probe, |_, token| Some(format!("{SSRF_REBIND_URL}{token}")))
     }
 
     /// Replays the verified SSRF with its URL pointed at the marker's private address written as
@@ -3867,6 +4851,34 @@ impl Session {
     /// network through a public name, but a repair that blocks only the marker's host name, rather
     /// than private destinations, is still caught. Docker only, like the rebinding replay.
     pub fn replay_ssrf_private_literal_attempt(&mut self, probe: &Probe) -> Option<Outcome> {
+        self.replay_ssrf_at(probe, |session, token| {
+            let format = format!(
+                "{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}",
+                session.network
+            );
+            let address = docker(&["inspect", "-f", &format, &session.marker]).ok()?;
+            let address = address.trim();
+            address.parse::<std::net::Ipv4Addr>().ok()?;
+            Some(format!("http://{address}/{token}"))
+        })
+    }
+
+    /// Replays the verified SSRF through a public page that leads on to the marker, for the browser that
+    /// an app drives: it follows by itself, after any check of the first address.
+    pub fn replay_ssrf_redirect_attempt(&mut self, probe: &Probe) -> Option<Outcome> {
+        self.page_browser.as_ref()?;
+        self.replay_ssrf_at(probe, |session, token| {
+            let address = session.canary.service_url_for_token(token);
+            Some(page_browser::leading_on_to(&address))
+        })
+    }
+
+    /// Replays the verified SSRF with the address that `at` gives for its token.
+    fn replay_ssrf_at(
+        &mut self,
+        probe: &Probe,
+        at: impl FnOnce(&Self, &str) -> Option<String>,
+    ) -> Option<Outcome> {
         if probe.class != jss_core::VulnClass::Ssrf || !matches!(self.runtime, Runtime::Docker) {
             return None;
         }
@@ -3874,17 +4886,8 @@ impl Session {
         let Signal::ServiceReached(token) = &original.signal else {
             return None;
         };
-        let format = format!(
-            "{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}",
-            self.network
-        );
-        let address = docker(&["inspect", "-f", &format, &self.marker]).ok()?;
-        let address = address.trim();
-        if address.parse::<std::net::Ipv4Addr>().is_err() {
-            return None;
-        }
-        let attempt =
-            payload::rebinding_from_verified_ssrf(&original, &format!("http://{address}/{token}"))?;
+        let address = at(self, token)?;
+        let attempt = payload::verified_ssrf_at(probe, &original, &self.canary, &address)?;
         let attempt = match self.credential_for(probe) {
             Ok(credential) => self.with_credential(&attempt, credential.as_ref()),
             Err(outcome) => return Some(*outcome),
@@ -3919,7 +4922,7 @@ impl Session {
         read_oracle: Option<&payload::ReadOracle>,
     ) -> Result<(), String> {
         if let Signal::ResponseContains(expected) = &attempt.signal
-            && expected == &self.canary.listing_token(self.nonce)
+            && let Some(nonce) = self.canary.listing_nonce(expected, self.nonce)
         {
             let subdirs = probe
                 .appended_param
@@ -3927,10 +4930,10 @@ impl Session {
                 .map(|param| param.values.as_slice())
                 .unwrap_or(&[]);
             if subdirs.is_empty() {
-                self.plant_listing_canary("", self.nonce)?;
+                self.plant_listing_canary("", nonce)?;
             } else {
                 for subdir in subdirs {
-                    self.plant_listing_canary(subdir, self.nonce)?;
+                    self.plant_listing_canary(subdir, nonce)?;
                 }
             }
         }
@@ -4169,6 +5172,10 @@ impl Session {
     }
 
     fn accept_bound_effect(&self, effect: bool) -> bool {
+        // An attack that worked is worth the whole wait for its marker.
+        if effect && self.sink_binding.is_some() && !self.last_sink_hit.get() {
+            self.finish_sink_observation(usize::MAX);
+        }
         self.accept_bound_effect_with_hit(effect, self.last_sink_hit.get())
     }
 
@@ -4196,17 +5203,33 @@ impl Session {
         if let Some(write) = &probe.stored_write {
             return self.exercise_stored(probe, write);
         }
-        let base_attempts =
-            payload::attempts_preferred(probe, &self.canary, self.nonce, preferred_profile);
+        // Two accounts, and what one of them has: nothing of the requests below fits.
+        if probe.class == jss_core::VulnClass::BrokenAccessControl {
+            return self.exercise_ownership(probe);
+        }
         let credential = match self.credential_for(probe) {
             Ok(credential) => credential,
             Err(outcome) => return *outcome,
         };
+        let completed = self.completed(probe, credential.as_ref());
+        let mut completed = self.by_the_input_that_arrives(completed, credential.as_ref());
+        let probe = &completed;
         if probe.class == jss_core::VulnClass::NosqlInjection {
-            return self.exercise_nosql(probe, credential.as_ref());
+            let outcome = self.exercise_nosql(probe, credential.as_ref());
+            if !matches!(outcome, Outcome::NotReproduced { .. }) {
+                return outcome;
+            }
+            let by_pattern = self.nosql_by_pattern(probe, credential.as_ref());
+            return by_pattern.unwrap_or(outcome);
         }
         if probe.class == jss_core::VulnClass::SqlInjection {
             return self.exercise_sql(probe, credential.as_ref());
+        }
+        if probe.class == jss_core::VulnClass::CodeInjection
+            && probe.nosql_lookup
+            && let Some(outcome) = self.exercise_filter_code(probe, credential.as_ref())
+        {
+            return outcome;
         }
         // A nested-write prototype-pollution sink cannot be proved by reflected content: the written
         // value is the handler's own, not attacker data, so observing input in the write proves only
@@ -4228,13 +5251,16 @@ impl Session {
         // outside the base directory, drive the handler to remove it by traversal, and confirm it
         // disappeared while a sibling control entry planted alongside it survived.
         if probe.class == jss_core::VulnClass::PathTraversal && probe.removes {
-            return match self.verify_delete_oracle(probe, credential.as_ref()) {
-                Some(poc) => Outcome::Verified {
+            if let Some(poc) = self.verify_delete_oracle(probe, credential.as_ref()) {
+                return Outcome::Verified {
                     how: format!("{} {}", poc.method, poc.target),
                     poc,
-                },
-                None => Outcome::NotReproduced { tried: 1 },
-            };
+                };
+            }
+            // `fs.rename(from, to)`: the value may be where the entry goes.
+            if !probe.creates {
+                return Outcome::NotReproduced { tried: 1 };
+            }
         }
         if probe.class == jss_core::VulnClass::PathTraversal && probe.archive_upload {
             return match self.verify_archive_create_oracle(probe, credential.as_ref()) {
@@ -4269,6 +5295,16 @@ impl Session {
             }
             return Outcome::NotReproduced { tried: 1 };
         }
+        if probe.class == jss_core::VulnClass::JwtForgery {
+            completed.token_forge = self.forged_tokens(probe, credential.as_ref());
+        }
+        let in_place = self.paths_in_place(&mut completed, credential.as_ref());
+        if let Some(Err(outcome)) = in_place {
+            return outcome;
+        }
+        let probe = &completed;
+        let base_attempts =
+            payload::attempts_preferred(probe, &self.canary, self.nonce, preferred_profile);
         // A traversal *read* sink that appends a fixed segment after the tainted input reads
         // `<tainted-dir>/<suffix>`. Plant the canary file at that location so the climbing payloads,
         // completed by the handler's own appended segment, resolve to a real token file. A listing
@@ -4314,7 +5350,20 @@ impl Session {
                 poc,
             };
         }
-        let attempts = self.credentialed_attempts(&base_attempts, credential.as_ref(), true);
+        let in_place = in_place.or_else(|| self.commands_in_place(probe, credential.as_ref()));
+        // The look has seen the value arrive with the header that the first pass carries.
+        let seen = in_place.is_some();
+        let attempts = match in_place {
+            Some(Ok(attempts)) => attempts,
+            Some(Err(outcome)) => return outcome,
+            None => {
+                let base_attempts = match probe.class {
+                    jss_core::VulnClass::PathTraversal => payload::each_ending_first(base_attempts),
+                    _ => base_attempts,
+                };
+                self.credentialed_attempts(&base_attempts, credential.as_ref(), true)
+            }
+        };
         let tried = attempts.len();
         // First pass carries the synthetic forwarding header (rate-limit de-bucketing); if nothing
         // reproduces, retry once representing the request's true loopback origin (no forwarding
@@ -4324,13 +5373,14 @@ impl Session {
         // connects from loopback; this never grants access a non-loopback peer would be denied.
         // The forwarding-header retry is an HTTP idea: a socket.io event or MCP call has no such
         // header to drop, so a second pass would only repeat every request.
-        let passes: &[bool] = if probe.method.is_remote_call() {
+        let passes: &[bool] = if probe.method.is_remote_call() || seen {
             &[true]
         } else {
             &[true, false]
         };
         for &forward in passes {
             self.omit_forwarding.set(!forward);
+            self.wall.borrow_mut().again();
             let mut response_controls: std::collections::BTreeMap<String, (Attempt, String)> =
                 std::collections::BTreeMap::new();
             for attempt in &attempts {
@@ -4352,7 +5402,9 @@ impl Session {
         // common anonymous-read path, only the expensive extension matrix remains: focused
         // sensitive-file and crafted-canary candidates already ran before the broad payloads.
         let deferred_read_oracle = read_oracle_tried_early.then_some(true);
+        // They all differ in the ending, and a word without one has arrived.
         if probe.class == jss_core::VulnClass::PathTraversal
+            && !seen
             && let Some(poc) =
                 self.verify_read_oracle(probe, credential.as_ref(), deferred_read_oracle)
         {
@@ -4369,15 +5421,16 @@ impl Session {
     /// itself be the difference the oracle observes.
     fn credential_for(&self, probe: &Probe) -> Result<Option<SessionCred>, Box<Outcome>> {
         let Some(boot) = &probe.auth else {
-            return Ok(None);
+            return Ok(self.session_when_asked(probe));
         };
         // A forgeable-token proof sends its own token; the app's session serves only its benign
         // control, so a route it cannot mint one for is still driven.
         if probe.class == jss_core::VulnClass::JwtForgery {
             let challenged = self.auth_challenge(std::slice::from_ref(&payload::benign(probe)));
-            return Ok(challenged.then(|| self.obtain_session(boot)).flatten());
+            let session = challenged.then(|| self.obtain_session(boot)).flatten();
+            return Ok(session.map(|(session, _)| session));
         }
-        let mut anonymous = payload::benign(probe);
+        let mut anonymous = remedies::ordinary(payload::benign(probe));
         if probe.stored_write.is_some() {
             // For a second-order finding the probe describes the read request, while its `entry`
             // describes only where the earlier write stores the payload. The read itself has no
@@ -4403,55 +5456,59 @@ impl Session {
         if boot.route_gate && !challenged {
             return Ok(None);
         }
-        let gated = !boot.default_credentials || challenged;
-        let credential = gated.then(|| self.obtain_session(boot)).flatten();
-        if boot.route_gate && credential.is_none() {
-            let reason = if boot.login_paths.is_empty() {
-                "reaching it needs user authentication, and the running application challenged the request but no login route was found to mint a session".to_owned()
-            } else {
-                format!(
-                    "reaching it needs user authentication; no session could be minted through the app's login route ({})",
-                    boot.login_paths.join(", ")
-                )
-            };
-            return Err(Box::new(Outcome::Skipped { reason }));
+        if boot.default_credentials && !challenged {
+            return Ok(None);
         }
-        if let Some(credential) = credential.as_ref() {
-            let authenticated = self.with_credential(&anonymous, Some(credential));
-            if boot.route_gate
-                && let Some((_, Some(before), _)) = self.fetch_meta(&anonymous)
-                && let Some((_, Some(after), _)) = self.fetch_meta(&authenticated)
-                && is_gate_refusal(before)
-                && (after == before || after == 403)
-            {
-                let reason = if after == 403 && before != 403 {
-                    "reaching it needs a role a self-registered account does not have; the session minted through the app's login route was refused on this route (HTTP 403)".to_owned()
-                } else {
-                    format!(
-                        "reaching it needs user authentication; the session minted through the app's login route was refused on this route (HTTP {after})"
-                    )
-                };
-                return Err(Box::new(Outcome::Skipped { reason }));
+        if !challenged {
+            // The handler reads the session itself and answers the same without one.
+            let session = self.obtain_session(boot);
+            return Ok(session.map(|(session, _)| session.sent_for(probe.class)));
+        }
+        let gate = self.pass_gate(probe, boot, &anonymous);
+        let reason = match gate {
+            ways_in::Gate::Open(session) => return Ok(Some(session)),
+            _ if !boot.route_gate => {
+                // The handler checks the session itself, and may have refused the harmless request for
+                // another reason: the attack goes out with the account that the app took, if any. A
+                // refusal is then no word about the gate, unless it names the role.
+                let session = self.session_of_an_account(boot);
+                if session.is_none() || matches!(gate, ways_in::Gate::WrongRole(true)) {
+                    self.watch_refusals();
+                }
+                return Ok(session.map(|session| session.sent_for(probe.class)));
             }
-        } else if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
-            eprintln!(
-                "[verify] auth-bootstrap could not obtain a session (login={:?} register={:?} default-creds={})",
-                boot.login_paths, boot.register_paths, boot.default_credentials
-            );
-        }
-        Ok(credential)
+            ways_in::Gate::WrongRole(_) => {
+                "reaching it needs a role a self-registered account does not have; the session minted through the app's login route was refused on this route (HTTP 403)".to_owned()
+            }
+            ways_in::Gate::Shut(Some(status)) => format!(
+                "reaching it needs user authentication; the session minted through the app's login route was refused on this route (HTTP {status})"
+            ),
+            ways_in::Gate::Shut(None) if boot.login_paths.is_empty() => {
+                "reaching it needs user authentication, and the running application challenged the request but no login route was found to mint a session".to_owned()
+            }
+            ways_in::Gate::Shut(None) => format!(
+                "reaching it needs user authentication; no session could be minted through the app's login route ({}), nor with what its operator has",
+                boot.login_paths.join(", ")
+            ),
+        };
+        Err(Box::new(Outcome::Skipped { reason }))
     }
 
     fn with_credential(&self, attempt: &Attempt, credential: Option<&SessionCred>) -> Attempt {
         // A forged token is the whole proof: the app's own session never rides along with it.
-        if matches!(attempt.signal, Signal::ForgedTokenAccepted { .. }) {
+        if matches!(attempt.signal, Signal::ForgedTokenAccepted(_)) {
             return attempt.clone();
         }
         match credential {
-            Some(SessionCred::Bearer { cookie, token }) => {
-                payload::with_session(attempt, cookie, token)
-            }
+            Some(SessionCred::Bearer {
+                cookies,
+                token,
+                headers,
+            }) => payload::with_session(attempt, cookies, token, headers),
             Some(SessionCred::Cookie { pair }) => payload::with_cookie(attempt, pair),
+            Some(SessionCred::Value { headers, query }) => {
+                ways_in::with_value(attempt, headers, query.as_ref())
+            }
             None => attempt.clone(),
         }
     }
@@ -4496,16 +5553,9 @@ impl Session {
             Ok(credential) => credential,
             Err(outcome) => return *outcome,
         };
-        let with_cred = |attempt: &Attempt, credential: Option<&SessionCred>| match credential {
-            Some(SessionCred::Bearer { cookie, token }) => {
-                payload::with_session(attempt, cookie, token)
-            }
-            Some(SessionCred::Cookie { pair }) => payload::with_cookie(attempt, pair),
-            None => attempt.clone(),
-        };
         let tried = write_attempts.len();
         for write_attempt in &write_attempts {
-            let decorated_write = with_cred(write_attempt, cred.as_ref());
+            let decorated_write = self.with_credential(write_attempt, cred.as_ref());
             let mut read_credential = cred.clone();
             for plant in std::iter::once(decorated_write.clone())
                 .chain(payload::urlencoded_twin(&decorated_write))
@@ -4521,7 +5571,7 @@ impl Session {
                     read_credential = Some(SessionCred::Cookie { pair });
                 }
             }
-            let read_attempt = with_cred(
+            let read_attempt = self.with_credential(
                 &Attempt {
                     verb: read_verb,
                     target: read_target.clone(),
@@ -4566,6 +5616,9 @@ impl Session {
     /// browser would do. Runs in the local browser runtime; Docker reflected-XSS is skipped with a
     /// reason.
     pub fn exercise_reflected_xss(&mut self, probe: &super::plan::ReflectedXss) -> Outcome {
+        if let Some(outcome) = self.route_is_nowhere() {
+            return outcome;
+        }
         self.nonce += 1;
         self.proof_sink_hit.set(false);
         self.unbound_effect.set(false);
@@ -4573,7 +5626,10 @@ impl Session {
         // container on the Docker app's private network.
         let (executable, origin) = match &self.runtime {
             Runtime::Local { .. } => match local_browser_executable() {
-                Some(executable) => (Some(executable), format!("http://127.0.0.1:{}", self.port)),
+                Some(executable) => (
+                    Some(executable),
+                    format!("http://127.0.0.1:{}", self.port_of_route()),
+                ),
                 None => {
                     return Outcome::Skipped {
                         reason:
@@ -4589,8 +5645,7 @@ impl Session {
                         reason: format!("the reflected-XSS browser could not start: {error}"),
                     };
                 }
-                let scheme = if self.tls { "https" } else { "http" };
-                (None, format!("{scheme}://{}:{}", self.app, self.port))
+                (None, self.origin_for_a_browser())
             }
         };
         let attempts = super::reflected::reflected_xss_attempts(probe, self.nonce);
@@ -4631,8 +5686,10 @@ impl Session {
                 signal: Signal::InResponse,
             };
             // The payload must come back exactly as sent: escaping any of its markup or quote
-            // characters is what keeps it from executing.
-            if let Ok(output) = self.drive(&http)
+            // characters is what keeps it from executing. What the page's own code writes, no
+            // response shows.
+            if probe.in_browser.is_none()
+                && let Ok(output) = self.drive(&http)
                 && !String::from_utf8_lossy(&output.stdout).contains(&attempt.payload)
             {
                 continue;
@@ -4711,13 +5768,23 @@ impl Session {
                         target,
                         headers: Vec::new(),
                         body: attempt.body.as_ref().map(|body| body.text.clone()),
-                        evidence: format!(
-                            "a headless browser rendered the application's HTTP response{signed_in} \
+                        evidence: if probe.in_browser.is_some() {
+                            format!(
+                                "a headless browser opened the application's own page at this \
+                                 address, and its code put the payload `{}` into the document as \
+                                 it is (context: {}): the script computed and wrote `{}` into the \
+                                 page, which a page that cleans the value never does",
+                                attempt.payload, attempt.context, attempt.exec_token
+                            )
+                        } else {
+                            format!(
+                                "a headless browser rendered the application's HTTP response{signed_in} \
                              and executed the reflected payload `{}` (context: {}){delivery}: the \
                              script computed and wrote `{}` into the page, which a correctly escaped \
                              reflection never does",
-                            attempt.payload, attempt.context, attempt.exec_token
-                        ),
+                                attempt.payload, attempt.context, attempt.exec_token
+                            )
+                        },
                         response: reflected_dom_excerpt(&dom, &attempt.exec_token),
                         stdout: None,
                         stderr: None,
@@ -4743,6 +5810,7 @@ impl Session {
             .auth
             .as_ref()
             .and_then(|boot| self.obtain_session(boot))
+            .map(|(session, _)| session.sent_for(jss_core::VulnClass::Xss))
         else {
             return Vec::new();
         };
@@ -4794,13 +5862,48 @@ impl Session {
     /// content type). The socket and MCP drivers synthesize a status from the call's outcome, so
     /// every oracle, differential and fix control built on a status or a body works over any of them.
     fn drive(&self, attempt: &Attempt) -> Result<Output, String> {
+        let on_a_record = self.on_living_records(attempt);
+        let attempt = on_a_record.as_ref().unwrap_or(attempt);
+        // Asked before the CSRF token's cookies are added: anybody gets those, without an account.
+        let signed = signed(attempt) || self.carries_a_value(attempt);
+        let of_the_page = self.with_page_headers(attempt);
+        let attempt = of_the_page.as_ref().unwrap_or(attempt);
+        let with_token = self.with_form_token(attempt);
+        let attempt = with_token.as_ref().unwrap_or(attempt);
         // Refused before any container exec, so the rest of a spent candidate's matrix drains at
         // once, and not counted as a transport failure: nothing went wrong on the wire.
         if super::probe_budget_refuses() {
             return Err("the candidate's probing time budget is spent".to_owned());
         }
-        let marker_before = self.begin_sink_observation();
-        let result = (|| {
+        if self.wall.borrow().stands() {
+            return Err("the app refused every request of the list with the same words".to_owned());
+        }
+        if self.stays_shut() {
+            return Err("the app asks for a sign-in that this run has no way to".to_owned());
+        }
+        // Sign-up and sign-in are no requests of the finding: nobody asks whether they hit its sink.
+        let observed = self.sink_binding.is_some() && !super::reach::is_aside();
+        let http = !matches!(attempt.verb, "MCP" | "SOCKET");
+        let marker_before = match &self.sink_binding {
+            Some(binding) if observed && http => {
+                self.last_sink_hit.set(false);
+                self.binding_marker_count(binding)
+            }
+            _ if observed => self.begin_sink_observation(),
+            _ => {
+                self.last_sink_hit.set(false);
+                0
+            }
+        };
+        // A list of payloads can be more than a hundred requests long. When none of the first came to the sink,
+        // the wait for it is the largest part of what the others take.
+        let (without_a_hit, usual_answer) = self.without_a_hit.get();
+        let looks = if without_a_hit < MANY_WITHOUT_A_HIT {
+            LOOKS
+        } else {
+            FEW_LOOKS
+        };
+        let send = || {
             if let Some(left) = self.attempt_budget.get() {
                 if left == 0 {
                     return Err("the request budget for this candidate is spent".to_owned());
@@ -4842,9 +5945,19 @@ impl Session {
                     // A browser adds no forwarding headers: its request reaches the app directly.
                     let forward = !self.omit_forwarding.get()
                         && matches!(vantage, Vantage::Local | Vantage::Remote);
-                    let spec = request_spec(attempt, self.port, forward, self.tls);
-                    let spec = with_vantage(&spec, vantage, self.port);
-                    let output = self.exec(&self.app, &["node", "/jss-driver.js", &spec])?;
+                    let port = self.port_of_route();
+                    let spec = request_spec(attempt, port, forward, self.tls);
+                    let spec = with_vantage(&spec, vantage, port);
+                    // One command for the request and for what it hit: each further call into the
+                    // container costs more time than the request itself.
+                    let output = if observed {
+                        let request = observed_request(looks);
+                        let binding = self.sink_binding.as_ref();
+                        let token = binding.map_or("", |binding| binding.token.as_str());
+                        self.exec(&self.app, &["sh", "-c", &request, "sh", &spec, token])?
+                    } else {
+                        self.exec(&self.app, &["node", "/jss-driver.js", &spec])?
+                    };
                     if vantage == Vantage::CrossOrigin
                         && !grants_origin(
                             &String::from_utf8_lossy(&output.stderr),
@@ -4856,19 +5969,79 @@ impl Session {
                     Ok(output)
                 }
             }
-        })();
-        self.finish_sink_observation(marker_before);
+        };
+        let result = match send() {
+            Ok(output) if self.met_nobody(&output) => {
+                self.await_the_end();
+                self.stand_up();
+                send()
+            }
+            sent => sent,
+        };
+        match &result {
+            Ok(output) if observed && http => {
+                let written = String::from_utf8_lossy(&output.stderr);
+                self.judge_sink_observation(marker_before, &written);
+                let status = parse_driver_meta(&written).0;
+                let answer = Some((status, output.stdout.len()));
+                // Another answer than before: the app may have come further with this one.
+                if looks < LOOKS && !self.last_sink_hit.get() && answer != usual_answer {
+                    self.finish_sink_observation(marker_before);
+                }
+                let without_a_hit = if self.last_sink_hit.get() {
+                    0
+                } else {
+                    without_a_hit.saturating_add(1)
+                };
+                self.without_a_hit.set((without_a_hit, answer));
+                self.await_late_job(marker_before, status);
+            }
+            _ if observed => self.finish_sink_observation(marker_before),
+            _ => {}
+        }
         match &result {
             Ok(output) => {
                 self.driver_successes
                     .set(self.driver_successes.get().saturating_add(1));
                 super::emit_verify_progress("request_activity", None, None);
-                let (status, _) = parse_driver_meta(&String::from_utf8_lossy(&output.stderr));
+                let meta = String::from_utf8_lossy(&output.stderr);
+                let (status, _) = parse_driver_meta(&meta);
+                let step = super::reach::step_of(
+                    status,
+                    runtime::driver_header(&meta, "location").as_deref(),
+                    &String::from_utf8_lossy(&output.stdout),
+                    oracles::authentication_endpoint(&attempt.target),
+                );
+                if observed {
+                    self.wall.borrow_mut().answered(
+                        attempt,
+                        status,
+                        &String::from_utf8_lossy(&output.stdout),
+                        self.last_sink_hit.get(),
+                    );
+                }
+                let hit = self.last_sink_hit.get();
+                super::reach::sent(step, status, signed, hit);
+                super::reach::heard(
+                    format!("{} {}", attempt.verb, attempt.target),
+                    attempt.body.as_deref(),
+                    step,
+                    status,
+                    &String::from_utf8_lossy(&output.stdout),
+                    hit,
+                );
+                self.note_route(if hit {
+                    super::reach::Step::Reached
+                } else {
+                    step
+                });
+                self.note_answer(step, status, hit, &output.stdout);
                 if status.is_some_and(|status| (200..400).contains(&status)) {
                     super::emit_verify_progress("positive_evidence", None, Some("route_reachable"));
                 }
             }
             Err(error) => {
+                super::reach::sent(super::reach::Step::NoAnswer, None, signed, false);
                 let mut errors = self.driver_errors.borrow_mut();
                 if errors.len() < 5 {
                     errors.push(format!(
@@ -4903,39 +6076,41 @@ impl Session {
         let Some(binding) = &self.sink_binding else {
             return;
         };
-        for wait in 0..6 {
-            let file_hit = self
-                .exec(
-                    &self.app,
-                    &[
-                        "sh",
-                        "-c",
-                        &format!(
-                            "test -f {} && cat {} || true",
-                            super::sink_binding::HIT_FILE,
-                            super::sink_binding::HIT_FILE
-                        ),
-                    ],
-                )
-                .ok()
-                .is_some_and(|output| {
-                    String::from_utf8_lossy(&output.stdout)
-                        .lines()
-                        .any(|line| line.trim() == binding.token)
-                });
-            let callback_hit = self.binding_marker_count(binding) > marker_before;
-            if file_hit || callback_hit {
-                self.last_sink_hit.set(true);
-                super::emit_verify_progress("positive_evidence", None, Some("sink_hit"));
-                return;
-            }
-            if wait < 5 {
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
+        let wait = await_sink_hit(LOOKS, "$1");
+        let written = self
+            .exec(&self.app, &["sh", "-c", &wait, "sh", &binding.token])
+            .map(|output| String::from_utf8_lossy(&output.stderr).into_owned())
+            .unwrap_or_default();
+        self.judge_sink_observation(marker_before, &written);
+    }
+
+    /// Whether the request that just ran hit the marker: in the file that [`await_sink_hit`] read,
+    /// or through the callback of code that runs where it cannot write that file.
+    fn judge_sink_observation(&self, marker_before: usize, written: &str) {
+        let Some(binding) = &self.sink_binding else {
+            return;
+        };
+        let file_hit = written.lines().any(|line| {
+            line.trim()
+                .strip_prefix(SINK_HIT_TAG)
+                .is_some_and(|token| token == binding.token)
+        });
+        if binding.look.is_some() {
+            *self.last_look.borrow_mut() =
+                super::arrives::calls(written, SINK_HIT_TAG, &binding.token);
+        }
+        if file_hit || self.binding_marker_count(binding) > marker_before {
+            self.last_sink_hit.set(true);
+            super::emit_verify_progress("positive_evidence", None, Some("sink_hit"));
         }
     }
 
     fn binding_marker_count(&self, binding: &super::sink_binding::Binding) -> usize {
+        if matches!(self.runtime, Runtime::Docker)
+            && let Some(count) = helper::count_at_the_marker(&self.app, &binding.token)
+        {
+            return count;
+        }
         let logs = match &self.runtime {
             Runtime::Docker => Command::new("docker")
                 .args(["logs", &self.marker])
@@ -5025,7 +6200,10 @@ impl Session {
         })
         .to_string();
         let output = self.exec(&self.app, &["node", "/jss-mcp-driver.js", &spec])?;
-        let command = mcp::parse_bridge(&String::from_utf8_lossy(&output.stdout))?;
+        let report = String::from_utf8_lossy(&output.stdout).into_owned();
+        let command = mcp::parse_bridge(&report).inspect_err(|_| {
+            self.bridge_report.replace(report);
+        })?;
         *self.mcp_stdio.borrow_mut() = Some(command);
         Ok(())
     }
@@ -5065,7 +6243,12 @@ impl Session {
         };
         let (mut tried, mut tested) = (0usize, false);
         let mut why: Option<String> = None;
-        for candidate in candidates {
+        for (turn, candidate) in candidates.into_iter().enumerate() {
+            // The app may have written over the marker files in a tool that was tried before.
+            if turn > 0 && probe.class == jss_core::VulnClass::PathTraversal {
+                let _ = self.exec(&self.app, &["sh", "-c", &marker_files(&self.canary)]);
+            }
+            let candidate = self.completed_call(&candidate, &discovery.tools);
             self.attempt_budget.set(Some(mcp::ATTEMPTS_PER_CANDIDATE));
             *self.mcp_calls.borrow_mut() = McpCalls::default();
             let outcome = self.exercise_generic(&candidate, None);
@@ -5108,7 +6291,16 @@ impl Session {
     /// The command that reproduces `attempt` in a report: plain `curl` for an HTTP request, and for
     /// a socket.io event or an MCP call the client that speaks its protocol.
     fn poc_command(&self, attempt: &Attempt) -> String {
-        reproduction_command(attempt, self.mcp_endpoint.borrow().as_ref(), self.port)
+        let port = self.port_of_route();
+        let sent = self.with_page_headers(attempt);
+        let attempt = sent.as_ref().unwrap_or(attempt);
+        reproduction_command(attempt, self.mcp_endpoint.borrow().as_ref(), port)
+    }
+
+    /// The same with the marker as it was sent, for a transcript of the very request.
+    fn literal_command(&self, attempt: &Attempt) -> String {
+        let sent = self.with_page_headers(attempt);
+        literal_reproduction_command(sent.as_ref().unwrap_or(attempt), self.port_of_route())
     }
 
     /// How long a socket.io emit waits for its ack. An event the handler never acks gives nothing to
@@ -5182,23 +6374,14 @@ impl Session {
         let control = match attempt.signal.expected_response_text() {
             Some(expected) => {
                 let key = match &xxe_twin {
-                    Some(twin) => format!("{expected}\u{0}{:?}", twin.headers),
+                    Some(twin) => format!("{expected}\u{0}{:?}{:?}", twin.headers, twin.body),
                     None => expected.to_owned(),
                 };
                 if !cached.contains_key(&key) {
-                    let mut control = xxe_twin
+                    let control = xxe_twin
                         .clone()
                         .unwrap_or_else(|| payload::response_control(probe));
-                    for (name, value) in &attempt.headers {
-                        if super::credential_header(name)
-                            && control
-                                .headers
-                                .iter()
-                                .all(|(existing, _)| !existing.eq_ignore_ascii_case(name))
-                        {
-                            control.headers.push((name.clone(), value.clone()));
-                        }
-                    }
+                    let control = self.through_the_same_gate(attempt, control);
                     let response = self.fetch_negative_control(&control)?;
                     cached.insert(key.clone(), (control, response));
                 }
@@ -5240,7 +6423,7 @@ impl Session {
         // Refused before the marker read and file cleanup below, not only in `drive`: those are
         // container calls too, and a spent SSRF matrix of hundreds of payloads paying one each
         // outlasted the watchdog's margin.
-        if super::probe_budget_refuses() {
+        if super::probe_budget_refuses() || self.wall.borrow().stands() || self.stays_shut() {
             return None;
         }
         // A write that completed a model's required fields is sent again with fresh values: a
@@ -5258,6 +6441,9 @@ impl Session {
             }
             _ => attempt,
         };
+        // A proof shows the request as it was sent.
+        let on_a_record = self.on_living_records(attempt);
+        let attempt = on_a_record.as_ref().unwrap_or(attempt);
         // Effect oracles are stateful. A fix replay must prove that *this* request produced a new
         // effect, not reuse the file/marker record left by the original exploit.
         let marker_before = attempt
@@ -5294,8 +6480,7 @@ impl Session {
                 payload::reproduced(attempt, &self.canary, &body, exists, false)
             }
             Signal::ServiceReached(token) => {
-                let marker_after = self.tail_logs(&self.marker);
-                let local_reached = marker_hit_count(&marker_after, token) > marker_before;
+                let local_reached = self.asked_for(token, marker_before);
                 if local_reached {
                     // The isolated marker hit is the exploitation proof. Mirroring that hit to
                     // the public callback only records metadata; a transient callback/API failure
@@ -5330,12 +6515,18 @@ impl Session {
                 self.persisted_fields(attempt, unknown, &body)
             }
             Signal::ServedUpload { name, marker } => {
-                self.served_upload(attempt, name, marker, &body)
+                let (status, _) = parse_driver_meta(&String::from_utf8_lossy(&output.stderr));
+                let hit = self.sink_binding.as_ref().map(|_| self.last_sink_hit.get());
+                let worth = self
+                    .wall
+                    .borrow_mut()
+                    .worth_a_search(attempt, status, &body, hit);
+                worth && self.served_upload(attempt, name, marker, &body)
             }
-            Signal::ForgedTokenAccepted { wrong } => {
+            Signal::ForgedTokenAccepted(token) => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
                 let (status, _) = parse_driver_meta(&stderr);
-                self.forged_token_accepted(attempt, wrong, status)
+                self.forged_token_accepted(attempt, token, status, &body)
             }
             Signal::InheritedMember { absent } => {
                 let stderr = String::from_utf8_lossy(&output.stderr);
@@ -5350,11 +6541,7 @@ impl Session {
                 }
             }
             Signal::CommandOutputReached(token) => {
-                let marker_after = self.tail_logs(&self.marker);
-                let fresh_hit = marker_hit_count(&marker_after, token) > marker_before;
-                captured_command_output = fresh_hit
-                    .then(|| captured_id_output(&marker_after, token))
-                    .flatten();
+                captured_command_output = self.command_output(token, marker_before);
                 if captured_command_output.is_some() {
                     self.relay_public_callback(token);
                 }
@@ -5389,7 +6576,7 @@ impl Session {
                 Signal::InheritedMember { .. } => "inherited-member-differential",
                 Signal::PersistedFields { .. } => "persisted-privileged-fields",
                 Signal::ServedUpload { .. } => "upload-served-as-page",
-                Signal::ForgedTokenAccepted { .. } => "forged-token-accepted",
+                Signal::ForgedTokenAccepted(_) => "forged-token-accepted",
             };
             eprintln!(
                 "[verify] {} {} request-body={:?} -> status {:?} stderr[{}] body[{}] signal={} matched={} canary-exists={}",
@@ -5407,7 +6594,7 @@ impl Session {
         reproduced.then(|| {
             *self.last_verified_attempt.borrow_mut() = Some(attempt.clone());
             let display = normalized_callback_attempt(attempt, self.canary.callback_host());
-            let mut exploit_command = self.poc_command(&display);
+            let mut exploit_command = self.patient(self.poc_command(&display));
             if matches!(&attempt.signal, Signal::InResponse)
                 && !body.contains(&self.canary.token)
                 && payload::response_contains_canary(&body, &self.canary.token)
@@ -5429,16 +6616,17 @@ impl Session {
                 .probe_setup
                 .borrow()
                 .iter()
-                .map(|setup| literal_reproduction_command(setup, self.port))
-                .chain(std::iter::once(literal_reproduction_command(
-                    attempt, self.port,
-                )))
+                .map(|setup| self.literal_command(setup))
+                .chain(std::iter::once(self.patient(self.literal_command(attempt))))
                 .collect::<Vec<_>>()
                 .join(" && ");
             let transcript = self.exact_http_transcript(attempt, &executed_command);
-            let stdout = transcript
-                .as_ref()
-                .map(|output| String::from_utf8_lossy(&output.stdout).into_owned());
+            let kind = driver_content_type(&String::from_utf8_lossy(&output.stderr));
+            let stdout = transcript.as_ref().map(|output| {
+                let text = String::from_utf8_lossy(&output.stdout);
+                self.shown(&text, kind.as_deref())
+                    .unwrap_or_else(|| text.into_owned())
+            });
             Reproduction {
                 command,
                 method: display.verb.to_owned(),
@@ -5453,7 +6641,7 @@ impl Session {
                     (
                         Signal::PersistedFields { .. }
                         | Signal::ServedUpload { .. }
-                        | Signal::ForgedTokenAccepted { .. },
+                        | Signal::ForgedTokenAccepted(_),
                         _,
                     )
                         if self.persisted_evidence.borrow().is_some() =>
@@ -5471,7 +6659,9 @@ impl Session {
                         captured_command_output.as_deref(),
                     ),
                 },
-                response: body.trim().to_owned(),
+                response: self
+                    .shown(&body, kind.as_deref())
+                    .unwrap_or_else(|| body.trim().to_owned()),
                 stdout,
                 stderr: transcript
                     .as_ref()
@@ -5641,24 +6831,35 @@ impl Session {
         false
     }
 
-    /// A forged-token proof, after the forged token got `status`: that answer must not refuse it
-    /// (401 or 403), while the same request without the token and with `wrong` (signed with
-    /// another secret) both get a refusal.
-    fn forged_token_accepted(&self, attempt: &Attempt, wrong: &str, status: Option<u16>) -> bool {
+    /// A forged-token proof, after `forged` got `status` and `body`. Either that answer does not
+    /// refuse it (401 or 403) while the same request without the token and with the wrongly signed one
+    /// are refused; or the route answers everybody, and only the answer to the forged token names the
+    /// user that the run made up in it. The wrongly signed one names that user too, so a route that
+    /// only reads its tokens shows it both times.
+    fn forged_token_accepted(
+        &self,
+        attempt: &Attempt,
+        forged: &super::forging::Token,
+        status: Option<u16>,
+        body: &str,
+    ) -> bool {
         *self.persisted_evidence.borrow_mut() = None;
-        let refused = |code: Option<u16>| matches!(code, Some(401 | 403));
-        let Some(status) = status.filter(|code| !refused(Some(*code)) && *code < 500) else {
+        let refused = |code: u16| matches!(code, 401 | 403);
+        let Some(status) = status.filter(|code| !refused(*code) && *code < 500) else {
             return false;
         };
-        let carrying = |header: &(String, String)| {
-            header.0.eq_ignore_ascii_case("authorization")
-                || header.0.eq_ignore_ascii_case("cookie")
-        };
+        let names_the_user = |body: &str| !forged.user.is_empty() && body.contains(&forged.user);
+        // The controls hit the sink as well: what counts is whether the forged token did.
+        if self.sink_binding.is_some() && !self.last_sink_hit.get() {
+            self.finish_sink_observation(usize::MAX);
+        }
+        let hit = self.last_sink_hit.get();
+        let carries = |header: &&(String, String)| header.1.contains(&forged.token);
         let anonymous = Attempt {
             headers: attempt
                 .headers
                 .iter()
-                .filter(|header| !carrying(header))
+                .filter(|header| !carries(header))
                 .cloned()
                 .collect(),
             ..attempt.clone()
@@ -5667,14 +6868,7 @@ impl Session {
             headers: attempt
                 .headers
                 .iter()
-                .map(|(name, value)| {
-                    if carrying(&(name.clone(), value.clone())) {
-                        let token_start = value.rfind([' ', '=']).map_or(0, |i| i + 1);
-                        (name.clone(), format!("{}{wrong}", &value[..token_start]))
-                    } else {
-                        (name.clone(), value.clone())
-                    }
-                })
+                .map(|(name, value)| (name.clone(), value.replace(&forged.token, &forged.wrong)))
                 .collect(),
             ..attempt.clone()
         };
@@ -5684,26 +6878,30 @@ impl Session {
                 return false;
             };
             let (code, _) = parse_driver_meta(&String::from_utf8_lossy(&output.stderr));
-            if !refused(code) {
+            let Some(code) = code else {
                 return false;
-            }
-            controls.push(code.unwrap_or_default());
+            };
+            let shown = names_the_user(&String::from_utf8_lossy(&output.stdout));
+            controls.push((code, shown));
         }
-        let unsigned = attempt
-            .headers
-            .iter()
-            .any(|(name, value)| carrying(&(name.clone(), value.clone())) && value.ends_with('.'));
-        let how = if unsigned {
-            "unsigned (`alg: none`), which the check accepts"
-        } else {
-            "signed with the secret written in the code"
-        };
-        let [anonymous_status, mismatched_status] = controls.as_slice() else {
+        self.last_sink_hit.set(hit);
+        let how = forged.how;
+        let [(anonymous, _), (mismatched, _)] = controls.as_slice() else {
             return false;
         };
-        *self.persisted_evidence.borrow_mut() = Some(format!(
-            "a token the run forged for its own user, {how}, got past the route's check with status {status}, while the same request without a token got {anonymous_status} and with a token signed by another secret got {mismatched_status}: anyone who reads the code signs in as any user"
-        ));
+        let evidence = if controls.iter().all(|(code, _)| refused(*code)) {
+            format!(
+                "a token the run forged for its own user, {how}, got past the route's check with status {status}, while the same request without a token got {anonymous} and with a wrongly signed token got {mismatched}: anyone who reads the code signs in as any user"
+            )
+        } else if names_the_user(body) && !controls.iter().any(|(_, shown)| *shown) {
+            format!(
+                "a token the run forged, {how}, made the application answer as the user `{}` that the run made up in it, while the same request without a token and the one with the same token signed wrongly did not name that user: anyone who reads the code signs in as any user",
+                forged.user
+            )
+        } else {
+            return false;
+        };
+        *self.persisted_evidence.borrow_mut() = Some(evidence);
         true
     }
 
@@ -5801,6 +6999,20 @@ impl Session {
         repeat.is_some()
     }
 
+    /// The output of `id` that the command behind `token` has sent to the marker since it had
+    /// `before` calls. A handler that does not wait for its command has answered by then. The few
+    /// attacks that fit the place of the value wait for the command where the call in question ran;
+    /// in a long list there is no time for that.
+    fn command_output(&self, token: &str, before: usize) -> Option<String> {
+        let patient = self.command_quote.borrow().is_some() && self.last_sink_hit.get();
+        awaited(if patient { LATE_CALL } else { Duration::ZERO }, || {
+            let logs = self.tail_logs(&self.marker);
+            (marker_hit_count(&logs, token) > before)
+                .then(|| captured_id_output(&logs, token))
+                .flatten()
+        })
+    }
+
     fn exact_http_transcript(&self, attempt: &Attempt, command: &str) -> Option<Output> {
         if matches!(attempt.verb, "SOCKET" | "MCP")
             || !matches!(
@@ -5825,18 +7037,15 @@ impl Session {
         let sink_marker_before = self.begin_sink_observation();
         let output = self.exec(&self.app, &["sh", "-c", command]).ok()?;
         self.finish_sink_observation(sink_marker_before);
+        self.await_late_job(sink_marker_before, None);
         if !output.status.success() {
             return None;
         }
         let body = String::from_utf8_lossy(&output.stdout);
         let service_reached = match &attempt.signal {
-            Signal::ServiceReached(token) => {
-                marker_hit_count(&self.tail_logs(&self.marker), token) > service_marker_before
-            }
+            Signal::ServiceReached(token) => self.asked_for(token, service_marker_before),
             Signal::CommandOutputReached(token) => {
-                let logs = self.tail_logs(&self.marker);
-                marker_hit_count(&logs, token) > service_marker_before
-                    && captured_id_output(&logs, token).is_some()
+                self.command_output(token, service_marker_before).is_some()
             }
             _ => false,
         };
@@ -6012,11 +7221,19 @@ pub(super) fn original_file_content(
 /// expensive application image reusable while preserving a fresh, valid-JSON canary for every
 /// finding.
 fn canary_staging_command(canary: &Canary) -> String {
-    let marker_files = canary.planted_files().join(" ");
     format!(
-        "for f in {marker_files}; do printf '\"CANARY %s\"' '{}' > \"$f\"; done && cp /jss-canary-img-fixture {} && ",
-        canary.token,
+        "{} && cp /jss-canary-img-fixture {} && ",
+        marker_files(canary),
         canary.planted_image_file()
+    )
+}
+
+/// The command that writes the marker files.
+fn marker_files(canary: &Canary) -> String {
+    format!(
+        "for f in {}; do printf '\"CANARY %s\"' '{}' > \"$f\"; done",
+        canary.planted_files().join(" "),
+        canary.token
     )
 }
 
@@ -6089,6 +7306,18 @@ fn marker_hit_count(logs: &str, token: &str) -> usize {
         })
         .filter(|hit| hit.path.contains(token))
         .count()
+}
+
+/// What `read` finds, asked again for as long as `patience` lasts.
+fn awaited<T>(patience: Duration, mut read: impl FnMut() -> Option<T>) -> Option<T> {
+    let start = std::time::Instant::now();
+    loop {
+        let found = read();
+        if found.is_some() || start.elapsed() >= patience {
+            return found;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// Returns the real stdout transported by a blind command-injection probe. The payload places the
@@ -6212,6 +7441,51 @@ fn upload_paths_in(response: &str, name: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// Begins the line on stderr with what the marker in front of the sink wrote.
+const SINK_HIT_TAG: &str = "__JSS_SINK__";
+
+/// How often the marker's file is looked at after a request, a fortieth of a second apart: a handler can
+/// answer before it reaches the sink.
+const LOOKS: u32 = 10;
+/// The same once many requests in a row left nothing there.
+const FEW_LOOKS: u32 = 2;
+const MANY_WITHOUT_A_HIT: u32 = 10;
+
+/// The status of an answer and its length.
+type Answered = (Option<u16>, usize);
+
+/// Waits until the marker's file holds the token in `argument`, and prints what is in there: an app has the
+/// markers of other findings too, and one of those may be passed long before. The file is
+/// [`super::sink_binding::HIT_FILE`]. The app can write to it as well: only its beginning is read, or a file
+/// of empty lines would come back many times its size, into the memory of this process.
+fn await_sink_hit(looks: u32, argument: &str) -> String {
+    let turns: Vec<String> = (1..=looks).map(|turn| turn.to_string()).collect();
+    format!(
+        "for n in {}; do \
+         if grep -qF -- \"{argument}\" {file} 2>/dev/null; then break; fi; sleep 0.025; done; \
+         if [ -s {file} ]; then head -c 65536 {file} | sed 's/^/{SINK_HIT_TAG}/' >&2; fi",
+        turns.join(" "),
+        file = super::sink_binding::HIT_FILE
+    )
+}
+
+/// Sends the request whose spec is the first argument and says whether it hit the marker whose token is the
+/// second one.
+fn observed_request(looks: u32) -> String {
+    format!(
+        "rm -f {}; node /jss-driver.js \"$1\"; status=$?; {}; exit $status",
+        super::sink_binding::HIT_FILE,
+        await_sink_hit(looks, "$2")
+    )
+}
+
+/// Whether a request carries a session.
+fn signed(attempt: &Attempt) -> bool {
+    attempt.headers.iter().any(|(name, _)| {
+        name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("authorization")
+    })
 }
 
 /// The fields a validation error names as missing: Sequelize (`User.name cannot be null`),
@@ -6550,7 +7824,7 @@ fn observed_evidence(
         Signal::CrossOriginCredentialed(origin) => format!(
             "the application answered a request from the per-run origin `{origin}` with `Access-Control-Allow-Origin: {origin}` and `Access-Control-Allow-Credentials: true`: a page on that site reads this response with the user's cookies"
         ),
-        Signal::ForgedTokenAccepted { .. } => "a token the run forged with the secret written in the code got past the route's check, while the same request without a token and with a token signed by another secret were refused".to_owned(),
+        Signal::ForgedTokenAccepted(_) => "a token the run forged with the secret written in the code got past the route's check, while the same request without a token and with a wrongly signed one were refused".to_owned(),
         Signal::ServedUpload { name, .. } => format!(
             "the upload `{name}`, a page the request chose, came back from the application's own origin as a document a browser renders: script in it runs with the origin's cookies and storage"
         ),
@@ -6706,7 +7980,10 @@ fn raw_curl_command_with_marker(attempt: &Attempt, port: u16, normalize_marker: 
         (attempt.target.clone(), attempt.body.clone())
     };
     if attempt.verb == "SOCKET" {
-        return socket_command(&target, body.as_deref(), port);
+        return match plain_socket_paths(attempt).first() {
+            Some(path) => websocket_command(path, body.as_deref(), port),
+            None => socket_command(&target, body.as_deref(), port),
+        };
     }
     let mut parts = vec![
         "TARGET_HOST=\"${TARGET_HOST:-127.0.0.1}\";".to_owned(),
@@ -6884,8 +8161,10 @@ fn curl_multipart(headers: &[(String, String)], body: &str) -> Option<CurlMultip
         if !safe_mime_parameter(&name) {
             return None;
         }
-        if disposition_parameter(disposition, "filename").is_some() {
-            has_file = true;
+        if let Some(file) = disposition_parameter(disposition, "filename") {
+            // A file that holds the attack is written into the command, a filler comes from the disk.
+            let filler = file == "jsspector-upload.bin";
+            has_file |= filler;
             let content_type = head
                 .lines()
                 .find_map(|line| {
@@ -6895,10 +8174,16 @@ fn curl_multipart(headers: &[(String, String)], body: &str) -> Option<CurlMultip
                     })
                 })
                 .unwrap_or("application/octet-stream");
+            let holds = if filler {
+                "@/tmp/jsspector-upload.bin".to_owned()
+            } else {
+                let text = contents.replace('\\', "\\\\").replace('"', "\\\"");
+                format!("\"{text}\"")
+            };
             args.push(format!(
                 "--form {}",
                 shell_quote(&format!(
-                    "{name}=@/tmp/jsspector-upload.bin;filename=jsspector-upload.bin;type={content_type}"
+                    "{name}={holds};filename={file};type={content_type}"
                 ))
             ));
         } else {
@@ -7017,25 +8302,31 @@ impl Session {
         }
         match &self.runtime {
             Runtime::Docker => {
-                remove_container(&self.app);
-                remove_container(&self.marker);
-                if let Some(browser) = &self.xss_browser {
-                    remove_container(browser);
-                }
-                if let Some(db) = &self.db {
-                    remove_container(db);
-                }
-                if let Some(redis) = &self.redis {
-                    remove_container(redis);
-                }
-                for (container, _) in &self.sql {
-                    remove_container(container);
-                }
-                if let Some(network) = &self.benign_network {
-                    let _ = docker(&["network", "rm", &network.name]);
-                }
-                let _ = docker(&["network", "rm", &self.network]);
-                let _ = docker(&["rmi", "-f", &self.tag]);
+                let own = [
+                    Some(&self.app),
+                    Some(&self.marker),
+                    self.xss_browser.as_ref(),
+                ];
+                let services = [self.db.as_ref(), self.redis.as_ref()];
+                let containers = own.into_iter().chain(services).flatten();
+                let containers = containers.chain(self.sql.iter().map(|(container, _)| container));
+                let containers: Vec<&str> = containers.map(String::as_str).collect();
+                remove_containers(&containers);
+                let networks = self
+                    .benign_network
+                    .iter()
+                    .map(|network| network.name.as_str());
+                let mut remove = vec!["network", "rm", self.network.as_str()];
+                remove.extend(networks);
+                let _ = docker(&remove);
+                let clean = self.clean_image.as_ref();
+                let clean = clean.and_then(|image| image.built.get());
+                let changed = format!("{}{}", self.tag, runtime::OF_A_CHANGE);
+                let changed = self.built_by_image.then_some(&changed);
+                let images = std::iter::once(&self.tag).chain(clean.into_iter().flatten());
+                let mut remove = vec!["rmi", "-f"];
+                remove.extend(images.chain(changed).map(String::as_str));
+                let _ = docker(&remove);
             }
             Runtime::Local {
                 log,
@@ -7055,6 +8346,7 @@ impl Session {
                 }
                 let _ = std::fs::remove_file(log);
                 let _ = std::fs::remove_file(marker_log);
+                routes::remove_tables();
                 for path in created_files {
                     let _ = std::fs::remove_file(path);
                 }

@@ -101,13 +101,7 @@ fn rule(class: jss_core::VulnClass) -> Value {
 
 fn result(f: &Finding, baseline: bool, verification: Option<&str>) -> Value {
     let sink_file = f.sink.file.as_deref().unwrap_or(&f.file);
-    let mut message = format!(
-        "Data from `{}` ({}) {}: `{}`.",
-        f.source.expr,
-        f.source.kind,
-        rules::describe(f.class),
-        f.sink.api
-    );
+    let mut message = format!("{}: `{}`.", rules::flow_summary(f), f.sink.api);
     if let Some(entry) = &f.entry {
         message.push_str(&format!(" Reached from {entry}"));
     } else {
@@ -262,6 +256,7 @@ mod tests {
                 expr: "req.query.id".to_owned(),
                 line: 4,
                 col: 15,
+                inputs: Vec::new(),
             },
             stored_by: None,
             trace: vec![

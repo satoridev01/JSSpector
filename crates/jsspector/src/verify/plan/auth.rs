@@ -11,7 +11,140 @@ pub fn project_auth_endpoints(root: &std::path::Path) -> (Vec<String>, Vec<Strin
         text.push_str(src);
         text.push_str("\n;\n");
     });
-    auth_endpoints(&text)
+    let mut paths = route_path_literals(&text);
+    paths.extend(app_router_urls(root));
+    paths.extend(pages_api_urls(root));
+    let (own_login, own_register) = ranked_auth_endpoints(paths);
+    // A library's routes stand in its own code. They are sure ones where the project uses it.
+    let (mut login, mut register) = library_auth_endpoints(&text);
+    login.extend(own_login);
+    register.extend(own_register);
+    (login, register)
+}
+
+/// The sign-in and sign-up routes of a library that the project mounts whole: Better Auth's e-mail
+/// and password, and the credentials of NextAuth (Auth.js), which has no sign-up.
+fn library_auth_endpoints(text: &str) -> (Vec<String>, Vec<String>) {
+    // `basePath: '/api/auth'` in the settings of the library, when they name one.
+    let base = |settings: usize| {
+        let settings: String = text
+            .get(settings..)
+            .unwrap_or_default()
+            .chars()
+            .take(4_000)
+            .collect();
+        settings
+            .split_once("basePath:")
+            .and_then(|(_, rest)| first_string_literal(rest.trim_start()))
+            .filter(|base| base.starts_with('/') && !base.contains(['$', ':', '*']))
+            .map_or("/api/auth".to_owned(), |base| {
+                base.trim_end_matches('/').to_owned()
+            })
+    };
+    let (mut login, mut register) = (Vec::new(), Vec::new());
+    if text.contains("emailAndPassword")
+        && let Some(at) = text.find("betterAuth(")
+    {
+        let base = base(at);
+        login.push(format!("{base}/sign-in/email"));
+        register.push(format!("{base}/sign-up/email"));
+    }
+    const PROVIDERS: [&str; 2] = ["CredentialsProvider(", "Credentials("];
+    let library = text.contains("next-auth") || text.contains("@auth/");
+    let provider = PROVIDERS.iter().find_map(|call| text.find(call));
+    if library && let Some(at) = provider {
+        let settings: String = text
+            .get(at..)
+            .unwrap_or_default()
+            .chars()
+            .take(600)
+            .collect();
+        let id = settings
+            .split("authorize")
+            .next()
+            .and_then(|settings| settings.split_once("id:"))
+            .and_then(|(_, rest)| first_string_literal(rest.trim_start()))
+            .filter(|id| id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            .unwrap_or_else(|| "credentials".to_owned());
+        let base = ["NextAuth(", "authOptions"]
+            .iter()
+            .find_map(|call| text.find(call))
+            .map_or_else(|| "/api/auth".to_owned(), base);
+        login.push(format!("{base}/callback/{id}"));
+    }
+    (login, register)
+}
+
+/// Whether a route is that of NextAuth for a name and a password. It takes a form with a token.
+pub fn is_nextauth_login(path: &str) -> bool {
+    path.contains("/callback/")
+}
+
+/// The path prefixes under which the project mounts its routers: `app.use('/api/auth', routes)`, a
+/// router's or plug-in's `prefix`, Hono's `basePath` and `route`, Nest's global prefix and
+/// controllers. A login route that is written `router.post('/login')` is served below one of them.
+/// Those that name accounts come first, each also below the prefixes that name none (`/api` +
+/// `/auth`), then the others.
+pub fn mount_prefixes(root: &std::path::Path) -> Vec<String> {
+    const MOUNTS: [&str; 8] = [
+        ".use(",
+        ".route(",
+        ".group(",
+        ".basePath(",
+        "basePath:",
+        "prefix:",
+        "setGlobalPrefix(",
+        "@Controller(",
+    ];
+    const MAX_PREFIXES: usize = 24;
+    let mut found: Vec<String> = Vec::new();
+    for_each_project_source(root, |src| {
+        for mount in MOUNTS {
+            for (at, _) in src.match_indices(mount) {
+                let rest = src[at + mount.len()..].trim_start();
+                let Some(quote) = rest.chars().next().filter(|c| "'\"`".contains(*c)) else {
+                    continue;
+                };
+                let Some((literal, after)) = rest[1..].split_once(quote) else {
+                    continue;
+                };
+                // `.use('/x', router)` mounts something; `.use('/x')` alone does not.
+                if mount.starts_with('.')
+                    && mount != ".basePath("
+                    && !after.trim_start().starts_with(',')
+                {
+                    continue;
+                }
+                let path = literal.trim_matches('/');
+                let plain = !path.is_empty()
+                    && path.len() <= 64
+                    && path
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '-' | '_' | '.'));
+                let path = format!("/{path}");
+                if plain && found.len() < 64 && !found.contains(&path) {
+                    found.push(path);
+                }
+            }
+        }
+    });
+    let names_accounts = |path: &String| {
+        ["auth", "user", "account", "session", "login", "member"]
+            .iter()
+            .any(|word| path.to_ascii_lowercase().contains(word))
+    };
+    let (accounts, others): (Vec<String>, Vec<String>) =
+        found.into_iter().partition(names_accounts);
+    let mut prefixes = accounts.clone();
+    for outer in others
+        .iter()
+        .filter(|path| path.contains("api") || path.contains("/v"))
+    {
+        prefixes.extend(accounts.iter().map(|inner| format!("{outer}{inner}")));
+    }
+    prefixes.extend(others);
+    prefixes.truncate(MAX_PREFIXES);
+    prefixes
 }
 
 /// The account fields a registration handler requires beyond the generic credentials
@@ -40,6 +173,12 @@ pub fn registration_fields(root: &std::path::Path) -> Vec<String> {
             }
         }
     });
+    // Better Auth reads the body in its own code, and asks for a name.
+    let mut library = false;
+    for_each_project_source(root, |src| library |= src.contains("betterAuth("));
+    if library && !fields.iter().any(|field| field == "name") {
+        fields.push("name".to_owned());
+    }
     fields
 }
 
@@ -57,6 +196,12 @@ pub fn credential_field(name: &str) -> Option<CredentialField> {
         Some(CredentialField::Password)
     } else if lower.contains("mail") {
         Some(CredentialField::Email)
+    } else if ["confirm", "repassword", "retype", "repeat"]
+        .iter()
+        .any(|word| lower.starts_with(word))
+    {
+        // `confirm`, `repeatPw`: the password a second time.
+        Some(CredentialField::Password)
     } else if ["name", "user", "login", "nick"]
         .iter()
         .any(|word| lower.contains(word))
@@ -67,9 +212,9 @@ pub fn credential_field(name: &str) -> Option<CredentialField> {
     }
 }
 
-/// The request-body field names a source reads: `req.body.x`, `body['x']`, and the names
+/// The request-body field names a source reads: `req.body.x`, `body?.x`, `body['x']`, and the names
 /// destructured from it (`const { a, b: c } = req.body`).
-fn body_field_names(src: &str) -> Vec<String> {
+pub(super) fn body_field_names(src: &str) -> Vec<String> {
     let ident = |s: &str| -> String {
         s.chars()
             .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '$')
@@ -83,6 +228,8 @@ fn body_field_names(src: &str) -> Vec<String> {
     };
     for (at, _) in src.match_indices("body") {
         let rest = &src[at + "body".len()..];
+        // `req.body?.name`
+        let rest = rest.strip_prefix("?.").map_or(rest, |_| &rest[1..]);
         if let Some(after) = rest.strip_prefix('.') {
             push(ident(after));
         } else if let Some(after) = rest.strip_prefix("['").or_else(|| rest.strip_prefix("[\"")) {
@@ -106,12 +253,32 @@ fn body_field_names(src: &str) -> Vec<String> {
             push(ident(key));
         }
     }
+    // `validateSignup({ name, email, password })`: a parameter that is taken apart, with a password
+    // among its parts.
+    for (at, _) in src.match_indices("({") {
+        let Some((parts, _)) = src[at + 2..].split_once('}') else {
+            continue;
+        };
+        let parts: Vec<String> = parts.split(',').map(|part| ident(part.trim())).collect();
+        if parts.len() < 24 && parts.iter().any(|part| part == "password") {
+            for part in parts {
+                if !part.is_empty() && !names.contains(&part) {
+                    names.push(part);
+                }
+            }
+        }
+    }
     names
 }
 
 /// Calls `visit` with the text of every JavaScript/TypeScript source in the project, skipping
 /// dependencies, build output and VCS metadata, up to a bounded total.
-fn for_each_project_source(root: &std::path::Path, mut visit: impl FnMut(&str)) {
+pub fn for_each_project_source(root: &std::path::Path, mut visit: impl FnMut(&str)) {
+    for_each_project_file(root, |_, src| visit(src));
+}
+
+/// [`for_each_project_source`] with the path of each source, from the root.
+pub fn for_each_project_file(root: &std::path::Path, mut visit: impl FnMut(&str, &str)) {
     const MAX_BYTES: usize = 8 * 1024 * 1024;
     let mut seen = 0usize;
     let mut stack = vec![root.to_path_buf()];
@@ -143,7 +310,8 @@ fn for_each_project_source(root: &std::path::Path, mut visit: impl FnMut(&str)) 
             }
             if let Ok(src) = std::fs::read_to_string(&path) {
                 seen += src.len();
-                visit(&src);
+                let below = path.strip_prefix(root).unwrap_or(&path);
+                visit(&below.to_string_lossy(), &src);
                 if seen > MAX_BYTES {
                     return;
                 }
@@ -492,6 +660,17 @@ pub fn next_app_router_login_paths(root: &std::path::Path) -> Vec<String> {
         "session",
         "sessions",
     ];
+    let mut paths = app_router_urls(root);
+    paths.retain(|url| {
+        url.rsplit('/')
+            .find(|seg| !seg.is_empty())
+            .is_some_and(|last| LOGIN_SEGMENTS.contains(&last))
+    });
+    paths
+}
+
+/// The URL paths of all routes that a Next.js App Router layout serves at a fixed path.
+pub(super) fn app_router_urls(root: &std::path::Path) -> Vec<String> {
     let mut paths = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -510,16 +689,30 @@ pub fn next_app_router_login_paths(root: &std::path::Path) -> Vec<String> {
                 .and_then(|stem| stem.to_str())
                 .is_some_and(|stem| stem == "route")
                 && let Some(url) = app_router_route_url(root, &path)
-                && url
-                    .rsplit('/')
-                    .find(|seg| !seg.is_empty())
-                    .is_some_and(|last| LOGIN_SEGMENTS.contains(&last))
                 && !paths.contains(&url)
             {
                 paths.push(url);
             }
         }
     }
+    paths
+}
+
+/// The URL paths that the files below a `pages/api` folder serve at a fixed path.
+fn pages_api_urls(root: &std::path::Path) -> Vec<String> {
+    let mut paths = Vec::new();
+    for_each_project_file(root, |file, _| {
+        let file = format!("/{file}");
+        let Some((_, below)) = file.split_once("/pages/api/") else {
+            return;
+        };
+        let route = below.rsplit_once('.').map_or(below, |(route, _)| route);
+        let route = route.strip_suffix("/index").unwrap_or(route);
+        let url = format!("/api/{route}");
+        if !url.contains(['[', '.']) && route != "index" && !paths.contains(&url) {
+            paths.push(url);
+        }
+    });
     paths
 }
 
@@ -673,6 +866,55 @@ fn branches_on_local(line: &str, local: &str) -> bool {
 /// absolute paths only (`'/rest/user/login'`); parameterized and relative specifiers are dropped.
 /// The vocabulary is generic HTTP-auth naming, not any one app's routes.
 pub fn auth_endpoints(source: &str) -> (Vec<String>, Vec<String>) {
+    ranked_auth_endpoints(route_path_literals(source))
+}
+
+/// The words of routes that sign nobody in with a name and a password that anybody can have: those
+/// for the operator, for another service, or for one step of a longer way.
+const OTHER_SIGN_INS: [&str; 34] = [
+    "admin",
+    "callback",
+    "cancel",
+    "device",
+    "federation",
+    "github",
+    "gitlab",
+    "google",
+    "integration",
+    "integrations",
+    "link",
+    "logout",
+    "magic",
+    "mcp",
+    "mfa",
+    "2fa",
+    "oauth",
+    "oauth2",
+    "oidc",
+    "otp",
+    "passkey",
+    "push",
+    "qr",
+    "refresh",
+    "remote",
+    "saml",
+    "ssh",
+    "sso",
+    "totp",
+    "verify",
+    "webauthn",
+    "webhook",
+    "webhooks",
+    "wallet",
+];
+
+fn is_another_sign_in(path: &str) -> bool {
+    path.to_ascii_lowercase()
+        .split(['/', '-', '_', '.'])
+        .any(|word| OTHER_SIGN_INS.contains(&word))
+}
+
+fn ranked_auth_endpoints(paths: Vec<String>) -> (Vec<String>, Vec<String>) {
     const LOGIN_WORDS: [&str; 7] = [
         "login",
         "signin",
@@ -682,15 +924,13 @@ pub fn auth_endpoints(source: &str) -> (Vec<String>, Vec<String>) {
         "sessions",
         "token",
     ];
-    const REGISTER_WORDS: [&str; 10] = [
+    // Those of a sign-up first, then the collections that a new account may be posted to.
+    const SIGN_UP_WORDS: [&str; 4] = ["register", "signup", "sign-up", "registration"];
+    const REGISTER_WORDS: [&str; 6] = [
         "users",
         "user",
         "accounts",
         "account",
-        "register",
-        "signup",
-        "sign-up",
-        "registration",
         "customers",
         "members",
     ];
@@ -702,7 +942,7 @@ pub fn auth_endpoints(source: &str) -> (Vec<String>, Vec<String>) {
     let mut login_exact = Vec::new();
     let mut login_loose = Vec::new();
     let mut register = Vec::new();
-    for path in route_path_literals(source) {
+    for path in paths {
         // Only directly driveable paths: a parameterized segment (`/api/Users/:id`, `/x/{id}`) cannot
         // be filled with a real value here, so skip it.
         if path.contains("/:") || path.contains('{') {
@@ -721,10 +961,23 @@ pub fn auth_endpoints(source: &str) -> (Vec<String>, Vec<String>) {
             if !login_loose.contains(&path) {
                 login_loose.push(path);
             }
-        } else if REGISTER_WORDS.contains(&last.as_str()) && !register.contains(&path) {
+        } else if (SIGN_UP_WORDS.contains(&last.as_str())
+            || REGISTER_WORDS.contains(&last.as_str()))
+            && !register.contains(&path)
+        {
             register.push(path);
         }
     }
+    let ends_in = |path: &String, words: &[&str]| {
+        path.rsplit('/')
+            .find(|seg| !seg.is_empty())
+            .is_some_and(|last| words.contains(&last.to_ascii_lowercase().as_str()))
+    };
+    // A session is often made elsewhere than where somebody signs in.
+    let weak = ["session", "sessions", "token"];
+    login_exact.sort_by_key(|path| (is_another_sign_in(path), ends_in(path, &weak)));
+    login_loose.sort_by_key(|path| is_another_sign_in(path));
+    register.sort_by_key(|path| (is_another_sign_in(path), !ends_in(path, &SIGN_UP_WORDS)));
     login_exact.extend(login_loose);
     (login_exact, register)
 }
@@ -733,7 +986,7 @@ pub fn auth_endpoints(source: &str) -> (Vec<String>, Vec<String>) {
 /// argument of a `.get(`/`.post(`/`.put(`/`.patch(`/`.delete(`/`.all(`/`.use(`/`.route(` call that is
 /// an absolute path (`'/rest/user/login'`). Parameterized and query-bearing noise is tolerated — the
 /// raw literal is returned for the caller to classify and drive.
-fn route_path_literals(source: &str) -> Vec<String> {
+pub(super) fn route_path_literals(source: &str) -> Vec<String> {
     const CALLS: [&str; 9] = [
         ".get(", ".post(", ".put(", ".patch(", ".delete(", ".all(", ".use(", ".route(", ".head(",
     ];
@@ -775,4 +1028,126 @@ fn first_string_literal(text: &str) -> Option<String> {
         value.push(b as char);
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_body_that_may_be_missing_names_its_fields_too() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("setup.mjs"),
+            "app.post('/api/auth/setup', (req, res) => {\n\
+               const name = String(req.body?.name || '').trim();\n\
+               const password = String(req.body?.password || '');\n\
+             });\n",
+        )
+        .unwrap();
+        assert_eq!(registration_fields(project.path()), ["name", "password"]);
+    }
+
+    #[test]
+    fn the_sign_in_of_an_ordinary_user_comes_before_all_others() {
+        let source = "a.post('/api/admin/login', x); a.post('/api/ssh/session', x); a.post('/api/sessions', x);\n\
+             a.post('/api/auth/login', x); a.get('/login/callback', x); a.post('/oauth/register', x);\n\
+             a.get('/api/users', x); a.post('/api/auth/register', x);";
+        let (login, register) = auth_endpoints(source);
+        assert_eq!(
+            login,
+            [
+                "/api/auth/login",
+                "/api/sessions",
+                "/api/admin/login",
+                "/api/ssh/session",
+                "/login/callback",
+            ]
+        );
+        assert_eq!(
+            register,
+            ["/api/auth/register", "/api/users", "/oauth/register"]
+        );
+    }
+
+    #[test]
+    fn the_routes_of_files_and_of_a_library_are_found_as_well() {
+        let project = tempfile::tempdir().unwrap();
+        let write = |file: &str, text: &str| {
+            let file = project.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, text).unwrap();
+        };
+        write(
+            "src/app/api/register/route.ts",
+            "export async function POST() {}",
+        );
+        write("pages/api/account/index.ts", "export default () => {}");
+        write("pages/api/things/[id].ts", "export default () => {}");
+        write(
+            "lib/auth.ts",
+            "import NextAuth from 'next-auth';\nimport Credentials from 'next-auth/providers/credentials';\n\
+             export const { handlers } = NextAuth({ providers: [Credentials({ async authorize() {} })] });",
+        );
+        let (login, register) = project_auth_endpoints(project.path());
+        assert_eq!(login, ["/api/auth/callback/credentials"]);
+        assert_eq!(register, ["/api/register", "/api/account"]);
+        let library = |text| library_auth_endpoints(text);
+        assert_eq!(
+            library("betterAuth({ basePath: '/v1/auth', emailAndPassword: { enabled: true } })"),
+            (
+                vec!["/v1/auth/sign-in/email".to_owned()],
+                vec!["/v1/auth/sign-up/email".to_owned()]
+            )
+        );
+        assert_eq!(library("betterAuth({ socialProviders })"), (vec![], vec![]));
+        assert_eq!(
+            library(
+                "next-auth CredentialsProvider({ id: 'staff', name: 'x', async authorize() {} })"
+            )
+            .0,
+            ["/api/auth/callback/staff"]
+        );
+    }
+
+    #[test]
+    fn a_sign_up_that_takes_its_parameter_apart_names_the_fields_of_an_account() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("auth.js"),
+            "export function validateSignup({ name, email, password, acceptTerms }) {}\n\
+             router.get('/x', ({ query }) => query.page);\n",
+        )
+        .unwrap();
+        assert_eq!(
+            registration_fields(project.path()),
+            ["name", "email", "password"]
+        );
+    }
+
+    #[test]
+    fn routers_are_found_below_the_prefixes_they_are_mounted_at() {
+        let project = tempfile::tempdir().unwrap();
+        std::fs::write(
+            project.path().join("app.js"),
+            "app.use(express.json());\napp.use('/static');\napp.use('/api/items', items);\n\
+             app.use(\"/api/v1/auth\", require('./auth'));\napp.setGlobalPrefix('v2');\n\
+             @Controller('users')\nfastify.register(x, { prefix: '/internal' });\n",
+        )
+        .unwrap();
+        assert_eq!(
+            mount_prefixes(project.path()),
+            [
+                "/api/v1/auth",
+                "/users",
+                "/api/items/api/v1/auth",
+                "/api/items/users",
+                "/v2/api/v1/auth",
+                "/v2/users",
+                "/api/items",
+                "/internal",
+                "/v2",
+            ]
+        );
+    }
 }

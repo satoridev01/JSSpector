@@ -27,6 +27,9 @@ pub struct Module {
     pub entries: Vec<Entry>,
     /// Routers mounted under a prefix here.
     pub mounts: Vec<Mount>,
+    /// What the routers of this file run in front of their routes, from the top down.
+    #[serde(skip)]
+    pub used: Vec<Used>,
     /// Files re-exported from here (`export * from './x'`).
     pub reexports: Vec<String>,
     /// Classes declared here with the classes and interfaces they extend or implement.
@@ -36,6 +39,73 @@ pub struct Module {
     /// DatabaseController(..)`): (property, (defining file, class)).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<(String, (String, String))>,
+    /// Constants and exports made by a call of one of our functions, with that function as it is
+    /// written here: `exports.all = factory.getAll('notes')` is `all`, `factory.getAll`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub made: BTreeMap<String, String>,
+    /// Instances of our classes that calls here hand to functions of other files.
+    #[serde(skip)]
+    pub handed: Vec<Handed>,
+    /// What names here stand for because a caller hands it in: name -> (file, class). Filled by
+    /// [`settle`].
+    #[serde(skip)]
+    pub instances: BTreeMap<String, (String, String)>,
+}
+
+/// `routes({ notes })` with `const notes = new Notes()`: what `notes` is in the called function.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Handed {
+    /// The file of the called function (or class), and its export there.
+    pub file: String,
+    pub export: String,
+    /// The argument's position, and the property of it that holds the instance.
+    pub position: usize,
+    pub field: Option<String>,
+    /// Where the class is declared, and its name there.
+    pub class: (String, String),
+}
+
+/// Gives each called function the names of the instances that are handed to it. A name that gets
+/// two classes is left out.
+pub fn settle(modules: &mut [Module]) {
+    let handed: Vec<Handed> = modules.iter().flat_map(|m| m.handed.clone()).collect();
+    let index: BTreeMap<String, usize> = modules
+        .iter()
+        .enumerate()
+        .map(|(at, module)| (module.file.clone(), at))
+        .collect();
+    let mut names: BTreeMap<(usize, String), Option<(String, String)>> = BTreeMap::new();
+    for given in handed {
+        let Some((at, module)) = index
+            .get(&given.file)
+            .and_then(|&at| Some((at, modules.get(at)?)))
+        else {
+            continue;
+        };
+        let local = module.exports.get(&given.export).unwrap_or(&given.export);
+        let constructor = format!("{local}.constructor");
+        let name = given.field.or_else(|| {
+            let mut functions = module.functions.iter();
+            let called = functions.find(|f| f.name == *local || f.name == constructor)?;
+            called.params.get(given.position).cloned()
+        });
+        let Some(name) = name.filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        names
+            .entry((at, name))
+            .and_modify(|known| {
+                if known.as_ref() != Some(&given.class) {
+                    *known = None;
+                }
+            })
+            .or_insert(Some(given.class));
+    }
+    for ((at, name), class) in names {
+        if let (Some(module), Some(class)) = (modules.get_mut(at), class) {
+            module.instances.insert(name, class);
+        }
+    }
 }
 
 /// A class and its bases (`extends`, `implements`), each as (defining file, name there).
@@ -66,6 +136,46 @@ pub struct Function {
     pub flows: Vec<Flow>,
     /// The local variable the function returns, when it returns one (`return router`).
     pub returns_local: Option<String>,
+    /// It returns a request handler that is written in it, and walked as a part of it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub makes_handler: bool,
+    /// What it has done to the request wherever it calls `next()`.
+    #[serde(skip)]
+    pub settles: Settled,
+}
+
+/// Stands among the middlewares of an entry for one that nobody can name.
+pub const UNNAMED: &str = "<unnamed>";
+
+/// `router.use('/mine', signedIn, limits)`: what runs in front of the routes that are registered below.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Used {
+    /// The router, and the path from there.
+    pub on: (String, String),
+    pub handlers: Vec<String>,
+    pub line: u32,
+}
+
+/// The fields of a request (`body.userId`) that whoever runs next need not doubt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Settled {
+    /// The server's own (`req.body.userId = token.id`), or checked.
+    pub fields: BTreeSet<String>,
+    /// A text, never an object (`if (typeof req.body.email !== 'string') return`).
+    pub texts: BTreeSet<String>,
+}
+
+impl Settled {
+    /// This is what was there when one `next()` ran: what holds is what held at each.
+    pub fn at_another(&mut self, other: &Self) {
+        self.fields.retain(|field| other.fields.contains(field));
+        self.texts.retain(|field| other.texts.contains(field));
+    }
+
+    pub fn and(&mut self, other: &Self) {
+        self.fields.extend(other.fields.iter().cloned());
+        self.texts.extend(other.texts.iter().cloned());
+    }
 }
 
 /// A call made by a function.
@@ -390,6 +500,34 @@ fn elsewhere(value: &str, by_file: &BTreeMap<&str, &Module>) -> Option<FunctionI
         .then(|| (file.to_owned(), name.to_owned()))
 }
 
+/// The handler that the constant `name` of `module` holds, when a call has made it: a part of the
+/// called function (`const all = factory.getAll('notes')`), or the function that it returns by name.
+fn made(
+    name: &str,
+    module: &Module,
+    by_file: &BTreeMap<&str, &Module>,
+    depth: usize,
+) -> Option<FunctionId> {
+    let maker = module.made.get(name)?;
+    let local: BTreeSet<&str> = module.functions.iter().map(|f| f.name.as_str()).collect();
+    let imports: BTreeMap<&str, &Import> = module
+        .imports
+        .iter()
+        .map(|i| (i.local.as_str(), i))
+        .collect();
+    let (file, function) = resolve_in(maker, &local, &imports, by_file, &module.file, depth + 1)?;
+    let functions = &by_file.get(file.as_str())?.functions;
+    let maker = functions.iter().find(|f| f.name == function)?;
+    if maker.makes_handler {
+        return Some((file, function));
+    }
+    let returned = maker.returns_local.as_ref()?;
+    functions
+        .iter()
+        .any(|f| f.name == *returned)
+        .then(|| (file, returned.clone()))
+}
+
 fn resolve_call(
     callee: &str,
     local: &BTreeSet<&str>,
@@ -416,10 +554,26 @@ fn resolve_in(
     if depth > 6 {
         return None;
     }
+    if let Some(module) = by_file.get(file)
+        && let Some(found) = made(callee, module, by_file, depth)
+    {
+        return Some(found);
+    }
     let (head, rest) = match callee.split_once('.') {
         Some((head, rest)) => (head, Some(rest)),
         None => (callee, None),
     };
+    // `notes.finish(req)`, `this.notes.finish(req)` where a caller hands in what `notes` is.
+    if !imports.contains_key(head)
+        && let Some((holder, method)) = callee.rsplit_once('.')
+        && let Some(name) = holder.rsplit('.').next()
+        && let Some((declared, class)) = by_file.get(file).and_then(|m| m.instances.get(name))
+        && let Some(module) = by_file.get(declared.as_str())
+        && let name = format!("{class}.{method}")
+        && module.functions.iter().any(|f| f.name == name)
+    {
+        return Some((declared.clone(), name));
+    }
     let Some(import) = imports.get(head) else {
         // Neither defined nor imported here: a barrel's `export * from './x'` may re-export it
         // (followed through every level of barrels).
@@ -461,6 +615,12 @@ fn resolve_in(
             if let Some(name) = target.exports.get(method) {
                 names.push(name.clone());
             }
+            // `api.notes.list` with `exports.notes = { list: async (req, res) => ... }`.
+            if let Some((object, member)) = method.split_once('.')
+                && target.exports.contains_key(object)
+            {
+                names.push(member.to_owned());
+            }
             names
         }
         (None, None) => target.exports.get("default").cloned().into_iter().collect(),
@@ -472,6 +632,10 @@ fn resolve_in(
         return Some((target_file.to_owned(), name.clone()));
     }
     if let Some(found) = candidates.iter().find_map(|name| elsewhere(name, by_file)) {
+        return Some(found);
+    }
+    let handler = |name: &String| made(name, target, by_file, depth);
+    if let Some(found) = candidates.iter().find_map(handler) {
         return Some(found);
     }
     // Not defined there: follow what the target itself imports or re-exports.

@@ -3,13 +3,15 @@
 
 use jss_core::content;
 use jss_core::{
-    ClassSet, Finding, LineIndex, SinkLoc, SourceFile, SourceLoc, TraceStep, Work, classify,
+    ClassSet, Finding, LineIndex, SinkLoc, SourceFile, SourceLoc, TraceStep, VulnClass, Work,
+    classify,
 };
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
 use oxc_span::Span;
 use rayon::prelude::*;
 
+use crate::components;
 use crate::parse::{parse_options, source_type, typed_fallbacks};
 use crate::process::{
     ParseFailure, ParsePool, guarded, on_parser_stack, read_capped, template_tag,
@@ -30,6 +32,9 @@ type Analysis = (
     BTreeMap<String, String>,
     BTreeSet<String>,
     taint::StoredFields,
+    Vec<crate::tokens::Call>,
+    components::Views,
+    crate::declared::Checks,
 );
 use jss_core::ir;
 use std::collections::{BTreeMap, BTreeSet};
@@ -53,18 +58,24 @@ pub struct ScanReport {
     pub truncated: bool,
     pub findings: Vec<Finding>,
     /// This file's functions whose parameters reach a sink, located for other files.
-    summaries: Summaries,
+    pub(crate) summaries: Summaries,
+    /// Its components, what they hold for their templates, and the pages that show them.
+    pub(crate) views: components::Views,
     /// The file lowered to the owned IR: imports, exports, functions (calls and flows), entry
     /// points and mounts.
     pub module: ir::Module,
     /// Functions of this file that register routes from their parameters.
     templates: BTreeMap<String, Vec<taint::RouteTemplate>>,
     /// Constants of this file (enum members, `const` strings).
-    constants: BTreeMap<String, String>,
+    pub(crate) constants: BTreeMap<String, String>,
     /// Constructors that lift a pack's local cap, called in this file.
     constructed: BTreeSet<String>,
     /// The fields this file stores from request data.
     pub(crate) stored: taint::StoredFields,
+    /// The calls of this file that sign or check a token.
+    pub(crate) tokens: Vec<crate::tokens::Call>,
+    /// The request schemas of this file and what checks its routes have.
+    pub(crate) checks: crate::declared::Checks,
 }
 
 /// What every file's scan needs to know about the scan root.
@@ -78,8 +89,8 @@ struct Context<'a> {
     /// Every class extending or implementing a class or interface, transitively:
     /// (file, name) -> [(file, name)].
     subclasses: BTreeMap<(String, String), Vec<(String, String)>>,
-    /// Request props that hold no objects, per directory of a scanned file.
-    scalar: &'a BTreeMap<String, Vec<String>>,
+    /// What the versions of its packages say, per directory of a scanned file.
+    versions: &'a BTreeMap<String, Versions>,
     /// Packages required by sinks, resolved from each file's package and its ancestors.
     packages: &'a BTreeMap<String, Option<BTreeSet<String>>>,
     /// The round's summary names by last segment.
@@ -88,6 +99,8 @@ struct Context<'a> {
     properties: BTreeMap<String, taint::ClassRef>,
     /// The fields requests store, from every file of the last round.
     stored: taint::StoredFields,
+    /// The kinds of client that the repository serves (see [`served_kinds`]).
+    serving: BTreeSet<String>,
 }
 
 impl ParsePool {
@@ -108,7 +121,7 @@ impl ParsePool {
             .as_ref()
             .map(|r| jss_core::resolve::Workspace::load(r))
             .unwrap_or_default();
-        let scalar = scalar_props_by_dir(files, root.as_deref());
+        let versions = versions_by_dir(files, root.as_deref());
         let packages = project_packages_by_dir(files, root.as_deref());
         let run = |external: &Summaries,
                    reexports: BTreeMap<String, BTreeSet<String>>,
@@ -117,7 +130,8 @@ impl ParsePool {
                    exports: BTreeMap<String, BTreeMap<String, String>>,
                    subclasses: BTreeMap<(String, String), Vec<(String, String)>>,
                    properties: BTreeMap<String, taint::ClassRef>,
-                   stored: taint::StoredFields|
+                   stored: taint::StoredFields,
+                   serving: BTreeSet<String>|
          -> Vec<ScanReport> {
             let context = Context {
                 all: &all,
@@ -127,11 +141,12 @@ impl ParsePool {
                 constants,
                 exports,
                 subclasses,
-                scalar: &scalar,
+                versions: &versions,
                 packages: &packages,
                 external_names: taint::index_names(external),
                 properties,
                 stored,
+                serving,
             };
             self.install(|| {
                 files
@@ -150,7 +165,7 @@ impl ParsePool {
         let mut external = Summaries::new();
         // What the last round ran on: summaries, templates, constants, exports and re-exports
         // (counted). A round on the same inputs would give the same reports.
-        let mut known = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
+        let mut known = (0usize, 0usize, 0usize, 0usize, 0usize, 0usize, 0usize);
         let mut reports = run(
             &external,
             BTreeMap::new(),
@@ -160,6 +175,7 @@ impl ParsePool {
             BTreeMap::new(),
             BTreeMap::new(),
             taint::StoredFields::new(),
+            BTreeSet::new(),
         );
         for _ in 1..CROSS_FILE_HOPS {
             let reexports = reexport_closure(&reports);
@@ -185,6 +201,7 @@ impl ParsePool {
                 .map(|r| (r.rel_path.clone(), r.module.exports.clone()))
                 .collect();
             let stored = stored_fields(&reports);
+            let serving = served_kinds(&reports);
             let merged = merge(&reports);
             let now = (
                 count(&merged),
@@ -193,6 +210,7 @@ impl ParsePool {
                 exports.values().map(BTreeMap::len).sum(),
                 reexports.values().map(BTreeSet::len).sum(),
                 stored.len(),
+                serving.len(),
             );
             if now == known {
                 break;
@@ -202,12 +220,41 @@ impl ParsePool {
             let subclasses = subclass_closure(&reports);
             let properties = property_types(&reports);
             reports = run(
-                &external, reexports, templates, constants, exports, subclasses, properties, stored,
+                &external, reexports, templates, constants, exports, subclasses, properties,
+                stored, serving,
             );
+        }
+        crate::tokens::judge(&mut reports, root.as_deref());
+        if let Some(root) = &root {
+            components::settle(root, &mut reports);
         }
         apply_local_caps(&mut reports);
         reports
     }
+}
+
+/// The kinds of client that the repository serves: something is registered for such a client, or a
+/// server for it is made (see [`taint::models::Pack::servers`]).
+fn served_kinds(reports: &[ScanReport]) -> BTreeSet<String> {
+    taint::models::model()
+        .servers
+        .iter()
+        .filter(|server| {
+            reports.iter().any(|report| {
+                report
+                    .module
+                    .entries
+                    .iter()
+                    .any(|entry| entry.kind == server.kind)
+                    || server
+                        .new
+                        .iter()
+                        .chain(&server.calls)
+                        .any(|n| report.constructed.contains(n))
+            })
+        })
+        .map(|server| server.kind.clone())
+        .collect()
 }
 
 /// Caps findings of the source kinds a pack caps unless the repository constructs one of the
@@ -243,60 +290,131 @@ fn parent_dir(rel_path: &str) -> &str {
     rel_path.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-/// Request props that hold no objects, per directory of a scanned file: from the nearest
-/// `package.json` that depends on a package a pack gates (`express` 5 parses query strings
-/// with the simple parser). Unknown versions (`*`, `latest`, a git URL) gate nothing.
-fn scalar_props_by_dir(
+/// What the versions of the packages that a file is written for say about it.
+#[derive(Debug, Default)]
+struct Versions {
+    /// Request props that hold no objects (`express` 5 parses query strings with the simple parser).
+    scalar_props: Vec<String>,
+    /// The elements take no script URL (React 19).
+    jsx_urls_checked: bool,
+}
+
+/// [`Versions`] per directory of a scanned file: from the nearest `package.json` that depends on a
+/// package that a pack asks for. Unknown versions (`*`, `latest`, a git URL) say nothing.
+fn versions_by_dir(
     files: &[SourceFile],
     root: Option<&std::path::Path>,
-) -> BTreeMap<String, Vec<String>> {
-    let gates = &taint::models::model().scalar_props_from;
-    let mut by_dir: BTreeMap<String, Vec<String>> = BTreeMap::new();
+) -> BTreeMap<String, Versions> {
+    let model = taint::models::model();
+    let scalar = &model.scalar_props_from;
+    let checked = model
+        .url_attributes
+        .as_ref()
+        .map_or(&[][..], |spec| spec.jsx_checked_from.as_slice());
+    let mut by_dir: BTreeMap<String, Versions> = BTreeMap::new();
     let Some(root) = root else { return by_dir };
-    if gates.is_empty() {
-        return by_dir;
-    }
-    let mut manifests: BTreeMap<std::path::PathBuf, Option<serde_json::Value>> = BTreeMap::new();
+    let mut manifests = Manifests {
+        root,
+        read: BTreeMap::new(),
+    };
     for file in files {
         let dir = parent_dir(&file.rel_path);
         if by_dir.contains_key(dir) {
             continue;
         }
-        let mut props = Vec::new();
-        for gate in gates {
-            let mut cursor = root.join(dir);
-            let major = loop {
-                let manifest = manifests
-                    .entry(cursor.join("package.json"))
-                    .or_insert_with_key(|path| {
-                        std::fs::read(path)
-                            .ok()
-                            .filter(|bytes| bytes.len() < 1 << 20)
-                            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                    });
-                let spec = manifest.as_ref().and_then(|m| {
-                    ["dependencies", "devDependencies", "peerDependencies"]
-                        .iter()
-                        .find_map(|section| m.get(section)?.get(&gate.package)?.as_str())
-                });
-                if let Some(spec) = spec {
-                    break major_version(spec);
-                }
-                if cursor.as_path() == root {
-                    break None;
-                }
-                match cursor.parent() {
-                    Some(parent) if parent.starts_with(root) => cursor = parent.to_path_buf(),
-                    _ => break None,
-                }
-            };
-            if major.is_some_and(|m| m >= gate.major) {
-                props.extend(gate.props.iter().cloned());
-            }
-        }
-        by_dir.insert(dir.to_owned(), props);
+        let mut from = |package: &str, major: u64| {
+            let found = manifests.major_of(dir, package);
+            found.is_some_and(|found| found >= major)
+        };
+        let versions = Versions {
+            scalar_props: scalar
+                .iter()
+                .filter(|gate| from(&gate.package, gate.major))
+                .flat_map(|gate| gate.props.iter().cloned())
+                .collect(),
+            jsx_urls_checked: checked.iter().any(|gate| from(&gate.package, gate.major)),
+        };
+        by_dir.insert(dir.to_owned(), versions);
     }
     by_dir
+}
+
+/// The `package.json` files of a scan root, each read once.
+struct Manifests<'a> {
+    root: &'a std::path::Path,
+    read: BTreeMap<std::path::PathBuf, Option<serde_json::Value>>,
+}
+
+impl Manifests<'_> {
+    fn manifest(&mut self, dir: &std::path::Path) -> Option<&serde_json::Value> {
+        self.read
+            .entry(dir.join("package.json"))
+            .or_insert_with_key(|path| {
+                std::fs::read(path)
+                    .ok()
+                    .filter(|bytes| bytes.len() < 1 << 20)
+                    .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            })
+            .as_ref()
+    }
+
+    /// The major version of `package` that the nearest `package.json` above `dir` asks for.
+    fn major_of(&mut self, dir: &str, package: &str) -> Option<u64> {
+        let mut cursor = self.root.join(dir);
+        loop {
+            let spec = self.manifest(&cursor).and_then(|manifest| {
+                ["dependencies", "devDependencies", "peerDependencies"]
+                    .iter()
+                    .find_map(|section| manifest.get(section)?.get(package)?.as_str())
+                    .map(str::to_owned)
+            });
+            if let Some(spec) = spec {
+                return match spec.strip_prefix("catalog:") {
+                    Some(_) => self.major_of_the_catalog(package),
+                    None => major_version(&spec),
+                };
+            }
+            if cursor.as_path() == self.root {
+                return None;
+            }
+            match cursor.parent() {
+                Some(parent) if parent.starts_with(self.root) => cursor = parent.to_path_buf(),
+                _ => return None,
+            }
+        }
+    }
+
+    /// The version that a workspace keeps in one place for all its packages: in its
+    /// `pnpm-workspace.yaml`, or in the root's `package.json` (Bun). `None` when the catalogs differ.
+    fn major_of_the_catalog(&mut self, package: &str) -> Option<u64> {
+        let quotes = |c: char| matches!(c, '\'' | '"' | ' ');
+        let text = std::fs::read_to_string(self.root.join("pnpm-workspace.yaml"));
+        let mut majors: Vec<Option<u64>> = text
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|line| line.rsplit_once(": "))
+            .filter(|(name, _)| name.trim_matches(quotes) == package)
+            .map(|(_, version)| major_version(version.trim_matches(quotes)))
+            .collect();
+        let root = self.root.to_path_buf();
+        if let Some(manifest) = self.manifest(&root) {
+            let catalogs = [
+                manifest.get("catalog"),
+                manifest.pointer("/workspaces/catalog"),
+            ];
+            let versions = catalogs.into_iter().flatten();
+            majors.extend(
+                versions
+                    .filter_map(|catalog| catalog.get(package)?.as_str())
+                    .map(major_version),
+            );
+        }
+        let first = *majors.first()?;
+        majors
+            .iter()
+            .all(|major| *major == first)
+            .then_some(first)?
+    }
 }
 
 /// Packages a gated sink may use, per source directory. Only the file's nearest package and
@@ -381,12 +499,18 @@ pub const CROSS_FILE_HOPS: usize = 8;
 
 /// Properties typed by assignment across the repository (`config.database = new
 /// DatabaseController(..)`): those whose every typed assignment names the same class. A
-/// property assigned two different classes anywhere is left out.
+/// property assigned two different classes anywhere is left out. One that holds an object of a
+/// library (`state.page = await browser.newPage()`) says nothing about the classes of ours.
 fn property_types(reports: &[ScanReport]) -> BTreeMap<String, taint::ClassRef> {
     let mut seen: BTreeMap<&str, BTreeSet<&taint::ClassRef>> = BTreeMap::new();
     for report in reports {
         for (property, class) in &report.module.properties {
             seen.entry(property.as_str()).or_default().insert(class);
+        }
+    }
+    for classes in seen.values_mut() {
+        if classes.iter().any(|class| !taint::is_library(class)) {
+            classes.retain(|class| !taint::is_library(class));
         }
     }
     seen.into_iter()
@@ -495,11 +619,14 @@ fn report(file: &SourceFile, status: ScanStatus) -> ScanReport {
         truncated: false,
         findings: Vec::new(),
         summaries: Summaries::new(),
+        views: components::Views::default(),
         module: ir::Module::default(),
         templates: BTreeMap::new(),
         constants: BTreeMap::new(),
         constructed: BTreeSet::new(),
         stored: taint::StoredFields::new(),
+        tokens: Vec::new(),
+        checks: crate::declared::Checks::default(),
     }
 }
 
@@ -544,17 +671,23 @@ fn scan_file(
             constants,
             constructed,
             stored,
+            tokens,
+            views,
+            checks,
         ))) => ScanReport {
             rel_path: file.rel_path.clone(),
             status: ScanStatus::Scanned,
             truncated,
             findings,
             summaries,
+            views,
             module,
             templates,
             constants,
             constructed,
             stored,
+            tokens,
+            checks,
         },
         Ok(Err(reason)) => report(file, ScanStatus::Skipped(reason)),
         Err(ParseFailure::Panicked(panic)) => report(file, ScanStatus::Panicked(panic)),
@@ -639,6 +772,7 @@ fn analyze(
     external: &Summaries,
     context: &Context<'_>,
 ) -> Analysis {
+    let versions = context.versions.get(parent_dir(&file.rel_path));
     let linking = Linking {
         stored: &context.stored,
         file: &file.rel_path,
@@ -649,23 +783,44 @@ fn analyze(
         constants: &context.constants,
         exports: &context.exports,
         subclasses: &context.subclasses,
-        scalar_props: context
-            .scalar
-            .get(parent_dir(&file.rel_path))
-            .map_or(&[], Vec::as_slice),
+        scalar_props: versions.map_or(&[], |versions| versions.scalar_props.as_slice()),
+        jsx_urls_checked: versions.is_some_and(|versions| versions.jsx_urls_checked),
         packages: context
             .packages
             .get(parent_dir(&file.rel_path))
             .and_then(Option::as_ref),
         external_names: &context.external_names,
         properties: &context.properties,
+        serving: &context.serving,
     };
-    let result = taint::scan_file_program(program, &linking, external);
+    let mut result = taint::scan_file_program(program, &linking, external);
+    // `const auth = expressjwt({ secret })`: the finding is in `auth`, which routes lead to.
+    let middlewares = std::mem::take(&mut result.facts.token_middlewares);
+    for raw in &mut result.findings {
+        if raw.class == VulnClass::JwtForgery
+            && let Some(name) = middlewares.get(&raw.call.start)
+        {
+            raw.function.clone_from(name);
+        }
+    }
+    let token_calls = std::mem::take(&mut result.facts.token_calls);
     let index = LineIndex::new(text);
+    let views = components::Views::of(&mut result, text, |raw| {
+        to_finding(raw, &file.rel_path, text, &index)
+    });
     let findings = result
         .findings
         .iter()
         .map(|raw| to_finding(raw, &file.rel_path, text, &index))
+        .collect();
+    let tokens = token_calls
+        .into_iter()
+        .map(|mut call| {
+            if let Some(name) = middlewares.get(&call.call.start) {
+                call.function.clone_from(name);
+            }
+            crate::tokens::Call::locate(call, text, &index)
+        })
         .collect();
     let mut summaries = result.summaries;
     for summary in summaries.values_mut().flatten() {
@@ -725,6 +880,8 @@ fn analyze(
                     calls: Vec::new(),
                     flows: Vec::new(),
                     returns_local: facts.returned_locals.get(name).cloned(),
+                    makes_handler: facts.handler_factories.contains(name),
+                    settles: facts.settled.get(name).cloned().unwrap_or_default(),
                 },
             )
         })
@@ -757,6 +914,8 @@ fn analyze(
                 && s.api != taint::SCALARS
                 && s.api != taint::INSTANCE
                 && s.api != taint::PREDICATE
+                && s.api != taint::LOOSE
+                && s.api != taint::LISTED
         }) {
             let to = if summary.api == taint::RETURNS {
                 ir::FlowTarget::Return
@@ -779,6 +938,23 @@ fn analyze(
                 function.flows.push(flow);
             }
         }
+    }
+    let mut checks = crate::declared::Checks {
+        defined: facts.defined,
+        routes: BTreeMap::new(),
+    };
+    for route in &facts.routes {
+        let span = (route.span.start, route.span.end);
+        let check = facts.checks.get(&span).cloned();
+        checks
+            .routes
+            .entry((line(route.span.start), route.method.clone()))
+            .and_modify(|other| {
+                if *other != check {
+                    *other = None;
+                }
+            })
+            .or_insert(check);
     }
     let module = ir::Module {
         file: file.rel_path.clone(),
@@ -834,9 +1010,21 @@ fn analyze(
                 lines: Some((line(within.start), line(within.end))),
             }))
             .collect(),
+        used: facts
+            .used
+            .into_iter()
+            .map(|used| ir::Used {
+                on: used.on,
+                handlers: used.handlers,
+                line: line(used.at),
+            })
+            .collect(),
         reexports: facts.reexports,
         classes: facts.classes,
         properties: facts.properties,
+        made: facts.made,
+        handed: facts.handed,
+        instances: BTreeMap::new(),
         mounts: facts
             .mounts
             .into_iter()
@@ -860,10 +1048,13 @@ fn analyze(
         result.constants,
         facts.constructed,
         result.stored,
+        tokens,
+        views,
+        checks,
     )
 }
 
-fn snippet(text: &str, span: Span) -> String {
+pub(crate) fn snippet(text: &str, span: Span) -> String {
     let raw = text
         .get(span.start as usize..span.end as usize)
         .unwrap_or("");
@@ -915,6 +1106,12 @@ fn to_finding(raw: &RawFinding, file: &str, text: &str, index: &LineIndex) -> Fi
     if let Some(ext) = &raw.ext {
         trace.extend(ext.steps.iter().cloned());
     }
+    // `if (name.includes('a')) exec(name)`: what a check asks of an address says something only
+    // where the value is used as one.
+    use jss_core::VulnClass::{OpenRedirect, Ssrf};
+    if !matches!(raw.class, Ssrf | OpenRedirect) {
+        trace.retain(|step| jss_core::LooseCheck::of_note(&step.note).is_none());
+    }
     Finding {
         file: file.to_owned(),
         sink,
@@ -930,6 +1127,7 @@ fn to_finding(raw: &RawFinding, file: &str, text: &str, index: &LineIndex) -> Fi
             expr: source_expr,
             line: source_at.line,
             col: source_at.column,
+            inputs: raw.origin.inputs.located(),
         },
         stored_by: None,
         trace,
@@ -1058,7 +1256,7 @@ pub fn finalize(findings: &mut Vec<Finding>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use jss_core::{Auth, Severity, VulnClass};
+    use jss_core::{Auth, Severity};
 
     fn finding() -> Finding {
         Finding {
@@ -1082,6 +1280,7 @@ mod tests {
                 expr: "req.body".to_owned(),
                 line: 4,
                 col: 15,
+                inputs: Vec::new(),
             },
             stored_by: None,
             trace: vec![TraceStep {
@@ -1119,6 +1318,7 @@ mod tests {
             expr: "location.href".to_owned(),
             line: 193,
             col: 19,
+            inputs: Vec::new(),
         };
         direct.sink = SinkLoc {
             file: Some("router.js".to_owned()),

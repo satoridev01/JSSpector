@@ -8,4 +8,5 @@ request:
   sanitizing_pipes: [ParseIntPipe, ParseFloatPipe, ParseBoolPipe, ParseUUIDPipe, ParseEnumPipe]
 routes:
   controller_decorators: [Controller]
-  route_decorators: [Get, Post, Put, Patch, Delete, All, Head, Options]
+  # `@Sse('events')` answers a GET with a stream of events.
+  route_decorators: [Get, Post, Put, Patch, Delete, All, Head, Options, Sse]

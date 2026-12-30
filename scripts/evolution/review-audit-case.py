@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Apply the production Opus peer-review gate to one pinned audit finding.
+"""Apply the production peer-review gate to one pinned audit finding.
 
 The Rust audit owns exploitation and fix proof.  This small adapter deliberately reuses the exact
 online peer-review policy instead of growing a second, weaker reviewer for historical backfills.
@@ -53,7 +53,7 @@ def main() -> int:
     parser.add_argument("--fix-stages", type=Path)
     parser.add_argument("--exploit-stages", type=Path)
     parser.add_argument("--claude-cli", default="claude")
-    parser.add_argument("--model", default="claude-opus-5-5")
+    parser.add_argument("--model", default="claude-sonnet-5-6")
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()

@@ -1,0 +1,60 @@
+# Headless browsers that a server drives (Puppeteer, Playwright). The browser stands in the server's
+# network: an address that a request chooses is SSRF there as it is in `fetch`, and so is markup that a
+# request writes into a page, because an `<iframe>` or an `<img>` in it makes the same request.
+name: headless-browser
+modules:
+  puppeteer: headless-browser
+  puppeteer-core: headless-browser
+  puppeteer-extra: headless-browser
+  puppeteer-cluster: headless-browser
+  puppeteer-real-browser: headless-browser
+  rebrowser-puppeteer: headless-browser
+  rebrowser-puppeteer-core: headless-browser
+  '@cloudflare/puppeteer': headless-browser
+  playwright: headless-browser
+  playwright-core: headless-browser
+  playwright-extra: headless-browser
+  playwright-chromium: headless-browser
+  playwright-firefox: headless-browser
+  playwright-webkit: headless-browser
+  '@cloudflare/playwright': headless-browser
+  '@playwright/test': headless-browser
+  patchright: headless-browser
+  patchright-core: headless-browser
+  rebrowser-playwright: headless-browser
+  rebrowser-playwright-core: headless-browser
+  chrome-aws-lambda: headless-browser
+  playwright-aws-lambda: headless-browser
+# A router, an editor and a player have a `goto` too: the sinks below are methods of a page only.
+objects:
+  - kind: headless-page
+    module: headless-browser
+    # `browser.newPage()`, `context.newPage()`: whatever it is called on, where the project has one of
+    # the modules above.
+    made_by: [newPage, mainFrame, contentFrame]
+    # `const [page] = await browser.pages()`
+    listed_by: [pages, frames]
+    # `page: Page`, `import type { Page } from 'playwright'`
+    types: [Page, Frame]
+    # Only a page has these: a `page` that a callback gets (`cluster.task(async ({ page, data }) => ...)`)
+    # is one when the file calls one of them on it.
+    shown_by: [screenshot, pdf, setViewport, setViewportSize, waitForSelector, waitForNavigation, waitForNetworkIdle,
+      waitForLoadState, waitForFunction, evaluate, evaluateOnNewDocument, addInitScript, setExtraHTTPHeaders,
+      setRequestInterception, emulateMedia, emulateMediaType, $eval, $$eval]
+    # `page.on('request', (request) => isSafe(request) ? request.continue() : request.abort())`,
+    # `context.route('**/*', ...)`: every request of the page passes a check of the program, also those of a
+    # redirect, a frame or an image. One that keeps pictures or advertisements out is none.
+    checked_by:
+      listeners: [on, route]
+      refusal: abort
+      words: [safe, allowed, allowlisted, whitelisted, permitted, private, internal, public, loopback]
+      not_about: [resourceType]
+      parts: [origin, hostname, host]
+sinks:
+  # A tool whose purpose is to browse (of an MCP server, or given to a model) does what it is for, and
+  # so does a program that takes an address from its own user.
+  - {object: headless-page, methods: [goto], class: ssrf, severity: high, args: ["url:0"],
+     ignore_kinds: &own [dom, props, ext-message, ext-internal, postmessage, cli, mcp, llm-tool]}
+  # Text that was escaped for HTML, or freed of its markup, asks for nothing.
+  - {object: headless-page, methods: [setContent], class: ssrf, severity: high, args: ["any:0"],
+     cleared_by: [xss], ignore_kinds: *own}

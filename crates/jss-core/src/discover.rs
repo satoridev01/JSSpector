@@ -27,7 +27,8 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
-use ignore::{ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
+use ignore::gitignore::Gitignore;
+use ignore::{DirEntry, ParallelVisitor, ParallelVisitorBuilder, WalkBuilder, WalkState};
 
 use crate::classify::{self, ClassSet, FileClass};
 use crate::diag::{self, DiagCode, Diagnostic};
@@ -272,17 +273,7 @@ fn discover_dir(root: &Path, options: &DiscoverOptions) -> Result<Discovery, Dis
     // An unreadable root is an error on the root itself, not a diagnostic.
     fs::read_dir(&canonical).map_err(io_error(root))?;
 
-    // A .gitignore whose globs `ignore` cannot compile without unbounded recursion would abort
-    // the process (a stack overflow cannot be caught): then .gitignore files are not used.
-    let respect_gitignore = options.respect_gitignore && !has_pathological_gitignore(&canonical);
-    let mut walker = WalkBuilder::new(&canonical);
-    walker
-        // Start from no filters, then enable exactly what we want.
-        .standard_filters(false)
-        .hidden(true)
-        .git_ignore(respect_gitignore)
-        .require_git(false)
-        .follow_links(false);
+    let walker = walker(&canonical, options.respect_gitignore);
     let found = Mutex::new(Found::default());
     // The sequential walker runs on the calling thread (a pool worker with a large stack).
     // `ignore`'s parallel walker spawns threads with the default stack, and compiling a
@@ -302,12 +293,81 @@ fn discover_dir(root: &Path, options: &DiscoverOptions) -> Result<Discovery, Dis
     Ok(finish(canonical.clone(), &canonical, false, found))
 }
 
+/// Walks `root` without hidden files, and without what a `.gitignore` in it names.
+fn walker(root: &Path, respect_gitignore: bool) -> WalkBuilder {
+    // A .gitignore whose globs `ignore` cannot compile without unbounded recursion would abort
+    // the process (a stack overflow cannot be caught): then .gitignore files are not used.
+    let respect_gitignore = respect_gitignore && !has_pathological_gitignore(root);
+    let mut walker = WalkBuilder::new(root);
+    walker
+        // Start from no filters, then enable exactly what we want.
+        .standard_filters(false)
+        .hidden(true)
+        .git_ignore(respect_gitignore)
+        .require_git(false)
+        .follow_links(false);
+    walker
+}
+
+/// The files below `root`, of any kind and with their paths from there, sorted: no hidden ones, and
+/// none that Git ignores, by a rule of a folder above or of the user either. Empty when a
+/// `.gitignore` cannot be read safely.
+pub fn files_below(root: &Path) -> Vec<String> {
+    let Ok(root) = fs::canonicalize(root) else {
+        return Vec::new();
+    };
+    if has_pathological_gitignore(&root) {
+        return Vec::new();
+    }
+    let mut walker = walker(&root, true);
+    let mut above = root.ancestors();
+    if let Some(repository) = above.find(|folder| folder.join(".git").exists()) {
+        // The rules above `root` count up to there.
+        walker
+            .parents(true)
+            .git_exclude(true)
+            .git_global(true)
+            .require_git(true)
+            .current_dir(repository);
+    }
+    let entries = walker.build().flatten();
+    let files = entries.filter(|entry| entry.file_type().is_some_and(|kind| kind.is_file()));
+    let files = files.filter_map(|entry| {
+        let path = entry.path().strip_prefix(&root).ok()?;
+        let path = path.to_str()?.replace('\\', "/");
+        // `!uploads/.gitkeep` brings a hidden one back.
+        let hidden = path.split('/').any(|name| name.starts_with('.'));
+        (!hidden).then_some(path)
+    });
+    let mut files = files.collect::<Vec<_>>();
+    files.sort();
+    files
+}
+
+/// Whether a `.gitignore` in `root` names a file there, which need not exist.
+pub fn ignores(root: &Path, file: &Path) -> bool {
+    if has_pathological_gitignore(root) {
+        return false;
+    }
+    let file = root.join(file);
+    let folders = file.ancestors().skip(1);
+    let folders = folders.take_while(|folder| folder.starts_with(root));
+    let mut rules = folders.map(|folder| Gitignore::new(folder.join(".gitignore")).0);
+    // The closest one that says something about it decides.
+    let said = rules.find_map(|rules| {
+        let said = rules.matched_path_or_any_parents(&file, false);
+        (!said.is_none()).then(|| said.is_ignore())
+    });
+    said.unwrap_or(false)
+}
+
 /// .gitignore files larger than this are not compiled.
 const MAX_GITIGNORE_BYTES: u64 = 1024 * 1024;
 /// Deepest `{`/`[` nesting allowed in a .gitignore before it is considered pathological.
 const MAX_GITIGNORE_NESTING: usize = 64;
 
-/// Whether any .gitignore under `root` is too large or too deeply nested to compile safely.
+/// Whether any .gitignore under `root` or above it is too large or too deeply nested to compile
+/// safely: the walker also compiles those above.
 fn has_pathological_gitignore(root: &Path) -> bool {
     let mut walker = WalkBuilder::new(root);
     walker
@@ -315,17 +375,19 @@ fn has_pathological_gitignore(root: &Path) -> bool {
         .hidden(false)
         .follow_links(false)
         .filter_entry(|entry| entry.file_name() != ".git");
-    walker.build().flatten().any(|entry| {
-        if entry.file_name() != ".gitignore" {
-            return false;
-        }
-        let Ok(meta) = entry.metadata() else {
+    let below = walker.build().flatten();
+    let below = below.filter(|entry| entry.file_name() == ".gitignore");
+    let below = below.map(DirEntry::into_path);
+    let above = root.ancestors().skip(1);
+    let mut files = above.map(|folder| folder.join(".gitignore")).chain(below);
+    files.any(|path| {
+        let Ok(meta) = fs::metadata(&path) else {
             return false;
         };
         if meta.len() > MAX_GITIGNORE_BYTES {
             return true;
         }
-        let Ok(bytes) = fs::read(entry.path()) else {
+        let Ok(bytes) = fs::read(&path) else {
             return false;
         };
         let (mut depth, mut deepest) = (0usize, 0usize);
@@ -936,6 +998,68 @@ mod tests {
         };
         let discovery = discover(dir.path(), &options).unwrap();
         assert_eq!(rel_paths(&discovery), ["ignored/i.js"]);
+    }
+
+    #[test]
+    fn the_closest_rule_says_whether_a_file_would_be_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        // Of another repository, for example the settings of the user.
+        write(dir.path(), ".gitignore", b"*\n");
+        let root = &dir.path().join("shop");
+        write(
+            root,
+            ".gitignore",
+            b"uploads/\n*.log\n/data/*\n!/data/list\n",
+        );
+        write(root, "api/.gitignore", b"!uploads/\ncache\n");
+        for (file, ignored) in [
+            ("uploads/a", true),
+            ("web/uploads/2026/a", true),
+            ("web/a.log", true),
+            ("data/a", true),
+            ("data/list/a", false),
+            ("api/cache/a", true),
+            ("api/uploads/a", false),
+            ("cache/a", false),
+            ("uploads", false),
+            ("src/a", false),
+        ] {
+            assert_eq!(ignores(root, Path::new(file)), ignored, "{file}");
+        }
+    }
+
+    #[test]
+    fn the_files_below_a_folder_are_those_that_git_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        // Of another repository, for example the settings of the user.
+        write(dir.path(), ".gitignore", b"*\n");
+        let root = &dir.path().join("shop");
+        write(root, ".git/info/exclude", b"notes.txt\n/api/drafts/\n");
+        let rules = b"exports/\napi/uploads/*\n!.gitkeep\n!terms.txt\n";
+        write(root, ".gitignore", rules);
+        for file in [
+            "api/data/2026.csv",
+            "api/data/notes.txt",
+            "api/drafts/a.txt",
+            "api/exports/2026.csv",
+            "api/uploads/.gitkeep",
+            "api/uploads/a.txt",
+            "api/uploads/terms.txt",
+            "api/.env",
+        ] {
+            write(root, file, b"text");
+        }
+        let files = files_below(&root.join("api"));
+        assert_eq!(files, ["data/2026.csv", "uploads/terms.txt"]);
+        // An archive without the data of Git: what stands in the folder itself.
+        fs::remove_dir_all(root.join(".git")).unwrap();
+        write(root, "api/.gitignore", b"/drafts/\n");
+        let files = files_below(&root.join("api"));
+        assert!(files.contains(&"exports/2026.csv".to_owned()));
+        assert!(!files.contains(&"drafts/a.txt".to_owned()));
+        // Nothing of it can be read safely.
+        write(root, ".gitignore", &vec![b'{'; 10_000]);
+        assert!(files_below(&root.join("api")).is_empty());
     }
 
     #[test]

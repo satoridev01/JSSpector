@@ -35,7 +35,7 @@ impl Session {
             credential.as_ref(),
         );
         let spec = binary_request_spec(
-            self.port,
+            self.port_of_route(),
             verb,
             &target,
             &request.headers,
@@ -101,7 +101,25 @@ impl Session {
         // response is still valid evidence, but sending it first would kill the process before the
         // not-found controls can be observed.
         let absent = self.fetch(&absent_attempt)?;
+        self.stand_up();
         let absent_sub = self.fetch(&absent_sub_attempt)?;
+        self.stand_up();
+        // Only a fixed list of endings is planted when the app starts. A handler that appends another
+        // one takes its file-found branch only when the marker file exists under that very name.
+        let planted = match &oracle.proof {
+            payload::ReadOracleProof::CraftedFixture { effective_path, .. }
+                if !self.canary.is_planted_at_start(effective_path)
+                    && self.canary.is_marker_file(effective_path) =>
+            {
+                if let Err(error) = self.plant_read_fixture(effective_path)
+                    && std::env::var_os("JSS_VERIFY_DEBUG").is_some()
+                {
+                    eprintln!("[verify] {error}");
+                }
+                Some(effective_path)
+            }
+            _ => None,
+        };
         let present = self.fetch(&present_attempt)?;
         if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
             eprintln!(
@@ -133,7 +151,22 @@ impl Session {
         let absent_sub_n = strip_request_echoes(&absent_sub, &requests);
         let differential =
             present_n != absent_n && present_n != absent_sub_n && absent_n == absent_sub_n;
-        if !self.accept_bound_effect_with_hit(differential, sink_hit) {
+        // The marker file lies in the system's folder for temporary files. An app that keeps its own
+        // files there finds it by its bare name too, however well it stays in that folder: then the
+        // difference shows no way out of it.
+        let own_folder = differential
+            && oracle.bare.as_ref().is_some_and(|(attempt, value)| {
+                self.fetch(&self.with_credential(attempt, credential))
+                    .is_some_and(|answer| {
+                        let request = [(attempt.target.as_str(), value.as_str())];
+                        strip_request_echoes(&answer, &request) == present_n
+                    })
+            });
+        if own_folder || !self.accept_bound_effect_with_hit(differential, sink_hit) {
+            // No later payload may find a file that this oracle alone has put there.
+            if let Some(path) = planted {
+                let _ = self.exec(&self.app, &["rm", "-f", path]);
+            }
             return None;
         }
         // Prefer a material confidentiality proof when the positive leg returned bytes from the
@@ -286,70 +319,70 @@ impl Session {
         credential: Option<&SessionCred>,
     ) -> Option<Reproduction> {
         let oracle = payload::delete_oracle(probe, &self.canary, self.nonce)?;
-        let present = self.with_credential(&oracle.present, credential);
-        let parent = match oracle.target_path.rfind('/') {
-            Some(at) => &oracle.target_path[..at],
-            None => oracle.dir.as_str(),
-        };
-        // `fs.rmdirSync` (and recursive helpers guarded by `isDirectory()`) only remove a directory,
-        // so plant the target and control as directories; `fs.unlink`/`fs.rm` remove a file, so plant
-        // files. Planting the wrong kind would make the removal error before any differential fires.
-        let plant = if probe.removes_dir {
-            format!(
-                "mkdir -p '{parent}' '{dir}' '{target}' '{control}'",
-                dir = oracle.dir,
-                target = oracle.target_path,
-                control = oracle.control_path,
-            )
-        } else {
-            format!(
-                "mkdir -p '{parent}' '{dir}' && : > '{target}' && : > '{control}'",
-                dir = oracle.dir,
-                target = oracle.target_path,
-                control = oracle.control_path,
-            )
-        };
+        // `fs.rmdirSync` only removes a directory, `fs.unlink` only a file. Planting the wrong kind
+        // would make the removal error before any differential fires. The app may run as another user.
+        let mut plant = format!("mkdir -p '{}' && : > '{}'", oracle.dir, oracle.control_path);
+        for payload::Planted { path, folder } in &oracle.targets {
+            let parent = path.rsplit_once('/').map_or(".", |(parent, _)| parent);
+            plant += &match folder {
+                true if probe.removes_dir => format!(" && mkdir -p '{path}'"),
+                true => {
+                    let files = payload::MANIFESTS.map(|name| format!("'{path}/{name}'"));
+                    let files = files.join(" ");
+                    format!(
+                        " && mkdir -p '{path}' && for f in {files}; do echo '{{}}' > \"$f\"; done"
+                    )
+                }
+                false => format!(" && mkdir -p '{parent}' && : > '{path}'"),
+            };
+        }
+        plant += &format!(" && chmod -R 777 '{}'", oracle.dir);
         let planted = self.exec(&self.app, &["sh", "-c", &plant]);
-        if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
-            eprintln!(
-                "[verify] delete oracle plant={planted:?} target={} target-exists={} control={} control-exists={}",
-                oracle.target_path,
-                self.file_exists(&oracle.target_path),
-                oracle.control_path,
-                self.file_exists(&oracle.control_path)
-            );
+        let debug = std::env::var_os("JSS_VERIFY_DEBUG").is_some();
+        if debug {
+            eprintln!("[verify] delete oracle plant={planted:?} in {}", oracle.dir);
         }
-        // Both planted entries must exist before the request, or the differential proves nothing.
-        if !self.file_exists(&oracle.target_path) || !self.file_exists(&oracle.control_path) {
+        // All planted entries must exist before the request, or the differential proves nothing.
+        let targets = || oracle.targets.iter().map(|target| target.path.as_str());
+        let control = oracle.control_path.as_str();
+        if !self
+            .missing(targets().chain([control]))
+            .is_some_and(|missing| missing.is_empty())
+        {
             return None;
         }
-        if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
-            eprintln!(
-                "[verify] delete oracle request={} {} target={} control={}",
-                present.verb, present.target, oracle.target_path, oracle.control_path
-            );
-        }
-        let response = self.fetch(&present);
-        let sink_hit = self.last_sink_hit.get();
-        if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
-            eprintln!(
-                "[verify] delete oracle response={response:?} target-exists={} control-exists={}",
-                self.file_exists(&oracle.target_path),
-                self.file_exists(&oracle.control_path)
-            );
-        }
-        // The target must be gone (the traversal reached it) and the control must survive (the
+        // A target must be gone (the traversal reached it) and the control must survive (the
         // removal was directed by the attacker-controlled path, not an indiscriminate wipe).
-        let removed =
-            !self.file_exists(&oracle.target_path) && self.file_exists(&oracle.control_path);
-        if !self.accept_bound_effect_with_hit(removed, sink_hit) {
-            return None;
+        let mut witness = None;
+        for attempt in &oracle.present {
+            let attempt = self.with_credential(attempt, credential);
+            let response = self.fetch(&attempt);
+            let sink_hit = self.last_sink_hit.get();
+            let look = || {
+                let gone = self.missing(targets().chain([control]))?;
+                let kept = !gone.iter().any(|path| path == control);
+                gone.into_iter().next().filter(|_| kept)
+            };
+            // The answer may come before the removal is over.
+            let gone = look().or_else(|| {
+                sink_hit
+                    .then(|| awaited(Duration::from_millis(900), look))
+                    .flatten()
+            });
+            if debug {
+                eprintln!(
+                    "[verify] delete oracle request={} {} response={response:?} gone={gone:?}",
+                    attempt.verb, attempt.target
+                );
+            }
+            if self.accept_bound_effect_with_hit(gone.is_some(), sink_hit) {
+                witness = gone.map(|gone| (attempt, gone));
+                break;
+            }
         }
-        let entry_kind = if probe.removes_dir {
-            "directory"
-        } else {
-            "file"
-        };
+        let (present, gone) = witness?;
+        let folder = oracle.targets.iter().any(|it| it.path == gone && it.folder);
+        let entry_kind = if folder { "directory" } else { "file" };
         Some(Reproduction {
             command: self.poc_command(&present),
             method: present.verb.to_owned(),
@@ -361,8 +394,8 @@ impl Session {
                 .collect(),
             body: present.body.clone(),
             evidence: format!(
-                "a canary {entry_kind} planted outside the application's base directory was removed \
-                 by the traversal request while a sibling control {entry_kind} planted alongside it \
+                "a canary {entry_kind} planted outside the application's base directory (`{gone}`) was \
+                 removed by the traversal request while a sibling control file planted alongside it \
                  survived, proving the removal opened the attacker-controlled path outside the base \
                  directory"
             ),
@@ -432,6 +465,11 @@ impl Session {
                 break;
             }
         }
+        let received = if witness.is_some() && !self.holds_a_file(&dirs) {
+            super::super::ONLY_A_FOLDER
+        } else {
+            "a new entry"
+        };
         let cleanup = format!("rm -rf {quoted}");
         let _ = self.exec(&self.app, &["sh", "-c", &cleanup]);
         let witness = witness?;
@@ -445,12 +483,12 @@ impl Session {
                 .map(|(name, value)| format!("{name}: {value}"))
                 .collect(),
             body: witness.body.clone(),
-            evidence:
-                "an empty directory planted outside the application's base directory received a new \
-                entry created by the traversal request while a sibling control directory planted \
+            evidence: format!(
+                "an empty directory planted outside the application's base directory received \
+                {received} created by the traversal request while a sibling control directory planted \
                 alongside it stayed empty, proving the create opened the attacker-controlled path \
                 outside the base directory"
-                    .to_owned(),
+            ),
             response: String::new(),
             stdout: None,
             stderr: None,
@@ -518,7 +556,7 @@ impl Session {
             credential,
         );
         let spec = binary_request_spec(
-            self.port,
+            self.port_of_route(),
             verb,
             &target,
             &request.headers,
@@ -571,7 +609,7 @@ impl Session {
         let command = format!(
             "printf %s {} | base64 -d > /tmp/jsspector.zip\n{} \\\n  --form {}",
             shell_quote(&archive_b64),
-            curl_command(&poc_request, self.port,),
+            curl_command(&poc_request, self.port_of_route()),
             shell_quote("file=@/tmp/jsspector.zip;filename=jsspector.zip;type=application/zip")
         );
         Some(Reproduction {
@@ -600,6 +638,20 @@ impl Session {
     /// Whether a path exists, is a directory, and holds no entries inside the running app container.
     /// Used by the create oracle to observe, out of band from the HTTP response, that a planted
     /// directory went from empty to holding an entry created by a traversal request.
+    /// Whether one of the planted folders has a file below it. An app may write into the folder that it
+    /// made a moment after it answers, so this looks more than once.
+    fn holds_a_file(&self, dirs: &[String]) -> bool {
+        let paths: Vec<String> = dirs.iter().map(|path| format!("'{path}'")).collect();
+        let look = format!(
+            "for turn in 1 2 3 4 5; do [ -n \"$(find {} ! -type d 2>/dev/null)\" ] && echo Y && exit; \
+             sleep 0.2; done; echo N",
+            paths.join(" ")
+        );
+        self.exec(&self.app, &["sh", "-c", &look])
+            .ok()
+            .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains('Y'))
+    }
+
     pub(super) fn dir_empty(&self, path: &str) -> bool {
         self.exec(
             &self.app,
@@ -699,9 +751,7 @@ impl Session {
     /// Used by the overwrite oracle to observe, out of band from the HTTP response, that a planted
     /// file's content was rewritten by a traversal request.
     pub(super) fn file_contents(&self, path: &str) -> Option<String> {
-        let output = self
-            .exec(&self.app, &["sh", "-c", &format!("cat '{path}'")])
-            .ok()?;
+        let output = self.exec(&self.app, &["cat", path]).ok()?;
         output
             .status
             .success()
@@ -815,16 +865,22 @@ impl Session {
         })
     }
 
-    /// Whether a path exists inside the running app container. Used by the removal oracle to observe,
-    /// out of band from the HTTP response, that a planted file was deleted by a traversal request.
+    /// Which of `paths` are not there inside the running app container. Used by the removal oracle to
+    /// observe, out of band from the HTTP response, that a planted entry was removed. `None` when the
+    /// container did not say.
+    fn missing<'a>(&self, paths: impl Iterator<Item = &'a str>) -> Option<Vec<String>> {
+        let look = "for p in \"$@\"; do [ -e \"$p\" ] || echo \"$p\"; done; echo looked";
+        let command: Vec<&str> = ["sh", "-c", look, "sh"].into_iter().chain(paths).collect();
+        let output = self.exec(&self.app, &command).ok()?;
+        let said = String::from_utf8_lossy(&output.stdout).into_owned();
+        let found = said.strip_suffix("looked\n")?;
+        Some(found.lines().map(str::to_owned).collect())
+    }
+
+    /// Whether a path exists inside the running app container.
     pub(super) fn file_exists(&self, path: &str) -> bool {
-        self.exec(
-            &self.app,
-            &["sh", "-c", &format!("test -e '{path}' && echo Y || echo N")],
-        )
-        .ok()
-        .filter(|output| output.status.success())
-        .is_some_and(|output| String::from_utf8_lossy(&output.stdout).contains('Y'))
+        self.exec(&self.app, &["test", "-e", path])
+            .is_ok_and(|output| output.status.success())
     }
 
     /// Writes the canary document at `<planted_dir>/<suffix>` inside the running app container, so a
@@ -873,45 +929,20 @@ impl Session {
     }
 
     /// Restores the exact crafted file used by a retained read differential. The effective path is
-    /// produced only by `payload::read_oracle`; still keep an explicit allowlist here because it is
-    /// interpolated into a shell command in the isolated runtime.
+    /// produced only by `payload::read_oracle`; still keep an explicit allowlist here
+    /// ([`payload::Canary::fixture_contents`]) because it is interpolated into a shell command in the
+    /// isolated runtime.
     pub(super) fn plant_read_fixture(&self, effective_path: &str) -> Result<(), String> {
-        let planted_files = self.canary.planted_files();
-        let image = self.canary.planted_image_file();
-        let planted_dir = self.canary.planted_dir();
-        let allowed_file = planted_files.iter().any(|path| path == effective_path);
-        let allowed_image = effective_path == image;
-        let allowed_suffix = effective_path
-            .strip_prefix(&format!("{planted_dir}/"))
-            .is_some_and(|suffix| {
-                !suffix.is_empty()
-                    && suffix.len() <= 256
-                    && suffix.split('/').all(|part| {
-                        !part.is_empty()
-                            && part != "."
-                            && part != ".."
-                            && part.bytes().all(|byte| {
-                                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.')
-                            })
-                    })
-            });
-        if !allowed_file && !allowed_image && !allowed_suffix {
-            return Err(format!(
-                "refusing to plant an unexpected read-oracle fixture `{effective_path}`"
-            ));
-        }
-
+        let bytes = self
+            .canary
+            .fixture_contents(effective_path)
+            .ok_or_else(|| {
+                format!("refusing to plant an unexpected read-oracle fixture `{effective_path}`")
+            })?;
         let parent = std::path::Path::new(effective_path)
             .parent()
             .and_then(std::path::Path::to_str)
             .ok_or_else(|| format!("the read-oracle fixture has no parent: `{effective_path}`"))?;
-        let bytes = if allowed_image {
-            payload::PLANTED_IMAGE_PNG.to_vec()
-        } else if allowed_suffix {
-            self.canary.planted_dir_document().into_bytes()
-        } else {
-            self.canary.planted_json_string().into_bytes()
-        };
         let encoded = base64(&bytes);
         let script = format!(
             "mkdir -p '{}' && echo {encoded} | base64 -d > '{}'",
@@ -932,11 +963,18 @@ impl Session {
 
     /// Confirms a table-identifier SQL injection by a response differential: the tainted identifier is
     /// replaced with a sub-select that the database must evaluate, returning a value it can only produce
-    /// by concatenating two string literals (absent from the request text). A plain-identifier control
+    /// by multiplying two numbers (absent from the request text). A plain-identifier control
     /// request is sent too. The injection is proved only when the computed value surfaces in the
     /// injecting response but not the control's — a bound parameter can never introduce a computed
     /// column, so this is a genuine change to the statement's meaning, not mere taint reachability.
-    pub(super) fn exercise_sql(&self, probe: &Probe, credential: Option<&SessionCred>) -> Outcome {
+    ///
+    /// The attacks that the plan mines from the source; [`Self::exercise_sql`] chooses by what
+    /// arrives at the call.
+    pub(super) fn exercise_sql_planned(
+        &self,
+        probe: &Probe,
+        credential: Option<&SessionCred>,
+    ) -> Outcome {
         // A destructive table-identifier injection (`DELETE FROM "<id>" WHERE ...`) cannot be proved
         // by a reflected sub-select (a DELETE target is a table name, never a sub-query, and a quoted
         // identifier is never evaluated) nor by a response differential (the delete echoes nothing).
@@ -995,8 +1033,8 @@ impl Session {
                     evidence: format!(
                         concat!(
                             "the tainted route identifier was replaced with a sub-select the database ",
-                            "evaluated: a value it can only produce by concatenating two string ",
-                            "literals (`{}`) appeared in the response, while a plain-identifier control ",
+                            "evaluated: a value it can only produce by multiplying two numbers ",
+                            "(`{}`) appeared in the response, while a plain-identifier control ",
                             "request did not — proving the injected text changed the statement's meaning ",
                             "rather than being passed as a bound parameter"
                         ),
@@ -1026,8 +1064,15 @@ impl Session {
                 if let (Some(falsy_a), Some(falsy_b)) =
                     (self.fetch(&falsy_a_attempt), self.fetch(&falsy_b_attempt))
                 {
+                    let volatile = &blind.volatile;
                     let reproduced =
-                        payload::sql_blind_reproduced(&truthy, &falsy_a, &falsy_b, &blind.volatile);
+                        payload::sql_blind_reproduced(&truthy, &falsy_a, &falsy_b, volatile)
+                            && self.sql_difference_stays(
+                                &truthy_attempt,
+                                &falsy_a_attempt,
+                                &falsy_a,
+                                volatile,
+                            );
                     if self.accept_bound_effect_with_hit(reproduced, truthy_hit) {
                         let attempt = &truthy_attempt;
                         return Outcome::Verified {
@@ -1078,6 +1123,18 @@ impl Session {
         Outcome::NotReproduced { tried: 2 }
     }
 
+    /// See [`payload::sql_difference_stays`].
+    fn sql_difference_stays(
+        &self,
+        truthy: &Attempt,
+        falsy: &Attempt,
+        answer: &str,
+        volatile: &[String],
+    ) -> bool {
+        let ask = |truth: bool| self.fetch(if truth { truthy } else { falsy });
+        payload::sql_difference_stays(ask, answer, volatile)
+    }
+
     /// Confirms a value-position SQL injection (`WHERE email = '${x}'`) by a boolean differential: the
     /// tainted value breaks out of the enclosing quote and appends an always-true boolean before a
     /// comment that neutralizes the statement's tail, so the statement's `WHERE` matches regardless of
@@ -1119,7 +1176,8 @@ impl Session {
             else {
                 continue;
             };
-            let reproduced = payload::sql_blind_reproduced(&truthy, &falsy_a, &falsy_b, &[]);
+            let reproduced = payload::sql_blind_reproduced(&truthy, &falsy_a, &falsy_b, &[])
+                && self.sql_difference_stays(&truthy_attempt, &falsy_a_attempt, &falsy_a, &[]);
             if self.accept_bound_effect_with_hit(reproduced, truthy_hit) {
                 let attempt = &truthy_attempt;
                 return Outcome::Verified {
@@ -1324,6 +1382,13 @@ impl Session {
         let cases: Vec<payload::NosqlCase> = payload::nosql_cases(probe, &self.canary, self.nonce)
             .into_iter()
             .map(|mut case| {
+                // A store inside of the app speaks an older MongoDB, without `$eq`: MarsDB and NeDB refuse
+                // it. A list of the absent value alone matches as little everywhere.
+                if self.db.is_none() {
+                    let none = serde_json::json!({ "$in": [case.absent] });
+                    let asked = payload::nosql_question(probe, &case.field, &none, self.nonce, 0);
+                    case.match_none_eq = asked.0;
+                }
                 case.match_all = self.with_credential(&case.match_all, credential);
                 case.match_none_eq = self.with_credential(&case.match_none_eq, credential);
                 case.match_none_in = self.with_credential(&case.match_none_in, credential);
@@ -1338,7 +1403,7 @@ impl Session {
         // supply a reachable record. Plant one derived from the sink's own query — observed by
         // profiling a benign request — so the match-all/match-none differential has a document to move.
         if probe.nosql_lookup && !probe.nosql_inserts_before_sink && self.db.is_some() {
-            self.seed_nosql_lookup_record(&cases);
+            self.seed_nosql_lookup_record(&cases, "jss_lookup_seed");
         }
         // A write-after-find sink (`const r = await User.findOne({ code }); if (r) await
         // User.updateOne({ _id: r._id }, ...)`) never varies its HTTP response on the lookup, so the
@@ -1378,31 +1443,54 @@ impl Session {
             self.seed_profiled_collections();
             self.seed_db();
         }
+        // A store inside of the app has no server that shows its records. There the answer has to tell, and
+        // a control goes first: what only the first request of all changes is no work of the operator.
+        let embedded = probe.nosql_mutates && self.db.is_none();
         for case in &cases {
+            let mut before = None;
+            if embedded {
+                self.stand_up();
+                before = self.fetch_meta(&case.match_none_eq);
+                if before.is_none() {
+                    continue;
+                }
+            }
+            self.stand_up();
             let Some((match_all, match_all_status, match_all_cookies)) =
                 self.fetch_meta(&case.match_all)
             else {
                 continue;
             };
             let match_all_hit = self.last_sink_hit.get();
+            self.stand_up();
             let (
                 Some((match_none_eq, match_none_eq_status, match_none_eq_cookies)),
                 Some((match_none_in, match_none_in_status, match_none_in_cookies)),
-            ) = (
-                self.fetch_meta(&case.match_none_eq),
-                self.fetch_meta(&case.match_none_in),
-            )
+            ) = (self.fetch_meta(&case.match_none_eq), {
+                self.stand_up();
+                self.fetch_meta(&case.match_none_in)
+            })
             else {
                 continue;
             };
-            let reproduced = nosql_response_proves_impact(
-                &probe.path,
-                (&match_all, match_all_status, &match_all_cookies),
-                (&match_none_eq, match_none_eq_status, &match_none_eq_cookies),
-                (&match_none_in, match_none_in_status, &match_none_in_cookies),
-                &case.absent,
-                credential.is_some(),
-            );
+            let changed = embedded
+                && match_all_status.is_some_and(|status| (200..300).contains(&status))
+                && changed_records(&match_all).is_some_and(|count| count > 0)
+                && changed_records(&match_none_eq) == Some(0)
+                && changed_records(&match_none_in) == Some(0);
+            let answer = |body: &str| payload::nosql_answer(body, &[&case.absent]);
+            let steady =
+                before.is_none_or(|(before, _, _)| answer(&before) == answer(&match_none_eq));
+            let reproduced = steady
+                && (changed
+                    || nosql_response_proves_impact(
+                        &probe.path,
+                        (&match_all, match_all_status, &match_all_cookies),
+                        (&match_none_eq, match_none_eq_status, &match_none_eq_cookies),
+                        (&match_none_in, match_none_in_status, &match_none_in_cookies),
+                        &case.absent,
+                        credential.is_some(),
+                    ));
             if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
                 eprintln!(
                     "[verify] nosql differential field={} match-all-status={match_all_status:?} match-all-cookies={match_all_cookies:?} match-none-eq-status={match_none_eq_status:?} match-none-eq-cookies={match_none_eq_cookies:?} match-none-in-status={match_none_in_status:?} match-none-in-cookies={match_none_in_cookies:?} reproduced={reproduced}",
@@ -1424,7 +1512,19 @@ impl Session {
                     &case.field,
                     &operator_siblings,
                     probe.body_query_override.is_some(),
+                    if self.db.is_none() {
+                        "`$in: [<absent>]`, `$in: []`"
+                    } else {
+                        "`$eq`, `$in: []`"
+                    },
                 );
+                if changed {
+                    evidence.push_str(&format!(
+                        "; by its own answer the application changed {} records for it and none for the controls, \
+                         one of which was sent before it",
+                        changed_records(&match_all).unwrap_or_default()
+                    ));
+                }
                 if authentication_endpoint(&probe.path) {
                     evidence.push_str(
                         "; the match-all response issued an authentication credential that neither match-none control received",
@@ -1454,7 +1554,11 @@ impl Session {
                         output_safety: transcript.map(|_| "oracle-proof".to_owned()),
                         controls: vec![
                             control_observation(
-                                "match-none $eq",
+                                if self.db.is_none() {
+                                    "match-none $in with an absent value"
+                                } else {
+                                    "match-none $eq"
+                                },
                                 &case.match_none_eq,
                                 &match_none_eq,
                             ),
@@ -1487,8 +1591,10 @@ impl Session {
             let _ = self.fetch(&case.match_all);
             let match_all_hit = self.last_sink_hit.get();
             let all = self.nosql_identity_document_digest(all_id, &case.identity)?;
+            self.stand_up();
             let _ = self.fetch(&case.match_none_eq);
             let eq = self.nosql_identity_document_digest(eq_id, &case.identity)?;
+            self.stand_up();
             let _ = self.fetch(&case.match_none_in);
             let in_empty = self.nosql_identity_document_digest(in_id, &case.identity)?;
             let reproduced =
@@ -1600,6 +1706,7 @@ impl Session {
     /// operator and not to the request's own insert or to nondeterministic state.
     pub(super) fn nosql_state_differential(&self, cases: &[payload::NosqlCase]) -> Option<Outcome> {
         for case in cases {
+            self.stand_up();
             // A write-oriented oracle must be repeatable: fix proof runs candidate/original/
             // candidate in the same isolated session. Snapshot the freshly seeded application
             // documents and restore them after every branch so a one-shot reset token, invite or
@@ -1617,12 +1724,14 @@ impl Session {
                 // The operator changed no pre-existing document for this case; nothing to attribute.
                 continue;
             }
+            self.stand_up();
             let before_eq = self.nosql_state_digest(exclude)?;
             let _ = self.fetch(&case.match_none_eq);
             let after_eq = self.nosql_state_digest(exclude)?;
             if !self.nosql_state_restore(&checkpoint) {
                 return None;
             }
+            self.stand_up();
             let before_in = self.nosql_state_digest(exclude)?;
             let _ = self.fetch(&case.match_none_in);
             let after_in = self.nosql_state_digest(exclude)?;
@@ -1836,7 +1945,28 @@ fn nosql_response_proves_impact(
         && !issued_session(match_none_in.0, match_none_in.2)
 }
 
-fn authentication_endpoint(path: &str) -> bool {
+/// How many records a store says that it changed or removed, where the application answers with what the store
+/// told it: `{ "modified": 3 }`, `{ "nRemoved": 1 }`, or the bare number.
+fn changed_records(body: &str) -> Option<u64> {
+    const NAMES: [&str; 11] = [
+        "modified",
+        "nModified",
+        "modifiedCount",
+        "deleted",
+        "deletedCount",
+        "nRemoved",
+        "removed",
+        "updated",
+        "numAffected",
+        "numReplaced",
+        "numRemoved",
+    ];
+    let answer: serde_json::Value = serde_json::from_str(body.trim()).ok()?;
+    let named = NAMES.iter().find_map(|name| answer.get(name)?.as_u64());
+    answer.as_u64().or(named)
+}
+
+pub(super) fn authentication_endpoint(path: &str) -> bool {
     path.split(['?', '#'])
         .next()
         .unwrap_or(path)
@@ -1853,7 +1983,7 @@ fn issued_session(body: &str, cookies: &[String]) -> bool {
     payload::extract_bearer_token(body).is_some() || payload::session_cookie_pair(cookies).is_some()
 }
 
-fn include_response_headers(command: String) -> String {
+pub(super) fn include_response_headers(command: String) -> String {
     if command.contains(" --include") {
         command
     } else {
@@ -1880,8 +2010,8 @@ fn path_case_variants(path: &str) -> Vec<String> {
 #[cfg(test)]
 mod oracle_tests {
     use super::{
-        include_response_headers, nosql_response_proves_impact, path_case_variants,
-        sensitive_file_prefix,
+        changed_records, include_response_headers, nosql_response_proves_impact,
+        path_case_variants, sensitive_file_prefix,
     };
 
     const NO_COOKIES: &[String] = &[];
@@ -1908,6 +2038,21 @@ mod oracle_tests {
             "18ebdf4eae3bee68012fb800",
             false,
         ));
+    }
+
+    #[test]
+    fn a_store_says_how_many_records_it_changed() {
+        for (body, count) in [
+            (r#"{"modified":28,"original":[{"n":1}]}"#, Some(28)),
+            (r#"{"n":3,"nModified":0,"ok":1}"#, Some(0)),
+            (r#"{"deletedCount":2}"#, Some(2)),
+            ("4", Some(4)),
+            (r#"{"count":4}"#, None),
+            (r#"{"updated":[{"a":1}]}"#, None),
+            ("changed 4", None),
+        ] {
+            assert_eq!(changed_records(body), count, "{body}");
+        }
     }
 
     #[test]

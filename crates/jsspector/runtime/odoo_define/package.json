@@ -1,0 +1,10 @@
+{
+  "name": "jsspector-odoo-define-runtime",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Pinned, tool-owned DOM and OWL dependencies for local generated Odoo bundle verification",
+  "dependencies": {
+    "@odoo/owl": "3.0.0-beta.3",
+    "jsdom": "26.1.0"
+  }
+}

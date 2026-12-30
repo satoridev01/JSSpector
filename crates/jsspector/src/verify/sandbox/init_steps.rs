@@ -1,5 +1,5 @@
 //! The first-run steps a deployment takes before it starts its server: applying the database
-//! schema.
+//! schema. Beside them, the stand-in that keeps Next's builds in production mode.
 //!
 //! An app whose tables come from migrations starts against an empty database in the sandbox and
 //! listens fine, but every route that touches a table answers 500 (`relation "users" does not
@@ -51,7 +51,7 @@ fn declares(manifest: &serde_json::Value, name: &str) -> bool {
 
 /// Whether a script body only applies existing migrations, rather than creating, resetting or
 /// seeding: `prisma migrate dev` creates one and may prompt, `migrate reset` drops the data.
-fn applies_migrations(body: &str) -> bool {
+pub(super) fn applies_migrations(body: &str) -> bool {
     let body = body.to_ascii_lowercase();
     ![
         "migrate dev",
@@ -75,20 +75,106 @@ fn has_entries(dir: &std::path::Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some())
 }
 
-/// The shell steps, in order, that apply the app's database schema before it starts.
+/// Makes `next build` and `next start` run in production mode, whatever `NODE_ENV` says. The
+/// sandbox runs apps in development mode, in which the build that follows a changed file and the
+/// server of a build both come out broken and answer every route with 500. `next dev` keeps the
+/// mode. It stands in the place of the project's `next` launcher, here or in a workspace above, so
+/// that it also holds for a command that is run in the container later. The stand-in reads as shell
+/// and as JavaScript, since some scripts give the launcher to `node`. A launcher that cannot be
+/// replaced stays as it is.
+const NEXT_IN_PRODUCTION: &str = r#"{ d=$PWD; while [ -n "$d" ]; do n=$d/node_modules/.bin/next; [ -f "$n" ] && [ ! -e "$n.jss-own" ] && printf '#!/bin/sh\n":" //; case "$1" in build|start) export NODE_ENV=production;; esac; exec "$0.jss-own" "$@"\nif (["build", "start"].includes(process.argv[2])) process.env.NODE_ENV = "production";\nrequire(process.argv[1] + ".jss-own");\n' >"$n.jss-new" && chmod +x "$n.jss-new" && mv "$n" "$n.jss-own" && mv "$n.jss-new" "$n"; d=${d%/*}; done; }"#;
+
+/// Clerk's server packages, each with the names under which it reads its publishable and its secret
+/// key.
+const CLERK_PACKAGES: [(&str, &str, &str); 11] = {
+    const PUBLIC: &str = "CLERK_PUBLISHABLE_KEY";
+    const SECRET: &str = "CLERK_SECRET_KEY";
+    [
+        ("@clerk/express", PUBLIC, SECRET),
+        ("@clerk/fastify", PUBLIC, SECRET),
+        ("@clerk/backend", PUBLIC, SECRET),
+        ("@clerk/clerk-sdk-node", PUBLIC, SECRET),
+        ("@clerk/remix", PUBLIC, SECRET),
+        ("@clerk/react-router", PUBLIC, SECRET),
+        ("@clerk/tanstack-react-start", PUBLIC, SECRET),
+        ("@hono/clerk-auth", PUBLIC, SECRET),
+        ("@clerk/nextjs", "NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY", SECRET),
+        ("@clerk/astro", "PUBLIC_CLERK_PUBLISHABLE_KEY", SECRET),
+        (
+            "@clerk/nuxt",
+            "NUXT_PUBLIC_CLERK_PUBLISHABLE_KEY",
+            "NUXT_CLERK_SECRET_KEY",
+        ),
+    ]
+};
+
+/// A publishable key of the form that Clerk reads: the base64 of a host and a `$`. The host
+/// resolves nowhere. It is the key of a live instance, which unlike a development one sends no
+/// visitor without a session away to fetch one.
+const CLERK_PUBLIC_VALUE: &str = "pk_live_anNzLWZpbGxlci50ZXN0JA==";
+
+/// Clerk's middleware stands in front of every route, and refuses each request while it has no
+/// keys: a key that the app never reads itself, so that nothing else gives it. With keys of the
+/// right form, a visitor without a session is signed out, as on an installation. A key that is
+/// already set stays.
+fn clerk_keys(manifest: &serde_json::Value) -> Option<String> {
+    let mut keys: Vec<(&str, &str)> = Vec::new();
+    for (_, public, secret) in CLERK_PACKAGES
+        .iter()
+        .filter(|(package, _, _)| declares(manifest, package))
+    {
+        for key in [
+            (*public, CLERK_PUBLIC_VALUE),
+            (*secret, STRONG_FILLER_SECRET),
+        ] {
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    let keys: Vec<String> = keys
+        .iter()
+        .map(|(name, value)| format!("{name}=\"${{{name}:-{value}}}\""))
+        .collect();
+    (!keys.is_empty()).then(|| format!("export {}", keys.join(" ")))
+}
+
+/// The shell steps, in order, that the app needs before it starts: the keys that a library of its
+/// sign-in refuses to serve without, those that apply its database schema, and the one that keeps
+/// the builds of Next in production mode.
 pub(super) fn init_steps(app_root: &std::path::Path, pm: PackageManager) -> Vec<String> {
     let Some(manifest) = manifest(app_root) else {
         return Vec::new();
     };
+    let mut steps: Vec<String> = clerk_keys(&manifest).into_iter().collect();
+    steps.extend(schema_steps(app_root, pm, &manifest));
+    if declares(&manifest, "next") {
+        steps.push(NEXT_IN_PRODUCTION.to_owned());
+    }
+    steps
+}
+
+/// The steps that apply the app's database schema.
+fn schema_steps(
+    app_root: &std::path::Path,
+    pm: PackageManager,
+    manifest: &serde_json::Value,
+) -> Vec<String> {
     let mut steps = Vec::new();
     let schema = super::super::services::prisma_schema_files(app_root);
-    if declares(&manifest, "prisma") && !schema.is_empty() {
+    if declares(manifest, "prisma") && !schema.is_empty() {
         let migrations = schema
             .first()
             .and_then(|file| file.parent())
             .map(|dir| dir.join("migrations"));
         if migrations.is_some_and(|dir| has_entries(&dir)) {
-            steps.push("command -v prisma >/dev/null && prisma migrate deploy".to_owned());
+            // Migrations that do not apply to an empty database (one that a later commit no longer
+            // matches) left the app without tables; its schema file still says what it needs.
+            steps.push(
+                "command -v prisma >/dev/null && { prisma migrate deploy || \
+                 prisma db push --skip-generate --accept-data-loss; }"
+                    .to_owned(),
+            );
         } else {
             steps.push(
                 "command -v prisma >/dev/null && prisma db push --skip-generate --accept-data-loss"
@@ -99,7 +185,7 @@ pub(super) fn init_steps(app_root: &std::path::Path, pm: PackageManager) -> Vec<
     let drizzle_config = ["ts", "js", "mjs", "cjs", "mts", "json"]
         .iter()
         .any(|ext| app_root.join(format!("drizzle.config.{ext}")).is_file());
-    if declares(&manifest, "drizzle-kit") && drizzle_config {
+    if declares(manifest, "drizzle-kit") && drizzle_config {
         let journaled = [
             "drizzle",
             "migrations",
@@ -127,7 +213,7 @@ pub(super) fn init_steps(app_root: &std::path::Path, pm: PackageManager) -> Vec<
             .is_some_and(applies_migrations)
     }) {
         let run = match pm {
-            PackageManager::Npm => "npm run",
+            PackageManager::Npm | PackageManager::Bun => "npm run",
             PackageManager::Yarn => "yarn run",
             PackageManager::Pnpm => "pnpm run",
         };
@@ -137,9 +223,9 @@ pub(super) fn init_steps(app_root: &std::path::Path, pm: PackageManager) -> Vec<
     let knexfile = ["js", "ts", "cjs", "mjs"]
         .iter()
         .any(|ext| app_root.join(format!("knexfile.{ext}")).is_file());
-    if declares(&manifest, "knex") && knexfile {
+    if declares(manifest, "knex") && knexfile {
         steps.push("command -v knex >/dev/null && knex migrate:latest".to_owned());
-    } else if declares(&manifest, "sequelize-cli")
+    } else if declares(manifest, "sequelize-cli")
         && (app_root.join(".sequelizerc").is_file() || has_entries(&app_root.join("migrations")))
     {
         steps.push("command -v sequelize-cli >/dev/null && sequelize-cli db:migrate".to_owned());
@@ -147,13 +233,32 @@ pub(super) fn init_steps(app_root: &std::path::Path, pm: PackageManager) -> Vec<
     steps
 }
 
-/// The shell fragment that runs `steps` in the app's directory before its server starts, with the
-/// project's own tools first on `PATH`, bounded by [`INIT_TIMEOUT_S`] and never failing the launch.
-/// Its output goes to `/tmp/jss-init.log`, and one line saying how it ended to the app's log.
+/// The shell fragment that goes in front of the app's launch: the keys among `steps`, which the
+/// launching shell itself must export, the schema steps, then the stand-in for Next's launcher,
+/// which is no database step and says nothing in the log.
 pub(super) fn init_fragment(steps: &[String], install_workdir: &str) -> Option<String> {
+    let (keys, steps): (Vec<&String>, Vec<&String>) = steps
+        .iter()
+        .partition(|step| step.contains(CLERK_PUBLIC_VALUE));
+    let (next, steps): (Vec<&String>, Vec<&String>) = steps
+        .into_iter()
+        .partition(|step| *step == NEXT_IN_PRODUCTION);
+    let mut fragment: String = keys.iter().map(|step| format!("{step} && ")).collect();
+    fragment.push_str(&bounded_steps(&steps, install_workdir).unwrap_or_default());
+    if !next.is_empty() {
+        fragment.push_str(&format!("{NEXT_IN_PRODUCTION} && "));
+    }
+    (!fragment.is_empty()).then_some(fragment)
+}
+
+/// Runs `steps` with the project's own tools first on `PATH`, bounded by [`INIT_TIMEOUT_S`] and
+/// never failing the launch. Their output goes to `/tmp/jss-init.log`, and one line saying how
+/// they ended to the app's log.
+fn bounded_steps(steps: &[&String], install_workdir: &str) -> Option<String> {
     if steps.is_empty() {
         return None;
     }
+    let steps: Vec<&str> = steps.iter().map(|step| step.as_str()).collect();
     let script = format!(
         "PATH=\"$PWD/node_modules/.bin:{install_workdir}/node_modules/.bin:$PATH\"; export PATH; {}",
         steps.join("; ")
@@ -162,7 +267,8 @@ pub(super) fn init_fragment(steps: &[String], install_workdir: &str) -> Option<S
     Some(format!(
         "(if command -v timeout >/dev/null 2>&1; then timeout {INIT_TIMEOUT_S} sh -c {script}; \
          else sh -c {script}; fi >/tmp/jss-init.log 2>&1; \
-         echo \"[jsspector] database schema steps exited $?\" >&2; true) && "
+         code=$?; echo \"[jsspector] database schema steps exited $code\" >&2; \
+         [ $code = 0 ] || tail -n 8 /tmp/jss-init.log >&2; true) && "
     ))
 }
 
@@ -207,7 +313,10 @@ mod tests {
         );
         assert_eq!(
             init_steps(root, PackageManager::Npm),
-            vec!["command -v prisma >/dev/null && prisma migrate deploy".to_owned()]
+            vec![
+                "command -v prisma >/dev/null && { prisma migrate deploy || prisma db push --skip-generate --accept-data-loss; }"
+                    .to_owned()
+            ]
         );
     }
 
@@ -260,6 +369,111 @@ mod tests {
             init_steps(root, PackageManager::Npm),
             vec!["command -v drizzle-kit >/dev/null && drizzle-kit migrate".to_owned()]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn next_builds_and_serves_in_production_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "package.json", r#"{"dependencies":{"next":"16"}}"#);
+        let steps = init_steps(root, PackageManager::Npm);
+        let fragment = init_fragment(&steps, "/app").expect("a fragment");
+        // A launcher of a workspace, above the app's own directory, that says what it got.
+        write(
+            root,
+            "node_modules/.bin/next",
+            "#!/bin/sh\necho \"$NODE_ENV $*\"\n",
+        );
+        let next = root.join("node_modules/.bin/next");
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::create_dir_all(root.join("apps/web")).unwrap();
+        let run = |script: String| {
+            let output = std::process::Command::new("sh")
+                .args(["-c", &script])
+                .current_dir(root.join("apps/web"))
+                .env("NODE_ENV", "development")
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        // Twice, as at a restart of the container.
+        run(format!("{fragment}true"));
+        let said = run(format!(
+            "{fragment}for c in build start dev; do ../../node_modules/.bin/next $c -p 1; done"
+        ));
+        assert_eq!(
+            said,
+            "production build -p 1\nproduction start -p 1\ndevelopment dev -p 1\n"
+        );
+        // A launcher in JavaScript, given to `node` as some scripts do.
+        std::fs::remove_file(next.with_extension("jss-own")).unwrap();
+        write(
+            root,
+            "node_modules/.bin/next",
+            "#!/usr/bin/env node\nconsole.log(process.env.NODE_ENV, process.argv[2]);\n",
+        );
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755)).unwrap();
+        run(format!("{fragment}true"));
+        if std::process::Command::new("node")
+            .arg("-v")
+            .output()
+            .is_ok()
+        {
+            let said = run("node ../../node_modules/.bin/next build".to_owned());
+            assert_eq!(said, "production build\n");
+        }
+        // It stands beside the schema steps, not among them.
+        let with_schema: Vec<String> = std::iter::once("npm run migrate".to_owned())
+            .chain(steps)
+            .collect();
+        let fragment = init_fragment(&with_schema, "/app").expect("a fragment");
+        assert!(fragment.ends_with(&format!("true) && {NEXT_IN_PRODUCTION} && ")));
+        write(root, "package.json", r#"{"dependencies":{"express":"4"}}"#);
+        assert!(init_steps(root, PackageManager::Npm).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clerk_gets_keys_of_its_own_form_and_keeps_those_that_are_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            r#"{"dependencies":{"@clerk/express":"1","@clerk/backend":"1"}}"#,
+        );
+        let steps = init_steps(root, PackageManager::Npm);
+        let fragment = init_fragment(&steps, "/app").expect("a fragment");
+        // The launching shell exports them itself, so that the app inherits them.
+        let script =
+            format!("{fragment}exec sh -c 'echo $CLERK_PUBLISHABLE_KEY; echo $CLERK_SECRET_KEY'");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &script])
+            .env_remove("CLERK_PUBLISHABLE_KEY")
+            .env("CLERK_SECRET_KEY", "given")
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("{CLERK_PUBLIC_VALUE}\ngiven\n")
+        );
+        // Next reads the publishable key under its own name.
+        write(
+            root,
+            "package.json",
+            r#"{"dependencies":{"@clerk/nextjs":"6"}}"#,
+        );
+        let steps = init_steps(root, PackageManager::Npm);
+        assert!(steps[0].starts_with("export NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY="));
+        // A package of the browser only asks nothing of the server.
+        write(
+            root,
+            "package.json",
+            r#"{"dependencies":{"@clerk/clerk-react":"5"}}"#,
+        );
+        assert!(init_steps(root, PackageManager::Npm).is_empty());
     }
 
     #[test]

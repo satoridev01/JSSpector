@@ -259,7 +259,7 @@ def sanitized_environment(source: Mapping[str, str] | None = None) -> dict[str, 
 @dataclass(frozen=True)
 class PeerReviewConfig:
     claude_cli: str = "claude"
-    model: str = "claude-opus-5-5"
+    model: str = "claude-sonnet-5-6"
     reasoning_effort: str = "medium"
     timeout_s: int = 600
     terminate_grace_s: int = 15
@@ -278,6 +278,7 @@ class ReviewBundle:
     fingerprint: str
     artifact_sha256: str
     fix_diff_sha256: str | None
+    regression_test_sha256: str | None
     recipe_stage_sha256: str | None
     exploit_recipe_stage_sha256: str | None
     evidence: Path
@@ -314,6 +315,7 @@ class PeerReviewVerdict:
     exploit_recipe_stage_sha256: str | None = None
     exploit_recipe_anonymous: bool = False
     exploit_recipe_safe_to_publish: bool = False
+    regression_test_sha256: str | None = None
 
     @property
     def publishable(self) -> bool:
@@ -437,6 +439,7 @@ def verdict_schema() -> dict[str, Any]:
                 "required": [
                     "status",
                     "diff_sha256",
+                    "regression_test_sha256",
                     "exploit_blocked",
                     "legitimate_behavior_preserved",
                     "tests",
@@ -445,6 +448,12 @@ def verdict_schema() -> dict[str, Any]:
                 "properties": {
                     "status": {"type": "string", "enum": sorted(FIX_STATUSES)},
                     "diff_sha256": {
+                        "anyOf": [
+                            {"type": "null"},
+                            {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        ]
+                    },
+                    "regression_test_sha256": {
                         "anyOf": [
                             {"type": "null"},
                             {"type": "string", "pattern": "^[0-9a-f]{64}$"},
@@ -516,10 +525,11 @@ errors, pre-existing values, file-existence-only oracles, callbacks unrelated to
 execution and missing authentication differentials. If a patch exists,
 verify that it applies to the exact reviewed commit, stops the original exploit for the intended
 reason, preserves legitimate behavior, passes relevant tests and resists a small CWE-specific
-bypass matrix. Reject route removal, startup breakage and output suppression. Return concrete
-evidence references, distinguish operational failure from refutation, and never invent a successful
-exploit or fix. `reproduced` means that the trusted controller evidence or your own replay proves
-the exploit dynamically; it does not require you to repeat an already complete controller replay.""",
+bypass matrix. Reject route removal, startup breakage and output suppression. If a regression test
+comes with the patch, review it as strictly. Return concrete evidence references, distinguish
+operational failure from refutation, and never invent a successful exploit or fix. `reproduced`
+means that the trusted controller evidence or your own replay proves the exploit dynamically; it
+does not require you to repeat an already complete controller replay.""",
     ),
 }
 
@@ -660,6 +670,18 @@ Rules:
   its benign control was preserved. Such a controller-proven fix does not need a second dynamic run
   when its exact diff hash matches, source inspection supports the claimed cause, and a small
   CWE-specific bypass matrix finds no bypass. Otherwise replay it or hold_inconclusive.
+- `fix.regression_test` with `outcome=proven` is a new file that is delivered with the fix for the
+  project's own test suite: the controller saw it fail on the reviewed commit and pass with the
+  fix. Approve it only when its attack cases check the vulnerable behavior itself, its normal case
+  is a real use of the same entry, it does no harm where it runs, it cleans up, and it names
+  nothing of the verification sandbox, no secret and no outside service. To approve it, return the
+  evidence's `regression_test_sha256` in `fix.regression_test_sha256`; else return null there and
+  say why in `dissent`. A bad test alone is no reason to reject the fix.
+  In a project without tests, or with a runner that the scanner does not know, it is a file for
+  Node's own runner, which `fix.regression_test.command` starts. It may start the app as a process
+  of its own and end it, or give a database a stand-in.
+- `fix.test_suite` is what the project's own tests answered. Only `passed` and `no-new-failures`
+  mean that they ran with the fix.
 - A timeout/build failure is hold_inconclusive, never delete_false_positive.
 - delete_false_positive requires a concrete refutation and at least two independent negative
   controls recorded in the verdict. A refutation shows the evidence itself is wrong: the request
@@ -671,6 +693,16 @@ Rules:
   argument in `dissent`, citing the project's documented contract when one exists, and decide on
   the evidence as for any other finding. The dissent travels with the published issue, so its
   reader can weigh it.
+- One thing is not a flaw: what the program does on purpose. Hold it (hold_inconclusive, never
+  delete_false_positive, with a `dissent` entry that begins `by-design:` and cites the lines) only
+  when all of this is shown: the request's value is the whole statement, command, address, path or
+  template, with nothing of the program's own around it (a console, a webhook tester, a file
+  manager, a template preview); the project's own code, tests or texts say that it is meant to be;
+  the program does not check the value; and only an administrator or owner of the installation
+  reaches it (where anybody signs up, the owner of a project is anybody; what a GET runs or renders
+  from its query a link can send, so it is never held for this). When it is
+  meant but anybody reaches it, or anybody who signs up, and it gives more than its purpose, decide
+  as for any other finding and say in the first sentence of `dissent` that the feature is intended.
 - `precedents`, when present, are earlier verdicts on this same finding. Keep the earlier decision
   unless you name, in `dissent`, the evidence that differs now.
 - `recipe` describes the optional fix recipe and may promote only with a verified fix. Choose
@@ -711,6 +743,16 @@ def _prior_error_section(prior_errors: Sequence[str]) -> str:
         "\nThe controller rejected your earlier verdict on this exact evidence as invalid:\n"
         f"{listed}\nReturn a verdict that satisfies the rules below; do not repeat it.\n"
     )
+
+
+def regression_test_sha256(fix: Any) -> str | None:
+    """Identity of the test that a fix delivers, if it has one."""
+
+    test = fix.get("regression_test") if isinstance(fix, Mapping) else None
+    if not isinstance(test, Mapping) or test.get("outcome") != "proven":
+        return None
+    content = test.get("content")
+    return _text_sha256(content) if isinstance(content, str) and content else None
 
 
 def prepare_review_bundle(
@@ -772,6 +814,7 @@ def prepare_review_bundle(
     fix_diff_sha256 = (
         _text_sha256(fix_diff) if isinstance(fix_diff, str) and fix_diff else None
     )
+    test_sha256 = regression_test_sha256(selected_fix)
     source_contexts, source_context_omissions = _bounded_source_contexts(
         subject, selected
     )
@@ -791,6 +834,8 @@ def prepare_review_bundle(
         "source_contexts": source_contexts,
         "source_context_omissions": source_context_omissions,
         "report": filtered_report,
+        # Evidence without a test keeps its digest, and with it the verdict in the durable cache.
+        **({"regression_test_sha256": test_sha256} if test_sha256 else {}),
     }
     # The digest binds the verdict and receipt to this exact evidence.  The controller records it
     # itself; the reviewer never sees, copies or checks it.
@@ -811,6 +856,7 @@ def prepare_review_bundle(
         fingerprint=fingerprint,
         artifact_sha256=digest,
         fix_diff_sha256=fix_diff_sha256,
+        regression_test_sha256=test_sha256,
         recipe_stage_sha256=recipe_stage_sha256,
         exploit_recipe_stage_sha256=exploit_recipe_stage_sha256,
         evidence=evidence,
@@ -960,6 +1006,12 @@ def validate_verdict(
         bundle.fix_diff_sha256 is None or diff_sha256 != bundle.fix_diff_sha256
     ):
         raise ValueError("peer-review verified fix diff hash does not match evidence")
+    # Verdicts from before fixes had a test do not have this field.
+    test_sha256 = fix.get("regression_test_sha256")
+    if test_sha256 is not None and (
+        fix_status != "verified" or test_sha256 != bundle.regression_test_sha256
+    ):
+        raise ValueError("peer-review regression test hash does not match evidence")
     if not isinstance(fix.get("exploit_blocked"), bool) or not isinstance(
         fix.get("legitimate_behavior_preserved"), bool
     ):
@@ -1074,6 +1126,7 @@ def validate_verdict(
         exploit_recipe_stage_sha256=exploit_recipe_stage_sha256,
         exploit_recipe_anonymous=exploit_recipe["anonymous"],
         exploit_recipe_safe_to_publish=exploit_recipe["safe_to_publish"],
+        regression_test_sha256=test_sha256,
         dissent=dissent,
         operational_errors=operational_errors,
         raw=root,
@@ -1198,10 +1251,17 @@ def _normalize_controller_fields(
             if isinstance(item, dict) and item.get("agent") in durations:
                 item["duration_ms"] = durations[item["agent"]]
     fix = value.get("fix")
-    if isinstance(fix, dict) and fix.get("status") == "verified":
+    if isinstance(fix, dict):
+        verified = fix.get("status") == "verified"
         # The model decides whether the fix is verified; the controller authors the identity of
         # the exact diff being approved. Cached verdict validation enforces the same binding.
-        fix["diff_sha256"] = bundle.fix_diff_sha256
+        if verified:
+            fix["diff_sha256"] = bundle.fix_diff_sha256
+        # The same for its test: a hash means approved. Without the fix it is of no use.
+        approved = verified and fix.get("regression_test_sha256") is not None
+        fix["regression_test_sha256"] = (
+            bundle.regression_test_sha256 if approved else None
+        )
     for field, stage_sha256 in (
         ("recipe", bundle.recipe_stage_sha256),
         ("exploit_recipe", bundle.exploit_recipe_stage_sha256),
@@ -1292,7 +1352,7 @@ def run_peer_review(
     environment: Mapping[str, str] | None = None,
     cancel_event: threading.Event | None = None,
 ) -> PeerReviewRun:
-    """Run Claude Opus under an external hard deadline and return a validated verdict."""
+    """Run the reviewing model under an external hard deadline and return a validated verdict."""
 
     config = config or PeerReviewConfig()
     started = time.monotonic()

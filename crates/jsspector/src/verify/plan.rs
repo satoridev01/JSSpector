@@ -2,12 +2,20 @@
 //! request against the app in a container (see [`super::sandbox`]); this module only works out
 //! what to send and how to tell a reproduction from a miss, so it can be unit-tested on its own.
 
-use jss_core::{Auth, Finding, VulnClass};
+use jss_core::{Auth, Finding, LooseCheck, VulnClass};
 
 mod auth;
 pub(super) use auth::*;
+mod inputs;
+mod messages;
+mod own_page;
+pub(super) use inputs::{other_entries, settle_element};
+pub(super) use own_page::*;
+mod ways_in;
+pub(super) use ways_in::*;
 
 use super::mcp::McpHints;
+use super::page_input::PageInput;
 
 /// Where in the request a tainted value enters, read from the finding's source expression
 /// (`req.query.name`, `req.body.path`, `req.params.id`, `req.headers['x']`, `req.url`).
@@ -219,6 +227,8 @@ pub struct Probe {
     /// builder can put the tainted value in its text part and provide harmless file parts for the
     /// siblings needed to reach the sink. `None` for JSON, urlencoded and raw bodies.
     pub multipart: Option<MultipartForm>,
+    /// The library that stands between the value and what it does.
+    pub through: Through,
     /// For a command-injection sink, the shell quote character the tainted value is interpolated
     /// inside when the command string is built (`exec('open "' + folder + '"')` -> `"`,
     /// `exec("ping '" + host + "'")` -> `'`). The payload must first close that quote before its
@@ -240,7 +250,8 @@ pub struct Probe {
     /// *same* value across the match-all and match-none probes (and match that seeded record) instead
     /// of a per-probe-unique one. `false` for an insert-style sink (registration), which keeps the
     /// per-probe-unique fillers that avoid unique-key collisions, and for every non-NoSQL class.
-    /// Derived from the sink API only.
+    /// Derived from the sink API only. Also `true` for a code injection into such a filter
+    /// (`find({ $where: 'this.a == ' + id })`), whose condition decides about the same records.
     pub nosql_lookup: bool,
     /// Whether the handler inserts a request-derived document before reaching the lookup sink. Such
     /// probes need distinct identity siblings even though the sink itself filters existing records,
@@ -267,6 +278,9 @@ pub struct Probe {
     /// mined; a non-negated `url.includes("169.254.169.254")` is a blocklist and is left out. Mined
     /// from the handler source only; empty when the handler gates the URL on no such substring.
     pub allow_tokens: Vec<String>,
+    /// The check before a redirect or an outbound request that other hosts pass too, as the
+    /// finding's trace tells it: the attacker's address must carry one of its texts.
+    pub loose_check: Option<LooseCheck>,
     /// The literal delimiter a handler requires immediately around the tainted value before it
     /// reaches the sink (see [`TextWrap`]). `None` for the common case where the value reaches the
     /// sink unwrapped. Mutually exclusive with [`Self::envelope`]/[`Self::doc_envelope`] (which pack
@@ -300,6 +314,8 @@ pub struct Probe {
     /// secret written in the code, or send it unsigned (`none`). Mined from the finding and the
     /// handler source only.
     pub token_forge: Option<TokenForge>,
+    /// For a finding at the page of a headless browser: what the browser gets of the value.
+    pub page: Option<PageInput>,
 }
 
 /// How to shape an array-of-objects body field whose element property reaches the sink (see
@@ -310,6 +326,14 @@ pub enum TokenForge {
     Secret(String),
     /// No signature at all (`alg: none`).
     Unsigned,
+    /// The private key of the app's own tokens, and the algorithm that the app names for it.
+    Key { pem: String, alg: Option<String> },
+    /// HMAC-SHA256 with the text of the public key, where the token chooses the algorithm.
+    PublicKey(String),
+    /// Each of these, one after the other.
+    Any(Vec<TokenForge>),
+    /// Signed already.
+    Ready(Vec<super::forging::Token>),
 }
 
 /// [`Probe::element_body`]).
@@ -358,6 +382,7 @@ impl Probe {
             alt_paths: Vec::new(),
             auth: None,
             multipart: None,
+            through: Through::Nothing,
             cmd_quote: None,
             cmd_dir_segment: false,
             nosql_lookup: false,
@@ -365,13 +390,23 @@ impl Probe {
             nosql_mutates: false,
             decode_base64: None,
             allow_tokens: Vec::new(),
+            loose_check: None,
             stored_write: None,
             query_dispatch: Vec::new(),
             text_wrap: None,
             mcp: None,
             element_body: None,
             token_forge: None,
+            page: None,
         }
+    }
+
+    /// The probe for an app that puts `name` behind the value in a path: the name of a file in the
+    /// folder that the value names (`/notes/index.md`), or the end of the file's own name (`.log`).
+    pub fn with_the_name_behind(mut self, name: &str) -> Self {
+        self.read_suffix = name.strip_prefix('/').map(str::to_owned);
+        self.read_filename_suffix = self.read_suffix.is_none().then(|| name.to_owned());
+        self
     }
 
     /// Fills in, for a call that is not an HTTP request, what its class needs beyond the payload's
@@ -390,9 +425,11 @@ impl Probe {
         self.read_filename_suffix = path_class
             .then(|| source.and_then(|src| appended_filename_suffix(src, &tainted)))
             .flatten();
-        self.removes = path_class && sink_removes(&finding.sink.api);
+        self.removes =
+            path_class && (sink_removes(&finding.sink.api) || sink_moves(&finding.sink.api));
         self.removes_dir = path_class && sink_removes_dir(&finding.sink.api);
-        self.creates = path_class && sink_creates(&finding.sink.api);
+        self.creates =
+            path_class && (sink_creates(&finding.sink.api) || sink_moves(&finding.sink.api));
         self.removed_child_marker = self
             .removes
             .then(|| {
@@ -412,6 +449,8 @@ impl Probe {
                 .iter()
                 .any(|step| step.note.contains("path.dirname"));
         }
+        self.page = PageInput::of(finding);
+        self.loose_check = loose_check(finding);
         if finding.class == VulnClass::Ssrf {
             self.allow_tokens = source
                 .map(|src| {
@@ -503,7 +542,57 @@ impl AuthBootstrap {
 pub struct MultipartForm {
     pub fields: Vec<String>,
     pub file_fields: Vec<String>,
+    /// The payload is not a text field but what an uploaded file holds (`req.file.buffer`).
+    pub document: Option<Document>,
 }
+
+/// A library that takes the value in a way of its own, so that the payloads have to be made for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Through {
+    Nothing,
+    /// The code that the value becomes is run by the package `notevil`, a language of its own that
+    /// is meant to keep it from the program: only what gets out of it into the program counts.
+    Notevil,
+    /// The value is an option of EJS, which writes it into the code of a page.
+    EjsOption,
+    /// The value is the `layout` of a Handlebars page: a file below the folder of the views, whose
+    /// name gets the ending of a template when it has none.
+    PageLayout,
+}
+
+impl Through {
+    fn of(finding: &Finding) -> Self {
+        let api = finding.sink.api.as_str();
+        let renders = matches!(api, "res.render" | "response.render");
+        match finding.class {
+            VulnClass::CodeInjection if api.starts_with("notevil") => Self::Notevil,
+            VulnClass::TemplateInjection if renders => Self::EjsOption,
+            VulnClass::PathTraversal if renders => Self::PageLayout,
+            _ => Self::Nothing,
+        }
+    }
+}
+
+/// An uploaded file that holds the payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Document {
+    /// Its name: a route often takes a file by what its name ends with.
+    pub name: String,
+    /// The fields of the form that it is tried in: the one that the route names, or the usual ones.
+    pub fields: Vec<String>,
+}
+
+/// The names that the field of an uploaded file usually has.
+pub const UPLOAD_FIELDS: [&str; 8] = [
+    "file",
+    "upload",
+    "avatar",
+    "image",
+    "photo",
+    "attachment",
+    "document",
+    "files",
+];
 
 /// How to drive a nested-write prototype-pollution sink (`obj[outer][inner] = v`). Both keys are
 /// attacker-controlled request inputs; the verifier drives the outer with `__proto__` (so the write
@@ -640,11 +729,11 @@ impl Probe {
     /// validates them before the sink; without a value the request is rejected or errors early
     /// (`axios` rejects an outbound header set to `undefined`). `None` for a path segment, whole
     /// body or raw URL.
-    pub fn entry_part(&self) -> Option<(&'static str, &str)> {
+    pub fn entry_part(&self) -> Option<(&'static str, String)> {
         match &self.entry {
-            Entry::Query(name) => Some(("query", name)),
-            Entry::Body(Some(name)) => Some(("body", name)),
-            Entry::Header(name) => Some(("headers", name)),
+            Entry::Query(_) => Some(("query", self.entry.top()?)),
+            Entry::Body(_) => Some(("body", self.entry.top()?)),
+            Entry::Header(name) => Some(("headers", name.clone())),
             _ => None,
         }
     }
@@ -655,6 +744,9 @@ impl Probe {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Plan {
     Http(Box<Probe>),
+    /// A library/file-import sink driven by a data-only plan supplied at verification time.
+    /// The verifier, rather than the plan, owns the runtime and pollution oracle.
+    Library,
     Browser(BrowserProbe),
     /// A server-reflected XSS: the attacker value arrives over HTTP and the server writes it into the
     /// HTML response it renders (`c.html`, a template string), so it runs in the victim's browser.
@@ -692,9 +784,31 @@ pub struct ReflectedXss {
     /// segment, or the raw URL) the browser delivers by navigating, or a named body field it
     /// delivers by submitting the request.
     pub entry: Entry,
+    /// The other fields the handler asks for before it writes the page (`if (error) return ...`),
+    /// sent beside the payload: in the query for a query input, in the body for a body field.
+    pub others: Vec<(String, String)>,
     /// For a route behind login: how the sandbox signs in as an ordinary user first, through the
     /// app's own registration and login routes, and carries that session into the browser.
     pub auth: Option<AuthBootstrap>,
+    /// The app's code in the browser writes the value, not its server: `path` is an address of the
+    /// router there (`/#/search`), which the server may never see, and this is what takes the value.
+    pub in_browser: Option<BrowserSink>,
+}
+
+impl ReflectedXss {
+    /// The request for the page, as the one of any other route.
+    pub fn request(&self) -> Probe {
+        Probe {
+            siblings: self.others.clone(),
+            auth: self.auth.clone(),
+            ..Probe::call(
+                self.method,
+                self.path.clone(),
+                self.entry.clone(),
+                VulnClass::Xss,
+            )
+        }
+    }
 }
 
 /// A finding whose attacker input is the page's own URL and whose sink runs in the browser: the
@@ -756,6 +870,9 @@ pub fn plan(finding: &Finding) -> Result<Plan, Skip> {
 /// header the handler reads in a URL/host position. `None` source falls back to finding fields
 /// alone.
 pub fn plan_with_source(finding: &Finding, source: Option<&str>) -> Result<Plan, Skip> {
+    if finding.class == VulnClass::PrototypePollution && finding.source.kind == "dynamic-key" {
+        return Ok(Plan::Library);
+    }
     // A reflected XSS whose tainted value arrives over HTTP and is written into the server's HTML
     // response runs in the victim's browser, not on the server, so neither the server-side HTTP
     // oracle nor the static-page browser phase drives it: the live app must render the response and a
@@ -778,6 +895,17 @@ pub fn plan_with_source(finding: &Finding, source: Option<&str>) -> Result<Plan,
     // attacker origin so an origin check (or its absence) is part of the proof.
     if finding.source.kind == "postmessage" {
         return postmessage_probe(finding).map(Plan::Browser);
+    }
+    // The address of a page that the app's own router shows: only the running app has that page.
+    if finding.class == VulnClass::Xss
+        && finding.source.kind == "dom"
+        && let Some(path) = finding
+            .entry
+            .as_deref()
+            .and_then(|it| it.strip_prefix("PAGE "))
+        && path.starts_with('/')
+    {
+        return routed_page_probe(finding, path).map(Plan::ReflectedXss);
     }
     // Server-side HTTP findings first.
     match Probe::from_finding_with_source(finding, source) {
@@ -813,6 +941,7 @@ pub(crate) fn plan_with_recipe_entry(
         )));
     }
     let mut resolved = finding.clone();
+    resolved.source.inputs.clear();
     resolved.source.expr = match entry {
         Entry::Query(name) => format!("req.query.{name}"),
         Entry::Body(Some(name)) => format!("req.body.{name}"),
@@ -881,12 +1010,7 @@ fn reflected_xss_probe(finding: &Finding, source: Option<&str>) -> Result<Reflec
     };
     let (method, path) = parse_entry(entry_point)
         .ok_or_else(|| Skip(format!("entry `{entry_point}` is not a routable HTTP path")))?;
-    let entry = best_entry(finding, &path, source).ok_or_else(|| {
-        Skip(format!(
-            "cannot tell which request input reaches the sink (source `{}`, argument `{}`)",
-            finding.source.expr, finding.sink.arg
-        ))
-    })?;
+    let entry = best_entry(finding, &path, source)?;
     // A named body field is delivered by submitting the request from the browser, as a form on
     // any site would; a whole-body or header input has no such delivery.
     let submitted = matches!(&entry, Entry::Body(Some(_))) && method.verb(&entry) != "GET";
@@ -897,12 +1021,69 @@ fn reflected_xss_probe(finding: &Finding, source: Option<&str>) -> Result<Reflec
                 .to_owned(),
         ));
     }
+    let part = match &entry {
+        Entry::Query(_) => "query",
+        _ => "body",
+    };
+    let others = match (entry.top(), source) {
+        (Some(field), Some(source)) => {
+            guard_required_fields(source, part, &field, &guard_anchor_lines(finding))
+        }
+        _ => Vec::new(),
+    };
     Ok(ReflectedXss {
         method,
         path,
         entry,
+        others,
         auth,
+        in_browser: None,
     })
+}
+
+/// A finding in a component that the router of the app's own front end shows (`PAGE /#/search`): the
+/// running app is opened at that address, with the payload in the part of it that the code reads.
+fn routed_page_probe(finding: &Finding, path: &str) -> Result<ReflectedXss, Skip> {
+    if finding.auth != Auth::NoneDetected {
+        return Err(Skip(format!(
+            "the page {path} asks for a sign-in in the browser, which verify v1 does not perform"
+        )));
+    }
+    let sink = page_sink(&finding.sink.api)?;
+    let entry = inputs::named_entry(finding, path)
+        .filter(|entry| matches!(entry, Entry::Query(_) | Entry::PathParam(_)))
+        .ok_or_else(|| {
+            Skip(format!(
+                "the code does not say which query parameter or path segment of the page {path} `{}` is",
+                finding.source.expr
+            ))
+        })?;
+    Ok(ReflectedXss {
+        method: Method::Get,
+        path: path.to_owned(),
+        entry,
+        others: Vec::new(),
+        auth: None,
+        in_browser: Some(sink),
+    })
+}
+
+/// How a page runs what the sink takes.
+fn page_sink(api: &str) -> Result<BrowserSink, Skip> {
+    match api.rsplit('.').next().unwrap_or(api) {
+        "bypassSecurityTrustHtml" => Ok(BrowserSink::Html),
+        // Bound to the `src` of a frame.
+        "bypassSecurityTrustResourceUrl" => Ok(BrowserSink::Navigation),
+        "bypassSecurityTrustUrl" => Err(Skip(
+            "the address of a link runs once somebody clicks it, which verify v1 does not do"
+                .to_owned(),
+        )),
+        _ => browser_sink(api).ok_or_else(|| {
+            Skip(format!(
+                "the sink `{api}` is not an HTML or navigation sink the browser phase recognizes"
+            ))
+        }),
+    }
 }
 
 /// A DOM-source XSS, client-side redirect, or code-loaded-from-a-URL finding the browser phase can
@@ -973,37 +1154,45 @@ fn mined_url_params(source: &str) -> Vec<String> {
 /// Mined from the script source only, so nothing here is tied to a specific app.
 fn url_param_reads(source: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    for (_, name) in search_param_reads(source) {
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
+}
+
+/// The parameters that `source` reads from URL search parameters with `.get('name')` or
+/// `.getAll('name')`, each with the place of the read (its dot).
+fn search_param_reads(source: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
     for op in [".get(", ".getAll("] {
-        let mut from = 0;
-        while let Some(rel) = source[from..].find(op) {
-            let at = from + rel;
-            let open = at + op.len();
-            from = open;
-            if !url_params_receiver(source, at) {
-                continue;
-            }
-            let Some(inner) = balanced_arg(&source[open..]) else {
-                continue;
-            };
-            let Some(first) = split_top_level_commas(inner).into_iter().next() else {
-                continue;
-            };
-            if let Some(name) = string_literal_arg(first.trim())
-                && !name.is_empty()
-                && !out.contains(&name)
+        for (at, _) in source.match_indices(op) {
+            if url_params_receiver(source, at)
+                && let Some(name) = first_text_argument(&source[at + op.len()..])
             {
-                out.push(name);
+                out.push((at, name));
             }
         }
     }
     out
 }
 
+/// The first of the arguments that `after` begins with, when it is a text that is not empty.
+fn first_text_argument(after: &str) -> Option<String> {
+    let first = split_top_level_commas(balanced_arg(after)?)
+        .into_iter()
+        .next()?;
+    string_literal_arg(first.trim()).filter(|name| !name.is_empty())
+}
+
 /// Whether the expression immediately before `.get`/`.getAll` is known to hold URL search
-/// parameters: a direct constructor chain, a `.searchParams` member, or a local initialized from
-/// either. This keeps an unrelated `map.get('x')` out even when the same file also reads the URL.
+/// parameters: a direct constructor chain, a `.searchParams` member, `searchParams` itself, or a
+/// local that holds them. This keeps an unrelated `map.get('x')` out even when the same file also
+/// reads the URL.
 fn url_params_receiver(source: &str, dot: usize) -> bool {
     let before = source.get(..dot).unwrap_or("").trim_end();
+    let before = before.strip_suffix('?').unwrap_or(before);
     if before.ends_with(".searchParams") {
         return true;
     }
@@ -1028,8 +1217,13 @@ fn url_params_receiver(source: &str, dot: usize) -> bool {
         .iter()
         .rposition(|byte| !is_ident(*byte))
         .map_or(0, |at| at + 1);
-    let name = &before[start..];
-    !name.is_empty() && assigned_url_params(source, name)
+    holds_url_params(source, &before[start..])
+}
+
+/// Whether the variable `name` is a `URLSearchParams`: `const sp = req.nextUrl.searchParams`,
+/// `const { searchParams: sp } = new URL(req.url)`, `function read(sp: URLSearchParams)`.
+fn holds_url_params(source: &str, name: &str) -> bool {
+    name == "searchParams" || (!name.is_empty() && assigned_url_params(source, name))
 }
 
 fn assigned_url_params(source: &str, name: &str) -> bool {
@@ -1043,7 +1237,16 @@ fn assigned_url_params(source: &str, name: &str) -> bool {
         {
             continue;
         }
-        let Some(value) = source[from..].trim_start().strip_prefix('=') else {
+        let renamed = source[..at].trim_end().strip_suffix(':');
+        if renamed.is_some_and(|member| member.trim_end().ends_with("searchParams")) {
+            return true;
+        }
+        let after = source[from..].trim_start();
+        let typed = after.strip_prefix(':').map(str::trim_start);
+        if typed.is_some_and(|kind| kind.starts_with("URLSearchParams")) {
+            return true;
+        }
+        let Some(value) = after.strip_prefix('=') else {
             continue;
         };
         if value.starts_with('=') {
@@ -1386,6 +1589,15 @@ impl Probe {
     /// named request input (see [`plan_with_source`]).
     pub fn from_finding_with_source(finding: &Finding, source: Option<&str>) -> Result<Self, Skip> {
         let skip = |reason: &str| Err(Skip(reason.to_owned()));
+        // The proof of this class is a grant with credentials, and there are none to grant.
+        if finding.class == VulnClass::CrossOriginAccess
+            && finding.sink.api == jss_frontend::taint::DEVELOPMENT_SERVER_CORS
+        {
+            return skip(
+                "a development server is read without credentials; verify v1 proves only a grant \
+                 with them",
+            );
+        }
         // A nested-write prototype-pollution sink (`obj[k1][k2] = v`) is driven by its own dedicated
         // read-back oracle, not the single-entry request machinery below (it needs two request inputs,
         // not one). Resolve both keys to request inputs here, or skip with a reason.
@@ -1409,6 +1621,7 @@ impl Probe {
                 | VulnClass::MassAssignment
                 | VulnClass::UnrestrictedUpload
                 | VulnClass::JwtForgery
+                | VulnClass::BrokenAccessControl
         ) {
             return skip(&format!(
                 "{} is not driven by verify v1 (HTTP path-traversal, command/code-injection, SSRF, NoSQL and SQL injection, XXE, open redirect, template injection, ReDoS, unsafe reflection, cross-origin access, mass assignment, unrestricted upload and forgeable tokens only)",
@@ -1464,6 +1677,7 @@ impl Probe {
                 alt_paths: Vec::new(),
                 auth: None,
                 multipart: None,
+                through: Through::Nothing,
                 cmd_quote: None,
                 cmd_dir_segment: false,
                 nosql_lookup: false,
@@ -1471,12 +1685,14 @@ impl Probe {
                 nosql_mutates: false,
                 decode_base64: None,
                 allow_tokens: Vec::new(),
+                loose_check: None,
                 stored_write: None,
                 query_dispatch: Vec::new(),
                 text_wrap: None,
                 mcp: None,
                 element_body: None,
                 token_forge: None,
+                page: None,
             });
         }
         if finding.source.kind == "stored" {
@@ -1527,6 +1743,11 @@ impl Probe {
         };
         let (method, path) = parse_entry(entry_point)
             .ok_or_else(|| Skip(format!("entry `{entry_point}` is not a routable HTTP path")))?;
+        let document = inputs::uploaded_document(finding);
+        let through = Through::of(finding);
+        let ejs_option = (through == Through::EjsOption)
+            .then(|| inputs::ejs_option(finding))
+            .flatten();
         // The engine's `source.expr` is often the coarse request object (`req.query`); the
         // specific accessor (`req.query.name`) tends to appear in the sink argument. Gather the
         // request-access paths from both and keep the most specific. A CORS grant answers the
@@ -1543,13 +1764,12 @@ impl Probe {
                     .and_then(|(_, field)| field.clone())
                     .or_else(|| upload_field(finding)),
             )
+        } else if document.is_some() {
+            Entry::Body(None)
+        } else if let Some((option, _)) = &ejs_option {
+            option.clone()
         } else {
-            best_entry(finding, &path, source).ok_or_else(|| {
-                Skip(format!(
-                    "cannot tell which request input reaches the sink (source `{}`, argument `{}`)",
-                    finding.source.expr, finding.sink.arg
-                ))
-            })?
+            best_entry(finding, &path, source)?
         };
         // A redirect hurts a victim who follows a link or submits a page's form: their browser
         // chooses the headers, so a target read from one is no open redirect.
@@ -1627,7 +1847,8 @@ impl Probe {
         let lists_dir = (finding.class == VulnClass::PathTraversal
             && sink_lists_directory(&finding.sink.api))
             || copy_reads_dir;
-        let removes = finding.class == VulnClass::PathTraversal && sink_removes(&finding.sink.api);
+        let removes = finding.class == VulnClass::PathTraversal
+            && (sink_removes(&finding.sink.api) || sink_moves(&finding.sink.api));
         // A removal whose argument is a child enumerated from the tainted directory
         // (`fs.unlinkSync(dir + '/' + f)` with `f` from `fs.readdirSync(dir)`): the tainted value is
         // the directory, not the removed leaf, so the oracle must plant a matching child inside it.
@@ -1645,7 +1866,7 @@ impl Probe {
         let removes_dir =
             finding.class == VulnClass::PathTraversal && sink_removes_dir(&finding.sink.api);
         let creates = finding.class == VulnClass::PathTraversal
-            && sink_creates(&finding.sink.api)
+            && (sink_creates(&finding.sink.api) || sink_moves(&finding.sink.api))
             && !copy_reads_dir;
         // A listing whose read path is `<tainted-dir>/<sibling>` reaches a real directory only when
         // the sibling route parameter carries a value the handler accepts; recover it from the route
@@ -1691,8 +1912,9 @@ impl Probe {
         // call), as opposed to one that inserts new ones: the operator can only act on a pre-existing
         // record, so the differential needs a seeded record the sink query selects and the siblings
         // the query ANDs in must stay constant across probes to keep matching it.
-        let nosql_lookup =
-            finding.class == VulnClass::NosqlInjection && sink_filters_documents(&finding.sink.api);
+        let nosql_lookup = (finding.class == VulnClass::NosqlInjection
+            && sink_filters_documents(&finding.sink.api))
+            || is_code_of_a_filter(finding);
         let (nosql_inserts_before_sink, downstream_nosql_mutation) =
             if finding.class == VulnClass::NosqlInjection {
                 source
@@ -1726,7 +1948,10 @@ impl Probe {
             path,
             entry,
             class: finding.class,
-            siblings: Vec::new(),
+            siblings: ejs_option
+                .into_iter()
+                .flat_map(|(_, others)| others)
+                .collect(),
             gate_paths: Vec::new(),
             url_query_params: Vec::new(),
             read_suffix,
@@ -1753,7 +1978,12 @@ impl Probe {
             // A forgeable-token proof mints the app's own session for its benign control.
             auth: (login_gated || finding.class == VulnClass::JwtForgery)
                 .then(AuthBootstrap::route_gate),
-            multipart: None,
+            multipart: document.map(|document| MultipartForm {
+                fields: Vec::new(),
+                file_fields: Vec::new(),
+                document: Some(document),
+            }),
+            through,
             cmd_quote,
             cmd_dir_segment,
             nosql_lookup,
@@ -1761,11 +1991,13 @@ impl Probe {
             nosql_mutates,
             decode_base64,
             allow_tokens,
+            loose_check: loose_check(finding),
             stored_write: None,
             query_dispatch: Vec::new(),
             text_wrap: None,
             mcp: None,
             element_body: None,
+            page: PageInput::of(finding),
             token_forge: (finding.class == VulnClass::JwtForgery)
                 .then(|| token_forge(finding, source))
                 .flatten(),
@@ -1803,15 +2035,28 @@ impl Probe {
                 "entry `{entry_point}` is not a socket.io event registration"
             ))
         })?;
-        let entry = socket_field(finding, source).ok_or_else(|| {
-            Skip(format!(
-                "cannot tell which field of the socket payload reaches the sink (source `{}`, \
+        if let Some(reason) = source.and_then(|s| messages::out_of_reach(finding, &event, s)) {
+            return skip(reason);
+        }
+        let named = inputs::message_field(finding);
+        let entry = named
+            .or_else(|| socket_field(finding, source))
+            .ok_or_else(|| {
+                Skip(format!(
+                    "cannot tell which field of the socket payload reaches the sink (source `{}`, \
                  argument `{}`)",
-                finding.source.expr, finding.sink.arg
-            ))
-        })?;
+                    finding.source.expr, finding.sink.arg
+                ))
+            })?;
         let mut probe = Self::call(Method::Socket, event, entry, finding.class);
         probe.enrich_remote_call(finding, source);
+        if let Some(source) = source {
+            let target = probe.entry.top().unwrap_or_default();
+            probe.siblings = messages::siblings(finding, source, &target);
+            if probe.path == "message" {
+                probe.gate_paths = messages::paths(source);
+            }
+        }
         Ok(probe)
     }
 
@@ -1837,12 +2082,17 @@ impl Probe {
             ));
         }
         let tool = finding.entry.as_deref().and_then(parse_mcp_entry);
-        let entry = Entry::Body(mcp_field(finding, source));
+        let named = inputs::tool_argument(finding);
+        let entry = Entry::Body(named.or_else(|| mcp_field(finding, source)));
         let mut probe = Self::call(Method::Mcp, tool.unwrap_or_default(), entry, finding.class);
         probe.enrich_remote_call(finding, source);
         probe.mcp = Some(McpHints {
             endpoints: source.map(mcp_endpoint_paths).unwrap_or_default(),
             fields: mcp_field_hints(finding),
+            words: source
+                .map(|text| words_on_the_way(finding, text))
+                .unwrap_or_default(),
+            within: None,
         });
         Ok(probe)
     }
@@ -1908,6 +2158,7 @@ impl Probe {
             alt_paths: Vec::new(),
             auth: None,
             multipart: None,
+            through: Through::Nothing,
             cmd_quote: None,
             cmd_dir_segment: false,
             nosql_lookup: false,
@@ -1915,12 +2166,14 @@ impl Probe {
             nosql_mutates: false,
             decode_base64: None,
             allow_tokens: Vec::new(),
+            loose_check: None,
             stored_write: None,
             query_dispatch: Vec::new(),
             text_wrap: None,
             mcp: None,
             element_body: None,
             token_forge: None,
+            page: None,
         })
     }
 
@@ -2000,6 +2253,7 @@ impl Probe {
             alt_paths: Vec::new(),
             auth: (finding.auth == Auth::User).then(AuthBootstrap::route_gate),
             multipart: None,
+            through: Through::Nothing,
             cmd_quote: None,
             cmd_dir_segment: false,
             nosql_lookup: false,
@@ -2007,6 +2261,7 @@ impl Probe {
             nosql_mutates: false,
             decode_base64: None,
             allow_tokens: Vec::new(),
+            loose_check: None,
             stored_write: Some(StoredWrite {
                 method: write_method,
                 path: write_path,
@@ -2017,6 +2272,7 @@ impl Probe {
             mcp: None,
             element_body: None,
             token_forge: None,
+            page: PageInput::of(finding),
         })
     }
 }
@@ -2348,8 +2604,14 @@ fn iteration_element_idents(source: &str, field: &str) -> Vec<String> {
             continue;
         };
         let header = &source[popen + 1..pclose];
+        // `for (const job of req.body.jobs ?? [])`: the last name of the list.
+        let list = |rhs: &str| {
+            let list = rhs.trim().trim_start_matches('(');
+            let list = list.split([' ', ')']).next().unwrap_or_default();
+            list == field || list.rsplit(['.', '?']).next() == Some(field)
+        };
         if let Some((lhs, rhs)) = header.split_once(" of ")
-            && rhs.trim() == field
+            && list(rhs)
             && let Some(id) = last_ident(lhs)
         {
             out.push(id);
@@ -2364,10 +2626,12 @@ fn iteration_element_idents(source: &str, field: &str) -> Vec<String> {
         while let Some(rel) = source[from..].find(&needle) {
             let at = from + rel;
             from = at + needle.len();
-            if at
-                .checked_sub(1)
-                .and_then(|previous| bytes.get(previous))
-                .is_some_and(|byte| is_ident(*byte) || *byte == b'.')
+            let of_body = source[..at].ends_with("body.") || source[..at].ends_with("body?.");
+            if !of_body
+                && at
+                    .checked_sub(1)
+                    .and_then(|previous| bytes.get(previous))
+                    .is_some_and(|byte| is_ident(*byte) || *byte == b'.')
             {
                 continue;
             }
@@ -2442,7 +2706,8 @@ pub fn element_body(source: &str, field: &str, finding: &Finding) -> Option<Elem
         return None;
     }
     let anchors = guard_anchor_lines(finding);
-    let sink_key = forwarded_element_key(source, &elements, &anchors)?;
+    let sink_key = inputs::element_key(finding, field)
+        .or_else(|| forwarded_element_key(source, &elements, &anchors))?;
     let required = element_guard_fields(source, &elements, &anchors, &sink_key);
     Some(ElementBody { sink_key, required })
 }
@@ -2531,17 +2796,29 @@ fn element_guard_fields(
             let cond = &source[popen + 1..pclose];
             let after = &source[pclose + 1..];
             let ws = after.len() - after.trim_start().len();
-            if after[ws..].starts_with('{') {
-                let bopen = pclose + 1 + ws;
-                if let Some(bclose) = matching_close_brace(source, bopen)
-                    && sink_off > bopen
-                    && sink_off < bclose
-                {
-                    for (prop, lit) in element_equalities(cond, elements) {
-                        if prop != sink_key && out.iter().all(|(key, _)| *key != prop) {
-                            out.push((prop, lit));
-                        }
-                    }
+            let bopen = pclose + 1 + ws;
+            let body = &after[ws..];
+            let encloses = if body.starts_with('{') {
+                matching_close_brace(source, bopen)
+                    .is_some_and(|bclose| sink_off > bopen && sink_off < bclose)
+            } else {
+                // `if (job.kind === 'page') await load(job.url);`
+                let line = |at: usize| source[..at].matches('\n').count();
+                line(sink_off) == line(bopen)
+            };
+            // `if (job.kind !== 'page') continue;` in front of the call.
+            let leaves = body.trim_start_matches('{').trim_start();
+            let leaves = leaves.starts_with("continue") || leaves.starts_with("return");
+            let needed = if encloses {
+                element_comparisons(cond, elements, true)
+            } else if leaves && pclose < sink_off {
+                element_comparisons(cond, elements, false)
+            } else {
+                Vec::new()
+            };
+            for (prop, lit) in needed {
+                if prop != sink_key && out.iter().all(|(key, _)| *key != prop) {
+                    out.push((prop, lit));
                 }
             }
             i = popen + 1;
@@ -2552,12 +2829,17 @@ fn element_guard_fields(
     out
 }
 
-/// Element-property equality guards (`<elem>.<prop> === "lit"`) in a condition, for one of `elements`.
-fn element_equalities(cond: &str, elements: &[String]) -> Vec<(String, String)> {
+/// Element-property guards in a condition, for one of `elements`: `<elem>.<prop> === "lit"`, or, where
+/// the code leaves when the condition holds, `<elem>.<prop> !== "lit"`.
+fn element_comparisons(cond: &str, elements: &[String], equal: bool) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    for part in cond.split("&&") {
+    let (parts, ops) = match equal {
+        true => ("&&", ["===", "=="]),
+        false => ("||", ["!==", "!="]),
+    };
+    for part in cond.split(parts) {
         let part = part.trim();
-        for op in ["===", "=="] {
+        for op in ops {
             let mut from = 0;
             while let Some(rel) = part[from..].find(op) {
                 let at = from + rel;
@@ -2667,10 +2949,12 @@ pub(crate) fn tainted_identifiers(finding: &Finding, entry: &Entry) -> Vec<Strin
         Entry::Query(name)
         | Entry::PathParam(name)
         | Entry::Header(name)
-        | Entry::Body(Some(name))
-            if !name.is_empty() =>
-        {
-            names.push(name.clone());
+        | Entry::Body(Some(name)) => {
+            // Nor is the number of a wildcard one (`req.params[0]`).
+            let name = super::nested::leaf(name);
+            if name.starts_with(|first: char| !first.is_ascii_digit()) {
+                names.push(name);
+            }
         }
         _ => {}
     }
@@ -3499,6 +3783,31 @@ fn request_part_fields(source: &str, part: &str) -> Vec<String> {
     out.sort();
     out.dedup();
     out
+}
+
+/// The names of the body's fields that a handler reads.
+pub fn body_fields(handler: &str) -> Vec<String> {
+    request_part_fields(handler, "body")
+}
+
+/// The same for the first of the functions `names` that the project defines and that reads any.
+pub fn body_fields_of_function(root: &std::path::Path, names: &[&str]) -> Vec<String> {
+    let mut found: Vec<Vec<String>> = vec![Vec::new(); names.len()];
+    for_each_project_source(root, |source| {
+        for (name, fields) in names.iter().zip(&mut found) {
+            if fields.is_empty()
+                && source.contains(name)
+                && let Some(body) = function_body(source, name)
+                    // A method: `async create(req, res) {`, `create: async (req, res) => {`.
+                    .or_else(|| body_after_marker(source, &format!("{name}(req")))
+                    .or_else(|| body_after_marker(source, &format!("{name}: async (req")))
+            {
+                *fields = body_fields(&body);
+            }
+        }
+    });
+    let read = found.into_iter().find(|fields| !fields.is_empty());
+    read.unwrap_or_default()
 }
 
 /// Splits an argument list on commas that are not inside nested brackets, parentheses, or a string
@@ -5424,6 +5733,8 @@ fn validator_filler(field: &str, window: &str) -> String {
 /// must receive a number, not the string `jsspector`). Only direct top-level schema properties are
 /// considered; unknown and nested declarations are left untouched.
 pub fn mongoose_schema_fillers(source: &str) -> Vec<(String, String)> {
+    // An apostrophe in a comment would open a string that swallows the following properties.
+    let source = without_comments(source);
     let Some(schema_at) = source.find(".Schema(").or_else(|| source.find("Schema(")) else {
         return Vec::new();
     };
@@ -5447,12 +5758,8 @@ pub fn mongoose_schema_fillers(source: &str) -> Vec<(String, String)> {
                 return None;
             }
             let declaration = declaration.trim();
-            let value = if declaration.starts_with("Number")
-                || declaration.starts_with("mongoose.Schema.Types.Number")
-            {
-                "1".to_owned()
-            } else if declaration.starts_with("Boolean") {
-                "true".to_owned()
+            let value = if let Some(value) = strict_type_filler(declaration) {
+                value.to_owned()
             } else if declaration.starts_with("[String") {
                 "[\"jsspector\"]".to_owned()
             } else if declaration.starts_with("[Number") {
@@ -5475,13 +5782,67 @@ pub fn mongoose_schema_fillers(source: &str) -> Vec<(String, String)> {
                             leading_string(declaration[at + "default:".len()..].trim_start())
                         })
                     });
-                configured?
+                configured.or_else(|| option_type_filler(declaration))?
             } else {
                 return None;
             };
             Some((field.to_owned(), value))
         })
         .collect()
+}
+
+/// A value for a schema type that rejects arbitrary text when the document is cast.
+fn strict_type_filler(declared: &str) -> Option<&'static str> {
+    let declared = declared
+        .strip_prefix("mongoose.Schema.Types.")
+        .unwrap_or(declared);
+    [("Number", "1"), ("Boolean", "true"), ("Date", "2030-01-01")]
+        .into_iter()
+        .find_map(|(name, value)| declared.starts_with(name).then_some(value))
+}
+
+/// The same for the options form, `{ type: Number, default: 0 }`. Only the object's own `type` counts,
+/// not the one of a nested property.
+fn option_type_filler(declaration: &str) -> Option<String> {
+    let object = balanced_braces(declaration.strip_prefix('{')?)?;
+    split_top_level_commas(object).iter().find_map(|property| {
+        let (key, declared) = property.split_once(':')?;
+        if key.trim() != "type" {
+            return None;
+        }
+        strict_type_filler(declared.trim()).map(str::to_owned)
+    })
+}
+
+/// `source` with its line and block comments blanked; string literals are kept as they are.
+fn without_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut chars = source.chars().peekable();
+    let mut quote = None;
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            out.push(c);
+            out.extend(chars.next());
+        } else if quote.is_some() {
+            quote = quote.filter(|open| *open != c);
+            out.push(c);
+        } else if c == '/' && chars.peek() == Some(&'/') {
+            while chars.next_if(|next| *next != '\n').is_some() {}
+        } else if c == '/' && chars.next_if_eq(&'*').is_some() {
+            let mut star = false;
+            for next in chars.by_ref() {
+                if star && next == '/' {
+                    break;
+                }
+                star = next == '*';
+            }
+            out.push(' ');
+        } else {
+            quote = matches!(c, '\'' | '"' | '`').then_some(c);
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// The first string-literal alternative of an `.isIn(["a", "b"])` assertion (`a`), returned as a bare
@@ -5499,7 +5860,11 @@ fn first_isin_literal(window: &str) -> Option<String> {
 /// alias are recovered just like direct `req.body.host` reads.
 fn member_params(source: &str, part: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for (needle, bracket) in [(format!(".{part}."), false), (format!(".{part}["), true)] {
+    for (needle, bracket) in [
+        (format!(".{part}."), false),
+        (format!(".{part}?."), false),
+        (format!(".{part}["), true),
+    ] {
         let mut from = 0;
         while let Some(rel) = source[from..].find(&needle) {
             let at = from + rel;
@@ -5522,8 +5887,38 @@ fn member_params(source: &str, part: &str) -> Vec<String> {
     for alias in part_aliases(source, part) {
         out.extend(alias_member_reads(source, &alias));
     }
+    out.extend(fallback_reads(source, part));
     out.sort();
     out.dedup();
+    out
+}
+
+/// The fields read through a fallback for a missing part: `(req.body || {}).name`.
+fn fallback_reads(source: &str, part: &str) -> Vec<String> {
+    let needle = format!(".{part}");
+    let mut out = Vec::new();
+    for (at, _) in source.match_indices(&needle) {
+        if !receiver_before(&source[..at]) {
+            continue;
+        }
+        let rest = source[at + needle.len()..].trim_start();
+        let Some(rest) = rest.strip_prefix("||").or_else(|| rest.strip_prefix("??")) else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix("{}") else {
+            continue;
+        };
+        let Some(rest) = rest.trim_start().strip_prefix(')') else {
+            continue;
+        };
+        let Some(rest) = rest.strip_prefix("?.").or_else(|| rest.strip_prefix('.')) else {
+            continue;
+        };
+        let name: String = rest.chars().take_while(|c| is_ident(*c as u8)).collect();
+        if !name.is_empty() {
+            out.push(name);
+        }
+    }
     out
 }
 
@@ -5549,7 +5944,11 @@ fn part_aliases(source: &str, part: &str) -> Vec<String> {
 fn alias_member_reads(source: &str, alias: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = source.as_bytes();
-    for (needle, bracket) in [(format!("{alias}."), false), (format!("{alias}["), true)] {
+    for (needle, bracket) in [
+        (format!("{alias}."), false),
+        (format!("{alias}?."), false),
+        (format!("{alias}["), true),
+    ] {
         let mut from = 0;
         while let Some(rel) = source[from..].find(&needle) {
             let at = from + rel;
@@ -5618,12 +6017,176 @@ fn sibling_value(source: &str, part: &str, name: &str) -> String {
     if let Some(value) = joi_field_filler(source, name) {
         return value;
     }
+    if asks_for_list(source, part, name) {
+        return "[\"jsspector\"]".to_owned();
+    }
+    if parses_as_json(source, part, name) {
+        return super::payload::OBJECT_TEXT.to_owned();
+    }
+    if let Some(value) = shaped_value(source, part, name) {
+        return value;
+    }
+    if let Some(value) = stored_fallback(source, part, name) {
+        return value;
+    }
     if is_urlish(name) {
         // A syntactically valid absolute URL that does not resolve to the marker service, so it
         // passes a `URL.canParse` / `new URL()` guard without tripping the probe's own signal.
         return "http://jss-filler.test/".to_owned();
     }
     "jsspector".to_owned()
+}
+
+/// The fallback of a body field that does nothing but go into a new document with one
+/// (`stock: stock || 0`, `note: note || ''`). Sending that value stores what leaving the field out
+/// would, where arbitrary text may fail the schema after the query has run. Any other mention of the
+/// field (a test, a copy, a call) may ask more of it, so none is allowed.
+fn stored_fallback(source: &str, part: &str, name: &str) -> Option<String> {
+    // Only a JSON body keeps the type: in a query string `0` is a text, and a truthy one.
+    if part != "body" {
+        return None;
+    }
+    let source = without_comments(source);
+    let in_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
+    let mut stored = None;
+    for (at, _) in source.match_indices(name) {
+        let (before, after) = (&source[..at], &source[at + name.len()..]);
+        if before.ends_with(in_name) || after.starts_with(in_name) {
+            continue;
+        }
+        let before = before
+            .strip_suffix("req.body.")
+            .unwrap_or(before)
+            .trim_end();
+        // The key of a property, which is not a use of the field.
+        if before.ends_with(['{', ',']) && after.trim_start().starts_with(':') {
+            continue;
+        }
+        let open = enclosing_brace(&source, at)?;
+        if destructures_body(&source, open) {
+            continue;
+        }
+        if !before.ends_with(':') || !creates_document(&source[..open]) {
+            return None;
+        }
+        stored = Some(plain_fallback(after)?);
+    }
+    stored
+}
+
+/// The `{` that `at` stands within.
+fn enclosing_brace(source: &str, at: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    source[..at].char_indices().rev().find_map(|(index, c)| {
+        match c {
+            '}' => depth += 1,
+            '{' if depth == 0 => return Some(index),
+            '{' => depth -= 1,
+            _ => {}
+        }
+        None
+    })
+}
+
+/// Whether the braces at `open` are the pattern of `const { … } = req.body`.
+fn destructures_body(source: &str, open: usize) -> bool {
+    matching_close_brace(source, open).is_some_and(|close| {
+        source[close + 1..]
+            .trim_start()
+            .strip_prefix('=')
+            .is_some_and(|from| from.trim_start().starts_with("req.body"))
+    })
+}
+
+/// Whether an object that opens after `head` is a new document: `new Order({`, `Order.create({`.
+fn creates_document(head: &str) -> bool {
+    let Some(call) = head.trim_end().strip_suffix('(') else {
+        return false;
+    };
+    call.ends_with(".create")
+        || call.ends_with(".insertOne")
+        || last_ident(call).is_some_and(|model| {
+            call.strip_suffix(model.as_str())
+                .is_some_and(|before| before.trim_end().ends_with("new"))
+        })
+}
+
+/// The number or empty text that `after` falls back to (` || 0,`), when that ends the property.
+fn plain_fallback(after: &str) -> Option<String> {
+    let rest = after.trim_start();
+    let fallback = rest
+        .strip_prefix("||")
+        .or_else(|| rest.strip_prefix("??"))?;
+    let literal = fallback[..fallback.find([',', '}'])?].trim();
+    if matches!(literal, "''" | "\"\"") {
+        return Some(String::new());
+    }
+    let number = literal.ends_with(|c: char| c.is_ascii_digit()) && literal.parse::<f64>().is_ok();
+    number.then(|| literal.to_owned())
+}
+
+/// The names under which the handler checks request field `name`: itself and `req.<part>.name`.
+fn spellings(part: &str, name: &str) -> [String; 3] {
+    [
+        name.to_owned(),
+        format!("req.{part}.{name}"),
+        format!("req.{part}?.{name}"),
+    ]
+}
+
+/// Whether the handler wants a list here (`Array.isArray(entries)`).
+fn asks_for_list(source: &str, part: &str, name: &str) -> bool {
+    spellings(part, name)
+        .iter()
+        .any(|value| source.contains(&format!("Array.isArray({value})")))
+}
+
+/// Whether the handler reads the field's text as JSON (`JSON.parse(options)`), and so turns a plain
+/// word away. A member of the field (`JSON.parse(options.raw)`) is another value.
+fn parses_as_json(source: &str, part: &str, name: &str) -> bool {
+    spellings(part, name).iter().any(|value| {
+        let call = format!("JSON.parse({value}");
+        source
+            .match_indices(&call)
+            .any(|(at, _)| source[at + call.len()..].starts_with([')', ' ', ',']))
+    })
+}
+
+/// A value for a field that the handler holds against a plain shape, `/^[A-Za-z0-9_-]{8,64}$/.test(id)`:
+/// one character of the class, as often as the shape wants at least. `None` for any other pattern.
+fn shaped_value(source: &str, part: &str, name: &str) -> Option<String> {
+    spellings(part, name).iter().find_map(|value| {
+        let end = source
+            .find(&format!("$/.test({value})"))
+            .or_else(|| source.find(&format!("$/i.test({value})")))?;
+        let pattern = source[..end].rsplit_once("/^")?.1;
+        let (class, count) = if let Some(rest) = pattern.strip_prefix('[') {
+            rest.split_once(']')?
+        } else {
+            let (class, count) = pattern.split_at_checked(2)?;
+            (class, count)
+        };
+        let filler = match class {
+            "\\d" | "0-9" => '1',
+            "\\w" => 'a',
+            class if class.contains("a-f") || class.contains("a-z") => 'a',
+            class if class.contains("A-F") || class.contains("A-Z") => 'A',
+            _ => return None,
+        };
+        let least = match count {
+            "+" | "*" => 1,
+            _ => count
+                .strip_prefix('{')?
+                .strip_suffix('}')?
+                .split(',')
+                .next()?
+                .parse::<usize>()
+                .ok()?,
+        };
+        (1..=256)
+            .contains(&least)
+            .then(|| filler.to_string().repeat(least))
+    })
 }
 
 /// The route-handler block enclosing the finding source line. Callers that mine request siblings use
@@ -6545,35 +7108,21 @@ pub fn url_query_gate_paths(source: &str) -> Vec<String> {
     const BRANCH_WINDOW: usize = 4096;
     let gates = gate_paths_at(source, usize::MAX);
     let mut out = Vec::new();
-    for needle in [".get(", ".getAll("] {
-        let mut from = 0;
-        while let Some(rel) = source[from..].find(needle) {
-            let at = from + rel;
-            from = at + needle.len();
-            if !source[..at].trim_end().ends_with("searchParams") {
-                continue;
-            }
-            let Some(arg) = balanced_arg(&source[from..]) else {
-                continue;
-            };
-            let Some(name) = unquote(arg.trim()) else {
-                continue;
-            };
-            if !is_urlish(&name) {
-                continue;
-            }
-            let Some((_, gate)) = gates
-                .iter()
-                .rev()
-                .find(|(pos, _)| *pos <= at && at.saturating_sub(*pos) <= BRANCH_WINDOW)
-            else {
-                continue;
-            };
-            if !out.contains(gate) {
-                out.push(gate.clone());
-                if out.len() == MAX {
-                    return out;
-                }
+    for (at, name) in search_param_reads(source) {
+        if !is_urlish(&name) {
+            continue;
+        }
+        let Some((_, gate)) = gates
+            .iter()
+            .rev()
+            .find(|(pos, _)| *pos <= at && at.saturating_sub(*pos) <= BRANCH_WINDOW)
+        else {
+            continue;
+        };
+        if !out.contains(gate) {
+            out.push(gate.clone());
+            if out.len() == MAX {
+                return out;
             }
         }
     }
@@ -6673,24 +7222,16 @@ pub fn url_search_params(source: &str) -> Vec<String> {
             push_param(&mut out, &member, DISCOVERY_MAX);
         }
     }
-    // `searchParams.get("name")` / `.getAll("name")`.
-    for needle in [".get(", ".getAll("] {
-        let mut from = 0;
-        while let Some(rel) = source[from..].find(needle) {
-            let at = from + rel;
-            from = at + needle.len();
-            if !source[..at].trim_end().ends_with("searchParams") {
-                continue;
-            }
-            if let Some(arg) = balanced_arg(&source[from..])
-                && let Some(name) = unquote(arg.trim())
-            {
-                push_param(&mut out, &name, DISCOVERY_MAX);
-            }
-        }
+    // `searchParams.get("name")` / `.getAll("name")`, also through a local.
+    for (_, name) in search_param_reads(source) {
+        push_param(&mut out, &name, DISCOVERY_MAX);
     }
-    // A variable bound from an expression mentioning `searchParams`, then every member read off it.
+    // A variable bound from an expression mentioning `searchParams`, then every member read off it,
+    // unless it holds the parameters themselves: `sp.get` is no parameter.
     for var in vars_bound_from(source, "searchParams") {
+        if holds_url_params(source, &var) {
+            continue;
+        }
         for member in object_members(source, &var) {
             push_param(&mut out, &member, DISCOVERY_MAX);
         }
@@ -6748,7 +7289,9 @@ pub fn url_search_params(source: &str) -> Vec<String> {
 /// parameters, each call that passes it as a whole argument is resolved to the callee's definition
 /// (local, or imported — via `resolve`), the argument is mapped to the callee's parameter by
 /// position, and that parameter's members are mined from the callee body. One call hop; the attacker
-/// still chooses the outbound host through one of these. Deduplicated and bounded; empty when the
+/// still chooses the outbound host through one of these. The search parameters themselves are
+/// followed the same way (`render(url.searchParams)` and, there, `params.get('coinIcon')`).
+/// Deduplicated and bounded; empty when the
 /// object is not forwarded or the callee cannot be resolved. Mined from the handler and callee source
 /// only, so nothing here is tied to one app.
 pub fn forwarded_search_params(
@@ -6773,6 +7316,8 @@ pub fn forwarded_search_params(
         forwarding_calls_matching(source, |arg| {
             (arg.contains("Object.fromEntries") && arg.contains("searchParams"))
                 || arg.contains("querystring.parse")
+                || arg.ends_with(".searchParams")
+                || (arg.bytes().all(is_ident) && holds_url_params(source, arg))
         }),
     );
     if !anchor_lines.is_empty() {
@@ -6794,10 +7339,32 @@ pub fn forwarded_search_params(
         let Some(body) = function_body(&module, &callee) else {
             continue;
         };
-        for member in object_members(&body, &param) {
-            push_param(&mut out, &member, MAX);
+        for name in query_reads(&body, &param) {
+            push_param(&mut out, &name, MAX);
         }
     }
+    out
+}
+
+/// The parameters that `body` reads of `name`, an object made of a query or a `URLSearchParams`:
+/// `name.dir`, `name.get('dir')`.
+fn query_reads(body: &str, name: &str) -> Vec<String> {
+    const METHODS: [&str; 11] = [
+        "get", "getAll", "has", "keys", "values", "entries", "forEach", "toString", "set",
+        "append", "delete",
+    ];
+    let mut out: Vec<String> = Vec::new();
+    for op in [".get(", ".getAll("] {
+        let read = format!("{name}{op}");
+        for (at, _) in body.match_indices(&read) {
+            let whole = !body[..at].bytes().next_back().is_some_and(is_ident);
+            if whole && let Some(name) = first_text_argument(&body[at + read.len()..]) {
+                out.push(name);
+            }
+        }
+    }
+    let members = object_members(body, name).into_iter();
+    out.extend(members.filter(|member| !METHODS.contains(&member.as_str())));
     out
 }
 
@@ -6861,12 +7428,13 @@ fn forwarding_calls(source: &str, var: &str) -> Vec<(String, usize, u32)> {
 }
 
 /// The identifier of the `pos`-th parameter of the function named `name` in `source`
-/// (`renderStoryPng(params, assets)`, `pos = 0` -> `params`). A default value is stripped; a
-/// destructured or rest parameter yields `None`, as does a missing function or position.
+/// (`renderStoryPng(params, assets)`, `pos = 0` -> `params`). A type and a default value are
+/// stripped; a destructured or rest parameter yields `None`, as does a missing function or position.
 fn nth_param(source: &str, name: &str, pos: usize) -> Option<String> {
     let list = function_param_list(source, name)?;
     let raw = split_top_level_commas(&list).into_iter().nth(pos)?;
-    let base = raw.split('=').next().unwrap_or(&raw).trim();
+    let base = raw.split([':', '=']).next().unwrap_or(&raw).trim();
+    let base = base.strip_suffix('?').unwrap_or(base);
     if base.is_empty()
         || base.as_bytes().first().is_some_and(u8::is_ascii_digit)
         || !base.bytes().all(is_ident)
@@ -7088,36 +7656,20 @@ fn query_filler_value(
 /// be found. `None` when the parameter is read inline without a binding, or not bound to a plain name.
 fn searchparam_var(source: &str, param: &str) -> Option<String> {
     let bytes = source.as_bytes();
-    for needle in [".get(", ".getAll("] {
-        let mut from = 0;
-        while let Some(rel) = source[from..].find(needle) {
-            let at = from + rel;
-            from = at + needle.len();
-            if !source[..at].trim_end().ends_with("searchParams") {
-                continue;
-            }
-            let Some(arg) = balanced_arg(&source[at + needle.len()..]) else {
-                continue;
-            };
-            if unquote(arg.trim()).as_deref() != Some(param) {
-                continue;
-            }
-            // Walk back over the receiver chain (`url.searchParams` / `searchParams`) to its start,
-            // then read the identifier it is assigned to.
-            let mut i = at;
-            while i
-                .checked_sub(1)
-                .and_then(|previous| bytes.get(previous))
-                .is_some_and(|byte| is_ident(*byte) || *byte == b'.')
-            {
-                i -= 1;
-            }
-            if let Some(var) = assigned_target(source, i) {
-                return Some(var);
-            }
+    let reads = search_param_reads(source).into_iter();
+    reads.filter(|(_, name)| name == param).find_map(|(at, _)| {
+        // Walk back over the receiver chain (`url.searchParams` / `searchParams`) to its start,
+        // then read the identifier it is assigned to.
+        let mut i = at;
+        while i
+            .checked_sub(1)
+            .and_then(|previous| bytes.get(previous))
+            .is_some_and(|byte| is_ident(*byte) || *byte == b'.')
+        {
+            i -= 1;
         }
-    }
-    None
+        assigned_target(source, i)
+    })
 }
 
 /// Object identifiers a handler indexes by one of `ids` (`FILTERS[type]` -> `FILTERS`): the receiver
@@ -7527,6 +8079,7 @@ pub fn multipart_form(source: &str, target: &str) -> Option<MultipartForm> {
     Some(MultipartForm {
         fields,
         file_fields,
+        document: None,
     })
 }
 
@@ -7679,9 +8232,26 @@ fn identifier_instanceof(source: &str, name: &str, class: &str) -> bool {
     })
 }
 
-/// The most specific request entry among the finding's sink argument and source expression: a
-/// named query/body/path/header parameter is preferred over a whole-object body or the raw URL.
-fn best_entry(finding: &Finding, path: &str, source: Option<&str>) -> Option<Entry> {
+/// The request entry that carries the value: the one that the static analysis names, or else the
+/// most specific among the finding's sink argument and source expression: a named
+/// query/body/path/header parameter is preferred over a whole-object body or the raw URL.
+fn best_entry(finding: &Finding, path: &str, source: Option<&str>) -> Result<Entry, Skip> {
+    if let Some(entry) = inputs::named_entry(finding, path) {
+        return Ok(entry);
+    }
+    if let Some(reason) = inputs::out_of_reach(finding, source) {
+        return Err(Skip(reason));
+    }
+    read_entry(finding, path, source).ok_or_else(|| {
+        Skip(format!(
+            "cannot tell which request input reaches the sink (source `{}`, argument `{}`)",
+            finding.source.expr, finding.sink.arg
+        ))
+    })
+}
+
+/// The same from the text of the code, for a finding that names no input which a request can carry.
+fn read_entry(finding: &Finding, path: &str, source: Option<&str>) -> Option<Entry> {
     if let Some(entry) = form_data_entry(finding, source) {
         return Some(entry);
     }
@@ -8375,6 +8945,14 @@ fn sink_filters_documents(api: &str) -> bool {
         || name == "bulkwrite")
 }
 
+/// Whether the finding's code runs in the filter of a store: a query method is given it under `$where`, or
+/// `.$where(js)` itself. Every other sink of this class evaluates code by its own name.
+fn is_code_of_a_filter(finding: &Finding) -> bool {
+    let method = finding.sink.api.rsplit('.').next().unwrap_or_default();
+    finding.class == VulnClass::CodeInjection
+        && (method == "$where" || jss_frontend::taint::models::model().is_nosql_query(method))
+}
+
 /// Other request-body fields that participate in the same NoSQL filter as the primary tainted
 /// field. Marking these lets the verifier apply the same operator to every attacker-controlled
 /// credential predicate: `findOne({ email, password })` is bypassed by operators in both fields,
@@ -8437,7 +9015,7 @@ fn nosql_handler_effects(source: &str, sink_line: u32, route_line: Option<u32>) 
 /// file outside the base directory disappearing after the request, not reflected content. Keyed on
 /// the standard filesystem API name alone, so it is framework-agnostic. The final `.`-segment is
 /// matched exactly so an unrelated method whose name merely contains `rm` is not mistaken for one.
-fn sink_removes(api: &str) -> bool {
+pub(super) fn sink_removes(api: &str) -> bool {
     let name = api.rsplit('.').next().unwrap_or(api).to_ascii_lowercase();
     matches!(
         name.as_str(),
@@ -8460,6 +9038,16 @@ fn sink_removes(api: &str) -> bool {
 fn sink_removes_dir(api: &str) -> bool {
     let name = api.rsplit('.').next().unwrap_or(api).to_ascii_lowercase();
     matches!(name.as_str(), "rmdir" | "rmdirsync")
+}
+
+/// Whether a sink API moves a filesystem entry (`fs.rename(from, to)`): the entry that the first
+/// argument names is gone afterwards, and there is one where the second argument says.
+fn sink_moves(api: &str) -> bool {
+    let name = api.rsplit('.').next().unwrap_or(api).to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "rename" | "renamesync" | "move" | "movesync" | "movefile"
+    )
 }
 
 /// Whether a sink API creates a filesystem entry (rather than reading or removing one): `fs.mkdir(Sync)`,
@@ -8825,16 +9413,17 @@ pub fn enclosing_guards(source: &str, sink_line: u32) -> Vec<(String, Option<Str
             let cond = &source[popen + 1..pclose];
             let after = &source[pclose + 1..];
             let ws = after.len() - after.trim_start().len();
-            if after[ws..].starts_with('{') {
-                let bopen = pclose + 1 + ws;
-                if let Some(bclose) = matching_close_brace(source, bopen)
-                    && sink_off > bopen
-                    && sink_off < bclose
-                {
-                    for guard in parse_condition(cond) {
-                        if !out.iter().any(|(id, _)| *id == guard.0) {
-                            out.push(guard);
-                        }
+            let start = pclose + 1 + ws;
+            let encloses = if after[ws..].starts_with('{') {
+                matching_close_brace(source, start)
+                    .is_some_and(|close| sink_off > start && sink_off < close)
+            } else {
+                braceless_body_holds(source, start, sink_off)
+            };
+            if encloses {
+                for guard in parse_condition(cond) {
+                    if !out.iter().any(|(id, _)| *id == guard.0) {
+                        out.push(guard);
                     }
                 }
             }
@@ -8844,6 +9433,26 @@ pub fn enclosing_guards(source: &str, sink_line: u32) -> Vec<(String, Option<Str
         i += 1;
     }
     out
+}
+
+/// Whether the line beginning at `line` is one of the body of an `if` without braces, which starts
+/// at `start`: `if (error) return res.send(message)`. The body ends at a `;` or at the end of a line,
+/// outside all brackets, so that code written without semicolons is not taken into it.
+fn braceless_body_holds(source: &str, start: usize, line: usize) -> bool {
+    let first_line = source[..start].rfind('\n').map_or(0, |at| at + 1);
+    let mut depth = 0i32;
+    let end = source[start..]
+        .bytes()
+        .position(|byte| {
+            match byte {
+                b'(' | b'[' | b'{' => depth += 1,
+                b')' | b']' | b'}' => depth -= 1,
+                _ => {}
+            }
+            depth < 0 || (depth == 0 && matches!(byte, b';' | b'\n'))
+        })
+        .map_or(source.len(), |at| start + at);
+    (first_line..end).contains(&line)
 }
 
 /// Request fields of `part` whose *positive* `if (req.<part>.<field>) { ... }` block selects a branch
@@ -9057,7 +9666,8 @@ fn positive_member_params(cond: &str, part: &str) -> Vec<String> {
 }
 
 /// The guards of a condition: split on top-level `&&`, each operand read as an equality against a
-/// string literal or a bare identifier truthiness test. Operands that are negations, calls or
+/// string literal or a bare truthiness test of an identifier or of a field of the request
+/// (`req.body.mode`, by its own name). Operands that are negations, calls or
 /// comparisons against non-literals yield nothing.
 fn parse_condition(cond: &str) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
@@ -9065,11 +9675,24 @@ fn parse_condition(cond: &str) -> Vec<(String, Option<String>)> {
         let part = part.trim();
         if let Some((id, lit)) = equality_guard(part) {
             out.push((id, Some(lit)));
-        } else if is_plain_identifier(part) {
-            out.push((part.to_owned(), None));
+        } else if let Some(name) = guarded_name(part) {
+            out.push((name.to_owned(), None));
         }
     }
     out
+}
+
+/// The name that a side of a comparison goes by: a local, or the field in `req.body.mode`.
+fn guarded_name(side: &str) -> Option<&str> {
+    if is_plain_identifier(side) {
+        return Some(side);
+    }
+    let (part, field) = side.rsplit_once('.')?;
+    let part = part.trim_end_matches('?');
+    let of_request = [".body", ".query", ".params"]
+        .iter()
+        .any(|name| part.strip_suffix(name).is_some_and(receiver_before));
+    (of_request && is_plain_identifier(field)).then_some(field)
 }
 
 /// `ident === "lit"` / `ident == 'lit'` (either order) -> `(ident, lit)`. Rejects `!==`, `>=`, `<=`
@@ -9101,15 +9724,15 @@ fn equality_guard(part: &str) -> Option<(String, String)> {
 
 /// Pairs an identifier side with a string-literal side, in either order.
 fn guard_from_sides(lhs: &str, rhs: &str) -> Option<(String, String)> {
-    if is_plain_identifier(lhs)
+    if let Some(name) = guarded_name(lhs)
         && let Some(lit) = string_literal_value(rhs)
     {
-        return Some((lhs.to_owned(), lit));
+        return Some((name.to_owned(), lit));
     }
-    if is_plain_identifier(rhs)
+    if let Some(name) = guarded_name(rhs)
         && let Some(lit) = string_literal_value(lhs)
     {
-        return Some((rhs.to_owned(), lit));
+        return Some((name.to_owned(), lit));
     }
     None
 }
@@ -9574,6 +10197,14 @@ fn url_substring_fragments(source: &str, cond: &str) -> Vec<(String, String)> {
     out
 }
 
+/// The check that the address passed on its way to the sink, although other hosts pass it.
+fn loose_check(finding: &Finding) -> Option<LooseCheck> {
+    let mut steps = finding.trace.iter().rev();
+    matches!(finding.class, VulnClass::Ssrf | VulnClass::OpenRedirect)
+        .then(|| steps.find_map(|step| LooseCheck::of_note(&step.note)))
+        .flatten()
+}
+
 /// The host-like substrings an SSRF handler requires the tainted outbound URL to contain before it
 /// reaches the request sink, when the allowlist is implemented as a *substring* or *prefix* test rather
 /// than a parsed-host comparison (`if (!url.includes("site.com")) return 403`,
@@ -9788,7 +10419,7 @@ fn enclosing_block(source: &str, offset: usize) -> Option<(usize, usize)> {
 /// enclosing function recovers the real handler body in those cases. Falls back to the innermost
 /// enclosing block when no function body encloses the offset (top-level code), preserving the prior
 /// behavior. Mined by brace/paren matching; nothing here is tied to a specific app.
-fn enclosing_function_block(source: &str, offset: usize) -> Option<(usize, usize)> {
+pub(super) fn enclosing_function_block(source: &str, offset: usize) -> Option<(usize, usize)> {
     let mut opens = Vec::new();
     for (at, byte) in source.bytes().enumerate().take(offset) {
         match byte {
@@ -11063,7 +11694,7 @@ fn token_forge(finding: &Finding, source: Option<&str>) -> Option<TokenForge> {
 /// The route that uploads through a storage configured in this file, with its file field:
 /// `app.post('/avatar', upload.single('avatar'), ...)` gives `POST /avatar` and `avatar`. A route
 /// that takes any field (`upload.any()`) has none.
-fn upload_route(source: &str) -> Option<(String, Option<String>)> {
+pub fn upload_route(source: &str) -> Option<(String, Option<String>)> {
     let first_string = |text: &str| -> Option<String> {
         let start = text.find(['\'', '"', '`'])?;
         let quote = text[start..].chars().next()?;
@@ -11095,10 +11726,27 @@ fn upload_route(source: &str) -> Option<(String, Option<String>)> {
                 _ => first_string(&source[at + middleware.len()..])
                     .filter(|f| !f.is_empty() && f.len() < 64),
             };
+            let path = jss_frontend::routes::openapi_path(&path);
             return Some((format!("{} {path}", verb.to_ascii_uppercase()), field));
         }
     }
     None
+}
+
+/// The field that the route written at `line` takes its uploaded file from: `upload.single('file')`.
+pub fn route_file_field(source: &str, line: u32) -> Option<String> {
+    let from = source.lines().skip((line as usize).saturating_sub(1));
+    let route: String = from.take(12).collect::<Vec<_>>().join("\n");
+    let route = route.split(';').next()?;
+    [".single(", ".array(", "name:"].iter().find_map(|before| {
+        let rest = route.split_once(before)?.1.trim_start();
+        let quote = rest
+            .chars()
+            .next()
+            .filter(|c| matches!(c, '\'' | '"' | '`'))?;
+        let name = rest.get(1..)?.split(quote).next()?;
+        (!name.is_empty() && name.len() < 64).then(|| name.to_owned())
+    })
 }
 
 /// The file field an upload finding reads (`req.files.avatar`, `req.files['avatar']`).
@@ -11152,7 +11800,9 @@ fn remote_call_class(class: VulnClass) -> bool {
 /// are only visible in the handler's own branches.
 fn parse_mcp_entry(entry: &str) -> Option<String> {
     let name = entry.strip_prefix("MCP ")?.trim();
-    (!name.is_empty() && !name.ends_with("Schema") && !name.contains(' ')).then(|| name.to_owned())
+    // `{tool.name}`: registered in a loop; `tools/call`: a method of the protocol.
+    (!name.is_empty() && !name.ends_with("Schema") && !name.contains([' ', '{', '/']))
+        .then(|| name.to_owned())
 }
 
 /// The `(argument, local)` pairs a destructured parameter binds (`{ cmd, path: p }` -> `("cmd",
@@ -11248,6 +11898,191 @@ fn mcp_field_hints(finding: &Finding) -> Vec<String> {
         }
     }
     seen
+}
+
+/// The last line of the finding's own file on the way to the dangerous call: the call itself, or
+/// where the value leaves for another file.
+fn last_line_here(finding: &Finding) -> u32 {
+    if finding
+        .sink
+        .file
+        .as_ref()
+        .is_none_or(|file| *file == finding.file)
+    {
+        return finding.sink.line;
+    }
+    finding
+        .trace
+        .iter()
+        .take_while(|step| step.file.as_ref().is_none_or(|file| *file == finding.file))
+        .last()
+        .map_or(finding.source.line, |step| step.line)
+}
+
+/// What the code of a tool says about the values of its closed lists: first what stands at a step of
+/// the way to the dangerous call or holds that step (`if (args.action === 'load') return load(args)`),
+/// then the quoted words before the call's last line here. A `switch` that has closed before it is
+/// not among them: it names every value, and none of its cases is the way on.
+fn words_on_the_way(finding: &Finding, source: &str) -> Vec<String> {
+    let last = last_line_here(finding);
+    let steps = finding
+        .trace
+        .iter()
+        .filter(|step| step.file.as_ref().is_none_or(|file| *file == finding.file))
+        .map(|step| step.line);
+    let mut words: Vec<String> = Vec::new();
+    for line in std::iter::once(last).chain(steps.rev()) {
+        for text in conditions_at(source, line) {
+            add_quoted_words(&mut words, &text);
+        }
+    }
+    let read = blank_closed(&first_lines(source, last), |opening| {
+        opening.contains("switch (") || opening.contains("switch(")
+    });
+    for word in words_before(&read, last) {
+        if !words.contains(&word) {
+            words.push(word);
+        }
+    }
+    words
+}
+
+fn first_lines(source: &str, count: u32) -> String {
+    source.split_inclusive('\n').take(count as usize).collect()
+}
+
+/// The lines that say under which values `line` is reached: itself where it asks something, the
+/// `case` it stands in and the `if` of each block around it. One that asks for a difference names
+/// what does not lead there.
+fn conditions_at(source: &str, line: u32) -> Vec<String> {
+    let Some(own) = (line as usize)
+        .checked_sub(1)
+        .and_then(|at| source.lines().nth(at))
+    else {
+        return Vec::new();
+    };
+    let open = blank_closed(&first_lines(source, line), |_| true);
+    let lines: Vec<&str> = open.lines().map(str::trim).collect();
+    let asks = |text: &str| text.contains("if (") || text.contains("if(");
+    let holds = |text: &&str| !text.contains("!=");
+    let own = Some(own.trim())
+        .filter(|text| asks(text) || text.starts_with("case "))
+        .filter(holds);
+    // The label alone: what the case does after it is no condition.
+    let case = lines
+        .iter()
+        .rev()
+        .find(|text| text.starts_with("case ") || text.starts_with("default:"))
+        .and_then(|text| text.split(": ").next());
+    let around = lines
+        .iter()
+        .rev()
+        .copied()
+        .filter(|text| text.ends_with('{') && asks(text))
+        .filter(holds);
+    own.into_iter()
+        .chain(case)
+        .chain(around)
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `code` with the blocks that close in it blanked, from brace to brace, where `blanked` picks them
+/// by what opens them; the lines stay where they are. Only the block itself goes: the text before
+/// its brace may be a `case` or a statement that holds, as with `case 'a': run(x, { raw: true })`.
+fn blank_closed(code: &str, blanked: impl Fn(&str) -> bool) -> String {
+    let bytes = code.as_bytes();
+    let mut out = bytes.to_vec();
+    // Of each block still open: where its opening starts, and where its brace is.
+    let mut open: Vec<(usize, usize)> = Vec::new();
+    let (mut opening, mut at, mut before) = (0, 0, b';');
+    while let Some(&byte) = bytes.get(at) {
+        let next = bytes.get(at + 1).copied();
+        match byte {
+            b'/' if next == Some(b'/') => {
+                at += code[at..].find('\n').unwrap_or(code.len() - at);
+                continue;
+            }
+            b'/' if next == Some(b'*') => {
+                at += code[at + 2..]
+                    .find("*/")
+                    .map_or(code.len() - at, |end| end + 4);
+                continue;
+            }
+            b'\'' | b'"' | b'`' => at = end_of_literal(bytes, at),
+            // A regular expression, not a division: its quotes and braces are not the code's.
+            b'/' if b"(,=:[!&|?{};>".contains(&before) => at = end_of_literal(bytes, at),
+            b'{' => {
+                open.push((opening, at));
+                opening = at + 1;
+            }
+            b'}' => {
+                if let Some((start, brace)) = open.pop()
+                    && blanked(&code[start..brace])
+                {
+                    for kept in out.iter_mut().take(at + 1).skip(brace) {
+                        if *kept != b'\n' {
+                            *kept = b' ';
+                        }
+                    }
+                }
+                opening = at + 1;
+            }
+            b';' => opening = at + 1,
+            _ => {}
+        }
+        if !byte.is_ascii_whitespace() {
+            before = byte;
+        }
+        at += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Where the string or regular expression that starts at `start` ends: at its closing mark, or with
+/// the line, which only a template literal outlasts.
+fn end_of_literal(bytes: &[u8], start: usize) -> usize {
+    let mark = bytes.get(start).copied();
+    let mut at = start + 1;
+    while let Some(&byte) = bytes.get(at) {
+        if byte == b'\\' {
+            at += 1;
+        } else if Some(byte) == mark || (byte == b'\n' && mark != Some(b'`')) {
+            break;
+        }
+        at += 1;
+    }
+    at
+}
+
+/// The quoted words of `text` that `words` does not have yet, added in the order of reading.
+fn add_quoted_words(words: &mut Vec<String>, text: &str) {
+    for quote in ['\'', '"', '`'] {
+        // Every second piece between two quotes of a kind is a quoted one.
+        for word in text.split(quote).skip(1).step_by(2) {
+            let plain = !word.is_empty()
+                && word.len() <= 48
+                && word
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+            if plain && !words.iter().any(|known| known == word) {
+                words.push(word.to_owned());
+            }
+        }
+    }
+}
+
+/// The quoted words of the lines above `line` and on it, the nearest first: what the code compares
+/// before it gets there (`case 'write':`, `if (args.mode === "full")`).
+fn words_before(source: &str, line: u32) -> Vec<String> {
+    const LINES: usize = 60;
+    let end = line as usize;
+    let mut words: Vec<String> = Vec::new();
+    let lines: Vec<&str> = source.lines().take(end).collect();
+    for text in lines.iter().rev().take(LINES) {
+        add_quoted_words(&mut words, text);
+    }
+    words
 }
 
 /// URL paths the source mounts or dispatches an endpoint at, likeliest MCP endpoint first: the
@@ -11456,7 +12291,10 @@ pub fn derive_http_entry(finding: &Finding) -> Option<String> {
     let mut segments: Vec<&str> = parts.get(root + 1..)?.to_vec();
     let last = segments.pop()?;
     let stem = last.rsplit_once('.').map_or(last, |(name, _)| name);
-    if stem != "index" && stem != "route" {
+    let of_controller = controller_words(stem, &finding.function);
+    if let Some(words) = &of_controller {
+        segments.extend(words.iter().map(String::as_str));
+    } else if stem != "index" && stem != "route" {
         segments.push(stem);
     }
     if segments.is_empty()
@@ -11476,6 +12314,28 @@ pub fn derive_http_entry(finding: &Finding) -> Option<String> {
         "GET"
     };
     Some(format!("{method} /{}", segments.join("/")))
+}
+
+/// The words of the route to an action of a controller file: `signIn` of `accountController.js` is
+/// served as `/account/signin`, and nothing under the file's own name. A route search also tells by
+/// the last word which of the controller's routes is meant. `None` for a file of another kind.
+fn controller_words(stem: &str, function: &str) -> Option<Vec<String>> {
+    let stem = stem.to_ascii_lowercase();
+    let resource = stem
+        .strip_suffix("controller")
+        .or_else(|| stem.strip_suffix("controllers"))?
+        .trim_end_matches(['.', '-', '_']);
+    if resource.is_empty() {
+        return None;
+    }
+    // `Accounts.signIn` is `signIn`; a function without a name of its own adds nothing.
+    let action = function.rsplit('.').next().unwrap_or_default();
+    let named = !matches!(action, "" | "default")
+        && action
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let action = named.then(|| action.to_ascii_lowercase());
+    Some(std::iter::once(resource.to_owned()).chain(action).collect())
 }
 
 // Session-gate parsing and route classification live in `plan/auth.rs`.

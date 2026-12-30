@@ -116,7 +116,7 @@ def paged_items(
     while True:
         response = command_json(
             [
-                "satori-v2",
+                "satori",
                 "--json",
                 *command,
                 "--page",
@@ -434,8 +434,8 @@ def main() -> int:
     parser.add_argument("--holdout-percent", type=int, default=25)
     args = parser.parse_args()
 
-    if not shutil.which("satori-v2"):
-        parser.error("satori-v2 is required")
+    if not shutil.which("satori"):
+        parser.error("satori is required")
     if not shutil.which("gh"):
         parser.error("gh is required to pin revisions missing from monitor artifacts")
 
@@ -447,7 +447,7 @@ def main() -> int:
     env = os.environ.copy()
     if args.organization:
         env["SATORI_ORGANIZATION"] = str(args.organization)
-    response = command_json(["satori-v2", "advisories", "--json", "-l", "200"], env=env)
+    response = command_json(["satori", "advisories", "--json", "-l", "200"], env=env)
     advisories = [
         advisory
         for advisory in response.get("items", [])

@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -13,6 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import controller  # noqa: E402
 import preflight  # noqa: E402
+import resources  # noqa: E402
 
 def completed(stdout: str = "", returncode: int = 0, stderr: str = ""):
     return subprocess.CompletedProcess([], returncode, stdout, stderr)
@@ -26,8 +28,8 @@ class FakeRunner:
             "docker": completed("29.2.1\n"),
             "claude": completed(json.dumps({"is_error": False, "result": "OK"})),
             "whoami": completed("Profile: scanner\nName: scanner-bot\n"),
-            "import-fix": completed("Usage: satori-v2 issue import-fix [OPTIONS] REPORT\n"),
-            # A new account: satori-v2 answers this text instead of JSON.
+            "import-fix": completed("Usage: satori issue import-fix [OPTIONS] REPORT\n"),
+            # A new account: satori answers this text instead of JSON.
             "issues": completed("No issues found\n"),
             "advisories": completed('{\n  "total": 0,\n  "items": []\n}\n'),
             "local": completed("Report ID  exec-123\nReport     https://dashboard/exec-123\n"),
@@ -169,6 +171,41 @@ class PreflightTests(unittest.TestCase):
         self.assertFalse(report.ready)
         self.assertIn("not authenticated: Unauthorized", self.check(report, "Satori").detail)
 
+    def test_the_issues_are_not_listed_again_on_the_same_day(self) -> None:
+        for listed, collections in ((False, ["issues", "advisories"]), (True, ["advisories"])):
+            runner = FakeRunner()
+            satori = self.check(self.probe(self.needs(satori_was_listed=listed), runner=runner), "Satori")
+            self.assertEqual(satori.status, preflight.OK)
+            self.assertEqual([c[-1] for c in runner.calls if c[-1] in ("issues", "advisories")], collections)
+
+    def test_a_slow_list_stops_nobody_whose_account_was_read_on_the_same_day(self) -> None:
+        late = completed("ERROR: request to Satori timed out (ReadTimeout)\n", returncode=1)
+        refused = completed("ERROR: 403 Forbidden\n", returncode=1)
+        for answer, listed, state in ((late, True, preflight.OK), (late, False, preflight.FAIL), (refused, True, preflight.FAIL)):
+            usual = FakeRunner()
+
+            def runner(command, **options):
+                return answer if command[-1] == "advisories" else usual(command, **options)
+
+            satori = self.check(self.probe(self.needs(satori_was_listed=listed), runner=runner), "Satori")
+            self.assertEqual(satori.status, state, satori)
+            self.assertEqual("did not come in time" in satori.detail, state == preflight.OK)
+
+    def test_a_line_that_is_full_for_a_moment_is_asked_again(self) -> None:
+        for slow, state in ((2, preflight.OK), (3, preflight.FAIL)):
+            asked = []
+            usual = FakeRunner()
+
+            def runner(command, **options):
+                if command[-1] == "whoami":
+                    asked.append(command)
+                    if len(asked) <= slow:
+                        return completed("ERROR: request to Satori timed out (ReadTimeout)\n", returncode=1)
+                return usual(command, **options)
+
+            satori = self.check(self.probe(self.needs(), runner=runner), "Satori")
+            self.assertEqual((satori.status, len(asked)), (state, 3), satori)
+
     def test_old_satori_cli_without_import_fix_blocks_online_sync(self) -> None:
         runner = FakeRunner(**{"import-fix": completed("", 2, "No such command")})
         report = self.probe(runner=runner)
@@ -250,12 +287,33 @@ class PreflightTests(unittest.TestCase):
         self.assertTrue(preflight.satori_empty_listing("No issues found\n"))
         self.assertFalse(preflight.satori_empty_listing('{"items": []}'))
 
-    def test_claude_without_login_blocks(self) -> None:
+    def test_claude_without_login_warns_and_stops_no_pass(self) -> None:
         answer = completed(json.dumps({"is_error": True, "result": "Not logged in · Please run /login"}), 1)
         report = self.probe(runner=FakeRunner(claude=answer))
-        self.assertFalse(report.ready)
-        self.assertIn("Please run /login", self.check(report, "Claude").detail)
-        self.assertIn("/login", self.check(report, "Claude").fix)
+        self.assertTrue(report.ready, "rules, attacks and rule fixes go on")
+        check = self.check(report, "Claude")
+        self.assertEqual(check.status, preflight.WARN)
+        self.assertRegex(check.detail, r"^model: login since \d{4}-\d\d-\d\dT\d\d:\d\dZ \(.*Please run /login")
+        self.assertIn("/login", check.fix)
+        for answer, word in ((completed("", 127, "claude: not found"), "program"),
+                             (completed("", 124, "no answer within 120s"), "network"),
+                             (completed(json.dumps({"is_error": True, "api_error_status": 402, "result": ""}), 1), "budget"),
+                             (completed(json.dumps({"is_error": True, "result": "model not found"}), 1), "unanswered")):
+            report = self.probe(runner=FakeRunner(claude=answer))
+            self.assertTrue(report.ready)
+            self.assertIn(f"model: {word} since ", self.check(report, "Claude").detail)
+
+    def test_nothing_is_asked_while_the_shared_pause_holds(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            pause = resources.ModelPause("codeql", Path(folder))
+            pause.set(time.time() + 600, "login")
+            runner = FakeRunner()
+            report = self.probe(self.needs(model_pause=pause), runner=runner)
+            check = self.check(report, "Claude")
+            self.assertEqual((check.status, check.detail[:19]), (preflight.WARN, "model: login since "))
+            self.assertNotIn("claude", [call[0] for call in runner.calls])
+        report = self.probe(self.needs(claude_models=()))
+        self.assertEqual(self.check(report, "Claude").detail, "model: off")
 
     def test_evolve_needs_a_publishable_checkout_and_push_access(self) -> None:
         report = self.probe(self.needs(evolve_unavailable="the checkout has uncommitted changes"))
@@ -322,11 +380,13 @@ class ControllerPreflightTests(unittest.TestCase):
             {"JSSPECTOR_PUBLISH_FIXES": "1", "JSSPECTOR_EVOLVE_ROOT": "/src/JSSpector"},
         ):
             needs = controller.preflight_needs(
-                controller.parse_args(["--satori-sync", "--learn-fixes", "--fix-attempts", "1"])
+                controller.parse_args(
+                    ["--satori-sync", "--learn-fixes", "--fix-attempts", "1", "--peer-review-model", "claude-opus-5-5"]
+                )
             )
         self.assertEqual(
             needs.claude_models,
-            ("claude-sonnet-5-5", "claude-opus-5-5"),
+            ("claude-sonnet-5-6", "claude-opus-5-5"),
         )
         self.assertEqual(needs.satori_profile, os.environ.get("SATORI_PROFILE") or "default")
         self.assertTrue(needs.satori_writes and needs.evolve)
@@ -340,6 +400,12 @@ class ControllerPreflightTests(unittest.TestCase):
             )
         self.assertEqual(needs.evolve_unavailable, "dirty checkout")
 
+        # What is learned into a folder of this computer is never pushed: nothing of that is asked for.
+        with mock.patch.dict(os.environ, {"JSSPECTOR_LEARN_LOCALLY": "/learned", "JSSPECTOR_FIX_RECIPES": "/learned/fix-recipes"}):
+            os.environ.pop("JSSPECTOR_PUBLISH_FIXES", None)
+            needs = controller.preflight_needs(controller.parse_args(["--satori-sync", "--learn-fixes"]))
+        self.assertEqual((needs.evolve, needs.evolve_unavailable, needs.satori_writes), (False, None, True))
+
         experiment = controller.preflight_needs(
             controller.parse_args(["--experiment-minutes", "60", "--satori-profile", "scanner"])
         )
@@ -349,6 +415,27 @@ class ControllerPreflightTests(unittest.TestCase):
         calibration = controller.preflight_needs(controller.parse_args(["--calibrate"]))
         self.assertEqual(calibration.claude_models, ())
         self.assertIsNone(calibration.satori_profile)
+
+        codex = controller.preflight_needs(
+            controller.parse_args(["--ai-provider", "codex", "--no-peer-review"])
+        )
+        self.assertEqual(codex.claude_models, ())
+
+    def test_a_pass_without_a_model_asks_none_and_files_nothing(self) -> None:
+        with mock.patch.dict(os.environ, {"JSSPECTOR_NO_MODEL": "1"}):
+            args = controller.parse_args(
+                ["--satori-sync", "--learn-fixes", "--fix-attempts", "1", "--satori-profile", "scanner"]
+            )
+            needs = controller.preflight_needs(args)
+        self.assertEqual(needs.claude_models, ())
+        self.assertFalse(needs.satori_writes or needs.evolve)
+        self.assertEqual(
+            (args.ai_attempts, args.fix_attempts, args.peer_review, args.satori_sync, args.learn_fixes),
+            (0, 0, False, False, False),
+        )
+        self.assertEqual(controller.parse_args([]).ai_attempts, 1)
+        with mock.patch.dict(os.environ, {"JSSPECTOR_NO_MODEL": "1"}):
+            self.assertEqual(controller.parse_args(["--find-by-model", "gaps"]).find_by_model, "off")
 
     def test_a_refused_satori_account_stops_the_pass_with_the_reason(self) -> None:
         verified = {
@@ -380,7 +467,7 @@ class ControllerPreflightTests(unittest.TestCase):
             ):
                 synchronized = controller.synchronize(
                     result,
-                    satori_cli="satori-v2",
+                    satori_cli="satori",
                     state={"schema_version": 1, "processed": {}, "synced": {}},
                     state_path=Path(temporary) / "state.json",
                     state_lock=controller.threading.Lock(),
@@ -397,7 +484,7 @@ class ControllerPreflightTests(unittest.TestCase):
             ):
                 controller.synchronize(
                     result,
-                    satori_cli="satori-v2",
+                    satori_cli="satori",
                     state={"schema_version": 1, "processed": {}, "synced": {}},
                     state_path=Path(temporary) / "state.json",
                     state_lock=controller.threading.Lock(),
@@ -405,15 +492,15 @@ class ControllerPreflightTests(unittest.TestCase):
         stop.assert_not_called()
 
     def test_empty_satori_listing_text_reads_as_no_items(self) -> None:
-        # A new account has no issues; satori-v2 then prints text even with --json, which used to
+        # A new account has no issues; satori then prints text even with --json, which used to
         # abort the pass while building the repository blacklist.
         with mock.patch.object(controller, "run", return_value=completed("No issues found\n")):
             self.assertEqual(
-                controller._satori_paged_items("satori-v2", ["issues"]), []
+                controller._satori_paged_items("satori", ["issues"]), []
             )
         with mock.patch.object(controller, "run", return_value=completed("garbage")):
             with self.assertRaisesRegex(RuntimeError, "no JSON"):
-                controller._satori_json(["satori-v2", "--json", "issues"])
+                controller._satori_json(["satori", "--json", "issues"])
 
     def not_ready(self) -> preflight.Report:
         return preflight.Report(

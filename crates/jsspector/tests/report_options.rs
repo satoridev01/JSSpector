@@ -364,6 +364,78 @@ fn fail_on_and_baselines_gate_the_exit_code() {
 }
 
 #[test]
+fn proposals_of_a_model_are_checked_and_marked_in_the_report() {
+    let dir = tempfile::tempdir().unwrap();
+    app(dir.path());
+    // A flow through a registry of actions: no rule follows it.
+    write(
+        dir.path(),
+        "src/actions.js",
+        "const db = require('mysql').createConnection({});\nconst actions = new Map();\n\
+         actions.set('count', (table) => db.query(`SELECT COUNT(*) FROM ${table}`));\n\
+         exports.start = (name, value) => actions.get(name)(value);\n",
+    );
+    write(
+        dir.path(),
+        "src/count.js",
+        "const app = require('express')();\nconst { start } = require('./actions');\n\
+         app.get('/count', async (req, res) => res.json(await start('count', req.query.table)));\n",
+    );
+    let proposal = serde_json::json!({
+        "class": "sql-injection",
+        "file": "src/actions.js",
+        "line": 3,
+        "call": "db.query(`SELECT COUNT(*) FROM ${table}`)",
+        "handler": {"file": "src/count.js", "line": 3, "name": "SAID-BY-THE-MODEL"},
+        "route": {"method": "GET", "path": "/count"},
+        "input": {"where": "query", "name": "table"},
+        "who": "SAID-BY-THE-MODEL",
+        "guard": "SAID-BY-THE-MODEL",
+        "example": "SAID-BY-THE-MODEL",
+    });
+    let mut elsewhere = proposal.clone();
+    elsewhere["file"] = "../SAID-BY-THE-MODEL.js".into();
+    let file = dir.path().join("proposals.json");
+    let document = serde_json::json!({"proposals": [elsewhere, proposal]});
+    fs::write(&file, document.to_string()).unwrap();
+
+    let plain = json(&jsspector(&["scan", ".", "--format", "json"], dir.path()));
+    assert!(plain.get("proposals").is_none());
+    let rules = plain["findings"].as_array().unwrap();
+    assert!(!rules.is_empty() && rules.iter().all(|finding| finding["origin"] == "rules"));
+    assert!(rules.iter().all(|finding| finding.get("missed").is_none()));
+
+    let command = [
+        "scan",
+        ".",
+        "--format",
+        "json",
+        "--proposals",
+        "proposals.json",
+    ];
+    let output = jsspector(&command, dir.path());
+    let report = json(&output);
+    let findings = report["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), rules.len() + 1);
+    let proposed = findings.last().unwrap();
+    assert_eq!(proposed["origin"], "model");
+    assert_eq!(proposed["missed"], "no-flow");
+    assert_eq!(proposed["class"], "sql-injection");
+    assert_eq!(proposed["entry"], "GET /count");
+    assert_eq!(
+        report["proposals"],
+        serde_json::json!([
+            {"outcome": "no-place"},
+            {"outcome": "taken", "fingerprint": proposed["fingerprint"], "missed": "no-flow"},
+        ])
+    );
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("SAID-BY-THE-MODEL"));
+
+    fs::write(&file, "no JSON").unwrap();
+    assert_eq!(jsspector(&command, dir.path()).status.code(), Some(2));
+}
+
+#[test]
 fn line_shifts_keep_fingerprints_and_semantic_identities() {
     let dir = tempfile::tempdir().unwrap();
     app(dir.path());
@@ -409,7 +481,7 @@ fn sarif_carries_rules_flows_and_fingerprints() {
     let run = &log["runs"][0];
     assert_eq!(run["columnKind"], "utf16CodeUnits");
     let rules = run["tool"]["driver"]["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 17);
+    assert_eq!(rules.len(), 18);
     for rule in rules {
         let severity: f64 = rule["properties"]["security-severity"]
             .as_str()

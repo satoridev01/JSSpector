@@ -12,12 +12,14 @@ sinks:
      requires: [sequelize, mongoose, "@prisma/client", prisma, typeorm, "@mikro-orm/core", objection,
        bookshelf, "sequelize-typescript", "@nestjs/typeorm", "@nestjs/mongoose", "@nestjs/sequelize",
        typegoose, "@typegoose/typegoose", waterline, knex],
-     option_keys: [data, defaults, values, create],
+     option_keys: [data, defaults, values, create, $set, $setOnInsert],
      class: mass-assignment, severity: high, args: ["whole:0", "whole:1"],
      ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
-  # Mongoose updates take the changes second: `findByIdAndUpdate(id, body)`.
+  # Mongoose updates take the changes second: `findByIdAndUpdate(id, body)`. The driver of MongoDB
+  # takes them only behind an operator: `updateOne({ _id }, { $set: body })`.
   - {methods: [findByIdAndUpdate, findOneAndUpdate, updateOne, replaceOne],
      requires: [mongoose, "@nestjs/mongoose", typegoose, "@typegoose/typegoose", mongodb],
+     option_keys: [$set, $setOnInsert],
      class: mass-assignment, severity: high, args: ["whole:1"],
      ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
   # Prisma reads with the request object as their filter: `findMany({ where: req.body })` takes

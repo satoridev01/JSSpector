@@ -48,10 +48,18 @@ fn marks(f: &Finding) -> Vec<Mark> {
             step.note.replace('`', ""),
         ));
     }
+    let sink_note = if f.source.kind == "dynamic-key" {
+        format!(
+            "CANDIDATE: {} may select an inherited key in {}",
+            f.source.expr, f.sink.api
+        )
+    } else {
+        format!("VULNERABLE: {} reaches {}", f.source.expr, f.sink.api)
+    };
     steps.push((
         f.sink.file.clone().unwrap_or_else(|| f.file.clone()),
         f.sink.line,
-        format!("VULNERABLE: {} reaches {}", f.source.expr, f.sink.api),
+        sink_note,
     ));
 
     let mut marks: Vec<Mark> = Vec::new();
@@ -96,7 +104,7 @@ fn comment(mark: &Mark) -> String {
             notes = telling;
         }
     }
-    notes.sort_by_key(|n| !n.starts_with("VULNERABLE"));
+    notes.sort_by_key(|n| !n.starts_with("VULNERABLE") && !n.starts_with("CANDIDATE"));
     format!("[{}] {}", mark.number, notes.join("; "))
 }
 
@@ -326,6 +334,7 @@ mod tests {
                 expr: "req.headers".to_owned(),
                 line: 20,
                 col: 3,
+                inputs: Vec::new(),
             },
             stored_by: None,
             trace: vec![

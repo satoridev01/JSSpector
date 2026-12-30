@@ -1,17 +1,43 @@
 # MongoDB / Mongoose: a tainted value that may be an object (`{ "$ne": null }`) used as a query.
 name: nosql
+objects:
+  # A collection or a model of a store that takes MongoDB's operators.
+  - kind: document-collection
+    packages: &stores [mongoose, mongodb, monk, mongojs, mongoist, "@nestjs/mongoose", "@typegoose/typegoose",
+      typegoose, nedb, "@seald-io/nedb", nedb-promises, "@mikro-orm/mongodb", camo, papr, mongorito, meteor,
+      marsdb, tingodb]
+    # `db.collection('users')`, `mongoose.model('User', schema)`
+    made_by: [collection, model]
+    # `new MarsDB.Collection('orders')`, `new Datastore({ filename })`
+    classes: [Collection, Datastore, Nedb]
+    # Only a collection or a model has these: `Order.updateOne(..)` beside `Order.update(..)`.
+    shown_by: [updateOne, updateMany, deleteOne, deleteMany, insertOne, insertMany, countDocuments,
+      estimatedDocumentCount, findOneAndUpdate, findOneAndDelete, findOneAndReplace, findOneAndRemove, findById,
+      findByIdAndUpdate, findByIdAndDelete, findByIdAndRemove, ensureIndex, createIndex]
 sinks:
   - methods: [find, findOne, findOneAndUpdate, findOneAndDelete, findOneAndReplace, updateOne, updateMany,
       deleteOne, deleteMany, countDocuments, findById, exists, aggregate, distinct, replaceOne]
     class: nosql-injection
     severity: high
     args: ["object:0", "object-after-name:1"]
-    # Only where a MongoDB driver (or a Meteor app's collections) is in the project: elsewhere
-    # `.find()` is an ORM's or the app's own method.
-    requires: [mongoose, mongodb, monk, mongojs, mongoist, "@nestjs/mongoose", "@typegoose/typegoose",
-      typegoose, nedb, "@seald-io/nedb", nedb-promises, "@mikro-orm/mongodb", camo, papr, mongorito, meteor]
-  - {methods: [$where], class: code-injection, severity: critical, args: ["any:0"]}
+    # Only where a MongoDB driver (or a Meteor app's collections), or a store that speaks its language, is in
+    # the project: elsewhere `.find()` is an ORM's or the app's own method.
+    requires: [lokijs, mongoose, mongodb, monk, mongojs, mongoist, "@nestjs/mongoose", "@typegoose/typegoose",
+      typegoose, nedb, "@seald-io/nedb", nedb-promises, "@mikro-orm/mongodb", camo, papr, mongorito, meteor,
+      marsdb, tingodb]
+    # A page asks its server: a service of it with a `find(id)` is no query of a store.
+    ignore_kinds: &pages [dom, postmessage, ext-message, ext-internal, props]
+  - {methods: [findAndModify, findOneAndRemove, findByIdAndUpdate, findByIdAndDelete, findByIdAndRemove],
+     class: nosql-injection, severity: high, args: ["object:0"], requires: *stores, ignore_kinds: *pages}
+  # Words that everybody uses, for a hash, a cache or an ORM: only on a collection.
+  - {object: document-collection, methods: [update, remove, count, where], class: nosql-injection, severity: high,
+     args: ["object:0"], ignore_kinds: *pages}
+  # `find({ $where: 'this.a == ' + a })`, `query.$where('this.a == ' + a)`: the store runs the text as JavaScript.
+  # MongoDB does it in its server, these two stores inside of the app.
+  - {methods: [$where], keys: [$where], class: code-injection, severity: high, critical_with: [marsdb, tingodb],
+     args: ["any:0"]}
 # The operand of these operators is compared as a value: `{ email: { $eq: x } }` is safe.
 literal_operators: [$eq, $ne, $in, $nin, $gt, $gte, $lt, $lte, $all, $size]
-# ORM options that wrap a filter (TypeORM, Sequelize): their operators cannot come from JSON.
-orm_options: [where, select, order, orderBy, include, attributes, relations, skip, take, limit]
+# ORM options that wrap a filter (TypeORM, Sequelize): their operators cannot come from JSON. And the new
+# values of `findAndModify({ query, update })`.
+orm_options: [where, select, order, orderBy, include, attributes, relations, skip, take, limit, update]

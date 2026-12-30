@@ -2844,19 +2844,19 @@ fn issue_snapshot(options: &Options, case: &Case) -> Result<Value> {
         return read_json(&path);
     }
     eprintln!("self-heal: hydrating historical issue {finding_id}");
-    let output = Command::new("satori-v2")
+    let output = Command::new("satori")
         .args(["--json", "issue", finding_id])
         .output()
-        .context("run satori-v2 to hydrate benchmark identity")?;
+        .context("run satori to hydrate benchmark identity")?;
     if !output.status.success() {
         bail!(
-            "satori-v2 issue {} failed: {}",
+            "satori issue {} failed: {}",
             finding_id,
             String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let text = String::from_utf8(output.stdout).context("satori-v2 issue output is not UTF-8")?;
-    let start = text.find('{').context("satori-v2 issue printed no JSON")?;
+    let text = String::from_utf8(output.stdout).context("satori issue output is not UTF-8")?;
+    let start = text.find('{').context("satori issue printed no JSON")?;
     let issue: Value = serde_json::from_str(&text[start..]).context("parse Satori issue JSON")?;
     let snapshot = at(&issue, &["snapshot"]);
     if !snapshot.is_object() {
@@ -3496,7 +3496,7 @@ fn review_audit_case(
             .args(["--exploit-stages"])
             .arg(root.join("exploit").join(&case.finding_id));
     }
-    let result = command.output().context("run Opus audit peer review")?;
+    let result = command.output().context("run audit peer review")?;
     let stdout = String::from_utf8(result.stdout).context("peer review output is not UTF-8")?;
     let line = stdout
         .lines()
@@ -3521,7 +3521,7 @@ fn import_fix_into_satori(
     fingerprint: &str,
     attestation: &Path,
 ) -> Result<()> {
-    let status = Command::new("satori-v2")
+    let status = Command::new("satori")
         .args(["issue", &case.finding_id, "import-fix"])
         .arg(report)
         .args(["--fingerprint", fingerprint])

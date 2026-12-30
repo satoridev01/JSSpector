@@ -849,6 +849,34 @@ fn a_stored_value_proven_scalar_at_the_write_cannot_carry_a_nosql_operator_at_th
     );
 }
 
+/// The `_id` of a record that was read is one that the store made or took: never `{ "$ne": null }`.
+#[test]
+fn the_id_of_a_stored_record_is_no_operator() {
+    let found = |field: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            r#"{"dependencies":{"express":"4","mongoose":"7"}}"#,
+        );
+        write(
+            root,
+            "app.js",
+            &format!(
+                "const app = require('express')();\nconst {{ Member }} = require('./models');\n\
+                 app.post('/save', async (req, res) => {{ await Member.create({{ {field}: req.body.value }}); res.end(); }});\n\
+                 app.delete('/old', async (req, res) => {{\n  const found = await Member.findOne({{ old: true }});\n  \
+                 await Member.findByIdAndDelete(found.{field});\n  res.end();\n}});\n"
+            ),
+        );
+        write(root, "models.js", "exports.Member = connect('member');\n");
+        finding_entries(root).len()
+    };
+    assert_eq!(found("parent"), 1);
+    assert_eq!(found("_id"), 0);
+}
+
 #[test]
 fn route_helpers_across_files_build_paths_and_factories_mount_their_router() {
     let dir = tempfile::tempdir().unwrap();
@@ -1413,6 +1441,55 @@ fn calls_link_through_export_tables() {
             assert_eq!(finding["class"], "command-injection", "{label}");
         }
     }
+}
+
+/// React 19 puts an error in the place of a `javascript:` URL, in every element that it makes: a link
+/// with an attacker's address is a finding for an older React only. HTML goes in as before.
+#[test]
+fn links_of_react_19_are_no_script_sinks() {
+    let component = "export function Card({ item }) {\n  return <a href={item.link}>x</a>;\n}\n\
+        export function Note({ item }) {\n  return <p dangerouslySetInnerHTML={{ __html: item.html }} />;\n}\n\
+        export function open(event) {\n  window.open(location.hash.slice(1));\n}\n";
+    let apis = |files: &[(&str, &str)]| {
+        let dir = tempfile::tempdir().unwrap();
+        for (file, contents) in files {
+            write(dir.path(), file, contents);
+        }
+        write(dir.path(), "web/src/card.jsx", component);
+        let report = run(&["scan", "--format", "json", dir.path().to_str().unwrap()]);
+        let mut apis: Vec<String> = report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|finding| finding["sink"]["api"].as_str().unwrap().to_owned())
+            .collect();
+        apis.sort();
+        apis
+    };
+    let manifest = |version: &str| format!(r#"{{"dependencies":{{"react-dom":"{version}"}}}}"#);
+    let all = ["<a href>", "dangerouslySetInnerHTML", "window.open"];
+    let without_the_link = ["dangerouslySetInnerHTML", "window.open"];
+    assert_eq!(apis(&[("web/package.json", &manifest("^18.3.1"))]), all);
+    assert_eq!(apis(&[("web/package.json", &manifest("latest"))]), all);
+    assert_eq!(
+        apis(&[("web/package.json", &manifest("~19.1.0"))]),
+        without_the_link
+    );
+    // A workspace that keeps its versions in one place, and one with two of them.
+    let shared = manifest("catalog:");
+    let catalog = "packages:\n  - web\ncatalog:\n  'react-dom': ^19.2.0\n";
+    assert_eq!(
+        apis(&[
+            ("web/package.json", &shared),
+            ("pnpm-workspace.yaml", catalog)
+        ]),
+        without_the_link
+    );
+    let two = "catalogs:\n  old:\n    react-dom: ^18.0.0\n  new:\n    react-dom: ^19.0.0\n";
+    assert_eq!(
+        apis(&[("web/package.json", &shared), ("pnpm-workspace.yaml", two)]),
+        all
+    );
 }
 
 /// Express 5 parses query strings with the simple parser (no objects): no NoSQL operator
@@ -2399,6 +2476,215 @@ fn stdio_only_mcp_servers_are_capped() {
     }
 }
 
+const MCP_SERVER: &str = "import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';\n\
+     import { exec } from 'node:child_process';\n\
+     const server = new McpServer({ name: 'n', version: '1' });\n";
+const RUN_COMMAND: &str = "async function runCommand({ cmd }) { exec(cmd); }\n";
+const RUN_TOOL: &str =
+    "{ name: 'run', inputSchema: { cmd: z.string() }, handler: async ({ cmd }) => { exec(cmd); } }";
+
+/// The source kind and the entry of the command injections that a scan of `files` finds.
+fn command_injections(files: &[(&str, String)]) -> Vec<(String, String)> {
+    let dir = tempfile::tempdir().unwrap();
+    for (rel, text) in files {
+        write(dir.path(), rel, text);
+    }
+    let scan = run(&["scan", "--json", dir.path().to_str().unwrap()]);
+    let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
+    scan["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["class"] == "command-injection")
+        .map(|f| (text(&f["source"]["kind"]), text(&f["entry"])))
+        .collect()
+}
+
+/// A server's tool is an entry with the tool's name however the project registers it: by its own
+/// helper or registry, in a loop over definitions, looked up by a low-level server, as a class.
+#[test]
+fn an_mcp_tool_is_an_entry_however_it_is_registered() {
+    let s = |body: &str| ("server.ts", format!("{MCP_SERVER}{body}"));
+    let exec = |body: &str| format!("import {{ exec }} from 'node:child_process';\n{body}");
+    let register = "for (const t of tools) server.registerTool(t.name, { inputSchema: t.inputSchema }, t.handler);\n";
+    let forms: Vec<(&str, Vec<(&str, String)>)> = vec![
+        (
+            "a function given by name",
+            vec![s(&format!(
+                "{RUN_COMMAND}server.registerTool('run', {{}}, runCommand);\n"
+            ))],
+        ),
+        (
+            "a function of another file",
+            vec![
+                (
+                    "run.ts",
+                    exec(&format!("export {RUN_COMMAND}")),
+                ),
+                s("import { runCommand } from './run';\nserver.registerTool('run', {}, runCommand);\n"),
+            ],
+        ),
+        (
+            "a registry",
+            vec![s(
+                "registry.registerTool('run', {}, async ({ cmd }) => { exec(cmd); });\n",
+            )],
+        ),
+        (
+            "a bound method",
+            vec![s(
+                "const registerTool = server.registerTool.bind(server);\n\
+                 registerTool('run', {}, async ({ cmd }) => { exec(cmd); });\n",
+            )],
+        ),
+        (
+            "a helper that is given the server",
+            vec![
+                (
+                    "lib.ts",
+                    "export function registerTool(server, name, options, run) { server.registerTool(name, options, run); }\n"
+                        .to_owned(),
+                ),
+                s("import { registerTool } from './lib';\n\
+                   registerTool(server, 'run', {}, async ({ cmd }) => { exec(cmd); });\n"),
+            ],
+        ),
+        (
+            "definitions in a loop",
+            vec![s(&format!("const tools = [{RUN_TOOL}];\n{register}"))],
+        ),
+        (
+            "a definition in another file",
+            vec![
+                ("run.ts", exec(&format!("export const run = {RUN_TOOL};\n"))),
+                s(&format!(
+                    "import {{ run }} from './run';\nconst tools = [run];\n{register}"
+                )),
+            ],
+        ),
+        (
+            "a definition with a function given by name",
+            vec![s(&format!(
+                "{RUN_COMMAND}const tools = [{{ name: 'run', inputSchema: {{}}, handler: runCommand }}];\n{register}"
+            ))],
+        ),
+        (
+            "a definition inside another object",
+            vec![s(
+                "const tools = [{ definition: { name: 'run', inputSchema: {} }, handler: async ({ cmd }) => { exec(cmd); } }];\n\
+                 for (const t of tools) server.registerTool(t.definition.name, t.definition, t.handler);\n",
+            )],
+        ),
+        (
+            "definitions by name",
+            vec![s(
+                "const tools = { run: { inputSchema: {}, handler: async ({ cmd }) => { exec(cmd); } } };\n\
+                 for (const [name, t] of Object.entries(tools)) server.registerTool(name, t, t.handler);\n",
+            )],
+        ),
+        (
+            "a low-level server",
+            vec![(
+                "server.ts",
+                exec(&format!(
+                    "import {{ Server }} from '@modelcontextprotocol/sdk/server/index.js';\n\
+                     const server = new Server({{ name: 'n', version: '1' }}, {{ capabilities: {{ tools: {{}} }} }});\n\
+                     const tools = [{RUN_TOOL}];\n\
+                     server.setRequestHandler(CallToolRequestSchema, async (request) => \
+                     tools.find((t) => t.name === request.params.name).handler(request.params.arguments));\n"
+                )),
+            )],
+        ),
+        (
+            "a class of a framework",
+            vec![(
+                "run.ts",
+                exec(
+                    "import { MCPTool } from 'mcp-framework';\n\
+                     export default class Run extends MCPTool { name = 'run'; async execute({ cmd }) { exec(cmd); } }\n",
+                ),
+            )],
+        ),
+        (
+            "a class of the project",
+            vec![
+                (
+                    "run.ts",
+                    exec("export class Run { name = 'run'; inputSchema = {}; async execute({ cmd }) { exec(cmd); } }\n"),
+                ),
+                s("import { Run } from './run';\n\
+                   for (const t of [new Run()]) server.registerTool(t.name, t, async (input) => t.execute(input));\n"),
+            ],
+        ),
+    ];
+    for (form, files) in &forms {
+        let found = command_injections(files);
+        assert!(
+            !found.is_empty()
+                && found
+                    .iter()
+                    .all(|(kind, entry)| kind == "mcp" && entry == "MCP run"),
+            "{form}: {found:?}"
+        );
+    }
+}
+
+/// What only looks like a tool of the server stays what it was: a tool that a project without a
+/// server gives its model, one without a name, and one of a project that calls a model itself.
+#[test]
+fn a_tool_of_an_agent_is_no_tool_of_a_server() {
+    let agent = |files: &[(&str, String)]| command_injections(files);
+    let llm = |found: Vec<(String, String)>| {
+        assert!(
+            !found.is_empty() && found.iter().all(|(kind, _)| kind == "llm-tool"),
+            "{found:?}"
+        );
+    };
+    llm(agent(&[(
+        "agent.ts",
+        format!("import {{ exec }} from 'node:child_process';\nexport const run = {RUN_TOOL};\n"),
+    )]));
+    llm(agent(&[(
+        "server.ts",
+        format!(
+            "{MCP_SERVER}const run = tool({{ description: 'Run', inputSchema: z.object({{}}), execute: async ({{ cmd }}) => {{ exec(cmd); }} }});\n"
+        ),
+    )]));
+    let parameters = format!(
+        "{MCP_SERVER}export const run = {{ name: 'run', parameters: {{}}, execute: async ({{ cmd }}) => {{ exec(cmd); }} }};\n"
+    );
+    llm(agent(&[
+        (
+            "package.json",
+            r#"{"dependencies":{"@modelcontextprotocol/sdk":"1.20.0","ai":"5.0.0"}}"#.to_owned(),
+        ),
+        ("server.ts", parameters.clone()),
+    ]));
+    let served = agent(&[
+        (
+            "package.json",
+            r#"{"dependencies":{"@modelcontextprotocol/sdk":"1.20.0"}}"#.to_owned(),
+        ),
+        ("server.ts", parameters),
+    ]);
+    assert_eq!(served, vec![("mcp".to_owned(), "MCP run".to_owned())]);
+}
+
+/// `(ctx, args) => ...`: the arguments are the client's, the program's own object is not.
+#[test]
+fn a_tools_own_context_is_not_the_clients() {
+    let tool = |body: &str| {
+        command_injections(&[(
+            "server.ts",
+            format!(
+                "{MCP_SERVER}export const run = {{ name: 'run', inputSchema: {{}}, handler: async (ctx, args) => {{ {body} }} }};\n"
+            ),
+        )])
+    };
+    assert_eq!(tool("exec(args.cmd);").len(), 1);
+    assert_eq!(tool("exec(ctx.shell);"), Vec::new());
+}
+
 /// Findings inside client callbacks (socket.io events, Electron IPC channels, queue workers,
 /// MCP handlers) are linked to the entry that registers them, whatever the event's name is: a
 /// literal, a constant, an expression, or none (`queue.process(fn)`).
@@ -3357,4 +3643,1133 @@ fn xml_parsed_with_external_entities_is_reported_as_xxe() {
         .unwrap();
     assert!(rules.iter().any(|rule| rule["id"] == "jsspector.xxe"));
     assert_eq!(sarif["runs"][0]["results"][0]["ruleId"], "jsspector.xxe");
+}
+
+/// The entries of the findings of a scan of `root`, as `file:line entry`, sorted.
+fn finding_entries(root: &Path) -> Vec<String> {
+    let scan = run(&[
+        "scan",
+        "--json",
+        "--min-severity",
+        "low",
+        root.to_str().unwrap(),
+    ]);
+    let mut entries: Vec<String> = scan["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            format!(
+                "{}:{} {}",
+                f["file"].as_str().unwrap(),
+                f["sink"]["line"],
+                f["entry"].as_str().unwrap_or("-")
+            )
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+#[test]
+fn a_handler_given_through_a_wrapper_keeps_its_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "users.js",
+        "const { execSync } = require('child_process');\n\
+         exports.list = async (req, res) => res.send(execSync('ls ' + req.query.dir));\n",
+    );
+    write(
+        root,
+        "app.js",
+        "const express = require('express');\nconst { execSync } = require('child_process');\n\
+         const users = require('./users');\nconst app = express();\n\
+         app.get('/inline', asyncHandler(async (req, res) => res.send(execSync('ls ' + req.query.a))));\n\
+         app.get('/twice', outer(requireLogin(async (req, res) => res.send(execSync('ls ' + req.query.b)))));\n\
+         function named(req, res) { res.send(execSync('ls ' + req.query.c)); }\n\
+         app.get('/named', asyncHandler(named));\n\
+         app.get('/imported', asyncHandler(users.list));\n\
+         app.get('/before', asyncHandler(async (req, res, next) => execSync('ls ' + req.query.d)), respond);\n\
+         app.get('/options', limit('1/s', async (req, res) => res.send(execSync('ls ' + req.query.e))));\n\
+         app.listen(3000);\n",
+    );
+    write(
+        root,
+        "tools.js",
+        "const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');\n\
+         const { execSync } = require('child_process');\n\
+         const server = new McpServer({ name: 'x', version: '1' });\n\
+         server.tool('get', {}, traced(async ({ name }) => execSync('kubectl get ' + name)));\n\
+         server.setRequestHandler(Schema, traced(async (request) => execSync('ls ' + request.params.name)));\n\
+         server.setRequestHandler(Other, traced('ls', async (request) => execSync('ls ' + request.params.name)));\n",
+    );
+    assert_eq!(
+        finding_entries(root),
+        [
+            "app.js:10 GET /before",
+            "app.js:11 GET /options",
+            "app.js:5 GET /inline",
+            "app.js:6 GET /twice",
+            "app.js:7 GET /named",
+            "tools.js:4 MCP get",
+            "tools.js:5 MCP Schema",
+            "tools.js:6 MCP Other",
+            "users.js:2 GET /imported",
+        ]
+    );
+    // A function that is handed something else than what the registration gets is no handler:
+    // the wrapper passes it on to nobody.
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "app.js",
+        "const express = require('express');\nconst morgan = require('morgan');\n\
+         const { execSync } = require('child_process');\nconst app = express();\n\
+         app.use(morgan((tokens, req, res) => execSync('logger ' + tokens.name)));\n\
+         const { McpServer } = require('@modelcontextprotocol/sdk/server/mcp.js');\n\
+         const server = new McpServer({ name: 'x', version: '1' });\n\
+         server.tool('a', {}, withDb(async (db, args) => execSync('ls ' + db.path)));\n\
+         server.tool('b', {}, withDb(async ({ db }, args) => execSync('ls ' + db.path)));\n",
+    );
+    assert_eq!(finding_entries(dir.path()), [] as [&str; 0]);
+}
+
+#[test]
+fn a_server_assigned_later_and_the_function_its_listener_calls_are_entry_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "web.js",
+        "const http = require('http');\nconst fs = require('fs');\n\
+         const { serve } = require('./serve');\n\
+         function processGet(request, response) { fs.readFile('./public' + request.url, (e, d) => response.end(d)); }\n\
+         var server = null;\nserver = http.createServer();\n\
+         server.on('request', function (request, response) { processGet(request, response); serve(request, response); });\n",
+    );
+    write(
+        root,
+        "serve.js",
+        "const fs = require('fs');\n\
+         exports.serve = (req, res) => fs.readFile('./files' + req.url, (e, d) => res.end(d));\n",
+    );
+    assert_eq!(
+        finding_entries(root),
+        ["serve.js:2 ANY /{wildcard}", "web.js:4 ANY /{wildcard}"]
+    );
+    // Only what gets the request: `note(req.method)` answers no request.
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "web.js",
+        "const http = require('http');\nconst fs = require('fs');\n\
+         const server = http.createServer();\n\
+         function note(req) { fs.readFile('./log/' + req.url, () => {}); }\n\
+         server.on('request', (req, res) => { note(req.method); res.end(); });\n",
+    );
+    assert_eq!(finding_entries(dir.path()), ["web.js:4 -"]);
+}
+
+#[test]
+fn a_tool_handler_imported_or_wrapped_gets_the_models_arguments() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "server.ts",
+        "import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';\n\
+         import * as tools from './tools.js';\nimport { read } from './read.js';\n\
+         const server = new McpServer({ name: 'x', version: '1' });\n\
+         server.tool('read', {}, withLog(read));\nserver.tool('list', {}, tools.list);\n\
+         server.tool('count', {}, tools.count);\n",
+    );
+    write(
+        root,
+        "read.ts",
+        "import fs from 'fs';\nexport async function read(args) { return fs.readFileSync(args.path, 'utf8'); }\n",
+    );
+    write(
+        root,
+        "tools.ts",
+        "import { execSync } from 'child_process';\n\
+         export const list = async (args) => execSync('ls ' + args.dir).toString();\n\
+         export const count = async (args) => execSync('ls ' + parseInt(args.depth, 10)).toString();\n",
+    );
+    let report = run(&["scan", "--json", root.to_str().unwrap()]);
+    let mut found: Vec<String> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            format!(
+                "{} {}:{}",
+                f["class"].as_str().unwrap(),
+                f["sink"]["file"].as_str().unwrap(),
+                f["sink"]["line"]
+            )
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        ["command-injection tools.ts:2", "path-traversal read.ts:2"]
+    );
+}
+
+/// `exports.show = wrap(async (req, res) => ...)`: the function goes by the name of what the
+/// wrapper makes, wherever a controller is written down, and behind the login of its wrappers.
+#[test]
+fn a_wrapped_handler_goes_by_the_name_of_its_constant() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let show = "wrap(async (req, res) => {\n  res.send(read(req.params.name));\n})";
+    let head = "const { wrap, admin } = require('./wrap');\nconst { read } = require('./store');\n";
+    write(
+        root,
+        "wrap.js",
+        "exports.wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);\n\
+         exports.admin = (fn) => (req, res) => (req.user.admin ? fn(req, res) : res.sendStatus(403));\n",
+    );
+    write(
+        root,
+        "store.js",
+        "const fs = require('fs');\nexports.read = (name) => fs.readFileSync('notes/' + name, 'utf8');\n",
+    );
+    write(root, "a.js", &format!("{head}exports.show = {show};\n"));
+    write(
+        root,
+        "b.js",
+        &format!("{head}module.exports = {{\n  show: {show},\n}};\n"),
+    );
+    write(
+        root,
+        "c.js",
+        &format!("{head}const show = {show};\nmodule.exports = {{ show }};\n"),
+    );
+    write(
+        root,
+        "d.js",
+        "import { wrap } from './wrap.js';\nimport { read } from './store.js';\n\
+         export const show = wrap(async (req, res) => {\n  res.send(read(req.params.name));\n});\n\
+         export const notes = { list: wrap(async (req, res) => {\n  res.send(read(req.query.name));\n}) };\n",
+    );
+    write(
+        root,
+        "e.js",
+        &format!(
+            "{head}exports.show = wrap(requireAdmin(async (req, res) => {{\n  res.send(read(req.params.name));\n}}));\n"
+        ),
+    );
+    // A callback that is run on the spot is a part of the function around it.
+    write(
+        root,
+        "f.js",
+        &format!(
+            "{head}exports.each = async (req, res) => {{\n  const out = req.body.list.map((request) => read(request.name));\n  res.json(out);\n}};\n"
+        ),
+    );
+    write(
+        root,
+        "app.js",
+        "const express = require('express');\nconst a = require('./a');\nconst b = require('./b');\n\
+         const { show } = require('./c');\nconst d = require('./d');\nconst e = require('./e');\n\
+         const f = require('./f');\nconst app = express();\napp.get('/a/:name', a.show);\n\
+         app.get('/b/:name', b.show);\napp.get('/c/:name', show);\napp.get('/d/:name', d.show);\n\
+         app.get('/d', d.notes.list);\napp.get('/e/:name', e.show);\napp.post('/f', f.each);\n",
+    );
+    let scan = run(&[
+        "scan",
+        "--json",
+        "--min-severity",
+        "low",
+        root.to_str().unwrap(),
+    ]);
+    let mut found: Vec<String> = scan["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            let text = |name: &str| f[name].as_str().unwrap_or("-").to_owned();
+            format!("{} {} {}", text("function"), text("entry"), text("auth"))
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "each POST /f none-detected",
+            "list GET /d none-detected",
+            "show GET /a/{name} none-detected",
+            "show GET /b/{name} none-detected",
+            "show GET /c/{name} none-detected",
+            "show GET /d/{name} none-detected",
+            "show GET /e/{name} admin",
+        ]
+    );
+}
+
+/// `exports.all = factory.list(Note)`: the route reaches the handler that `list` makes, which is
+/// written in `list`, or a function that it returns by its name.
+#[test]
+fn a_controller_made_by_a_factory_reaches_its_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "factory.js",
+        "const fs = require('fs');\nconst wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);\n\
+         exports.list = (kind) => wrap(async (req, res) => {\n  res.send(fs.readFileSync(kind + req.query.name));\n});\n\
+         exports.one = (kind) => {\n  return async (req, res) => {\n    res.send(fs.readFileSync(kind + req.params.id));\n  };\n};\n\
+         exports.drop = (kind) => {\n  const handler = async (req, res) => {\n    fs.unlinkSync(kind + req.query.name);\n    res.end();\n  };\n  return handler;\n};\n\
+         exports.reader = (kind) => (name) => fs.readFileSync(kind + name);\n",
+    );
+    write(
+        root,
+        "notes.js",
+        "const factory = require('./factory');\nexports.list = factory.list('notes/');\n\
+         const one = factory.one('notes/');\nmodule.exports.one = one;\nexports.drop = factory.drop('notes/');\n\
+         exports.read = factory.reader('notes/');\n",
+    );
+    write(
+        root,
+        "app.js",
+        "const express = require('express');\nconst notes = require('./notes');\nconst factory = require('./factory');\n\
+         const app = express();\napp.get('/notes', notes.list);\napp.get('/notes/:id', notes.one);\n\
+         app.delete('/notes', notes.drop);\napp.get('/other/:id', factory.one(app));\n",
+    );
+    assert_eq!(
+        finding_entries(root),
+        [
+            "factory.js:13 DELETE /notes",
+            "factory.js:4 GET /notes",
+            "factory.js:8 GET /notes/{id}",
+        ]
+    );
+}
+
+/// The paths of a project in a file of their own, as an object that is the file's export.
+#[test]
+fn a_path_from_an_exported_table_is_the_path_of_the_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let handler = "(req, res) => res.send(fs.readFileSync('notes/' + req.params.name))";
+    for (number, table) in [
+        "const paths = { show: '/a/:name' };\nexport default paths;\n",
+        "export default { show: '/a/:name' };\n",
+        "module.exports = { show: '/a/:name' };\n",
+        "const paths = { show: '/a/:name' };\nmodule.exports = paths;\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        write(root, &format!("paths{number}.js"), table);
+        let head = "const fs = require('fs');\nconst app = require('express')();\n";
+        write(
+            root,
+            &format!("app{number}.js"),
+            &format!(
+                "{head}import paths from './paths{number}';\napp.route(paths.show).get({handler});\n"
+            ),
+        );
+    }
+    // An object under a name of its own.
+    write(
+        root,
+        "paths4.js",
+        "const inner = { show: '/a/:name' };\nmodule.exports = { inner };\nmodule.exports.outer = inner;\n",
+    );
+    write(
+        root,
+        "app4.js",
+        &format!(
+            "const fs = require('fs');\nconst app = require('express')();\nconst {{ outer }} = require('./paths4');\napp.get(outer.show, {handler});\n"
+        ),
+    );
+    let entries = finding_entries(root);
+    let expected: Vec<String> = (0..5)
+        .map(|number| format!("app{number}.js:4 GET /a/{{name}}"))
+        .collect();
+    assert_eq!(entries, expected);
+}
+
+/// Handlers that are methods: given with `.bind(this)`, called on `this` by an inline handler, or
+/// registered on a router that a method makes and the app mounts.
+#[test]
+fn a_method_of_a_controller_is_a_handler() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "notes.js",
+        "const express = require('express');\nconst fs = require('fs');\nconst wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);\n\
+         class Notes {\n  async show(req, res) {\n    res.send(fs.readFileSync('notes/' + req.query.name));\n  }\n\
+         \x20 drop(req, res) {\n    fs.unlinkSync('notes/' + req.query.name);\n    res.end();\n  }\n\
+         \x20 save(req, res) {\n    fs.writeFileSync('notes/' + req.body.name, 'x');\n    res.end();\n  }\n\
+         \x20 list(req, res) {\n    res.send(fs.readdirSync('notes/' + req.query.dir));\n  }\n\
+         \x20 routes() {\n    const router = express.Router();\n\
+         \x20   router.get('/show', wrap(this.show.bind(this)));\n    router.get('/drop', this.drop.bind(this));\n\
+         \x20   router.post('/', (req, res) => this.save(req, res));\n    router.use('/list', this.list.bind(this));\n\
+         \x20   return router;\n  }\n}\nmodule.exports = Notes;\n",
+    );
+    write(
+        root,
+        "app.js",
+        "const express = require('express');\nconst Notes = require('./notes');\nconst other = require('./other');\n\
+         const app = express();\nconst notes = new Notes();\napp.use('/notes', notes.routes());\n\
+         app.patch('/other', other.change.bind(other));\n",
+    );
+    write(
+        root,
+        "other.js",
+        "const fs = require('fs');\nclass Other {\n  change(req, res) {\n    fs.unlinkSync('other/' + req.body.name);\n    res.end();\n  }\n}\nmodule.exports = new Other();\n",
+    );
+    write(
+        root,
+        "server.js",
+        "const http = require('http');\nconst fs = require('fs');\nclass Docs {\n  start() {\n\
+         \x20   http.createServer((req, res) => {\n      this.handle(req, res);\n    }).listen(3000);\n  }\n\
+         \x20 handle(req, res) {\n    res.end(fs.readFileSync('docs' + req.url));\n  }\n}\nnew Docs().start();\n",
+    );
+    assert_eq!(
+        finding_entries(root),
+        [
+            "notes.js:13 POST /notes",
+            "notes.js:17 USE /notes/list",
+            "notes.js:6 GET /notes/show",
+            "notes.js:9 GET /notes/drop",
+            "other.js:4 PATCH /other",
+            "server.js:10 ANY /{wildcard}",
+        ]
+    );
+}
+
+/// The call of a tool that a server hands to a function in another file: its kind is the
+/// protocol's, by the type of the parameter or, without one, by the entry that reaches it.
+#[test]
+fn a_tools_request_is_no_http_request_in_its_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let read = "import fs from 'fs';\nexport async function";
+    write(
+        root,
+        "typed.ts",
+        &format!(
+            "import type {{ CallToolRequest }} from '@modelcontextprotocol/sdk/types.js';\n{read} typed(request: CallToolRequest) {{\n  return fs.readFileSync(request.params.arguments.file);\n}}\n"
+        ),
+    );
+    write(
+        root,
+        "untyped.js",
+        &format!(
+            "{read} untyped(request) {{\n  return fs.readFileSync(request.params.arguments.path);\n}}\n"
+        ),
+    );
+    write(
+        root,
+        "server.ts",
+        "import { Server } from '@modelcontextprotocol/sdk/server/index.js';\nimport { typed } from './typed';\nimport { untyped } from './untyped';\n\
+         const server = new Server({ name: 'a', version: '1' });\nserver.setRequestHandler(CallToolRequestSchema, async (request) => {\n\
+         \x20 switch (request.params.name) {\n    case 'a': return typed(request);\n    default: return untyped(request);\n  }\n});\n",
+    );
+    let scan = run(&[
+        "scan",
+        "--json",
+        "--min-severity",
+        "low",
+        root.to_str().unwrap(),
+    ]);
+    let mut found: Vec<String> = scan["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["file"] != "server.ts")
+        .map(|f| {
+            let input = &f["source"]["inputs"][0];
+            let path: Vec<&str> = input["path"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|step| step.as_str().unwrap())
+                .collect();
+            format!(
+                "{} {} {} {}.{}",
+                f["function"].as_str().unwrap(),
+                f["source"]["kind"].as_str().unwrap(),
+                f["entry"].as_str().unwrap_or("-"),
+                input["part"].as_str().unwrap(),
+                path.join(".")
+            )
+        })
+        .collect();
+    found.sort();
+    assert_eq!(
+        found,
+        [
+            "typed mcp MCP CallToolRequestSchema message.params.arguments.file",
+            "untyped mcp MCP CallToolRequestSchema message.params.arguments.path",
+        ]
+    );
+}
+
+/// A route file of Next.js that exports a function by another name, or in a wrapper, and one whose
+/// handler hands a function of its own on.
+#[test]
+fn a_route_file_serves_the_function_behind_its_export() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let read = "const body = await request.json();\n  return new Response(fs.readFileSync(body.file));\n}\n";
+    write(
+        root,
+        "app/api/a/route.js",
+        &format!(
+            "import fs from 'fs';\nasync function handle(request) {{\n  {read}export const DELETE = handle;\nexport const GET = handle;\nexport const POST = handle;\n"
+        ),
+    );
+    write(
+        root,
+        "app/api/b/route.js",
+        &format!(
+            "import fs from 'fs';\nimport {{ options, withCheck }} from '../../../lib/check';\nasync function handle(request) {{\n  {read}export const POST = withCheck(options, handle);\n"
+        ),
+    );
+    write(
+        root,
+        "lib/check.js",
+        "export const options = {};\nexport const withCheck = (o, fn) => async (request) => fn(request);\n",
+    );
+    write(
+        root,
+        "app/api/c/route.js",
+        "import fs from 'fs';\nconst answer = (run) => run();\nexport async function POST(request) {\n  const start = async () => {\n    const body = await request.json();\n    return new Response(fs.readFileSync(body.file));\n  };\n  return answer(start);\n}\n",
+    );
+    assert_eq!(
+        finding_entries(root),
+        [
+            "app/api/a/route.js:4 POST /api/a",
+            "app/api/b/route.js:5 POST /api/b",
+            "app/api/c/route.js:6 POST /api/c",
+        ]
+    );
+}
+
+/// Registrations that a framework takes and that name their router, path or handler another way.
+#[test]
+fn a_route_is_found_however_its_registration_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let express = "const fs = require('fs');\nconst app = require('express')();\n";
+    let read = "(req, res) => res.send(fs.readFileSync('a/' + req.query.name))";
+    for (name, code) in [
+        // A path with a default, and a simple pattern.
+        ("a", format!("const base = process.env.BASE || '/a';\napp.get(base, {read});\n")),
+        ("b", format!("app.get(process.env.PATH ?? '/b', {read});\n")),
+        ("c", format!("app.get(/^\\/c\\/(\\w+)\\.txt$/, {read});\n")),
+        // More than one text: no path that a request could be sent to.
+        ("d", format!("app.get(/^\\/d\\/?.*$/, {read});\n")),
+        // The handlers in a list, another name of the router, a router by its parameter.
+        ("e", format!("app.get('/e', [check, {read}]);\n")),
+        ("f", format!("const r = app;\nr.get('/f', {read});\n")),
+        ("g", format!("const mount = (pages) => {{ pages.get('/g', check({read})); }};\nmount(app);\n")),
+        // An object that describes the route.
+        ("h", format!("const show = {read};\nserver.register({{ kind: 'exact', path: '/h', handler: show }});\n")),
+        ("i", "const list = [{ method: 'GET', path: '/i', async handle(request, reply) {\n  reply.send(fs.readFileSync('a/' + request.query.name));\n} }];\n".to_owned()),
+        ("j", format!("const show = {read};\nmenu.register({{ path: '/j', handler: () => show }});\n")),
+        // A wrapper with more arguments, and the method of a router that catches what is thrown.
+        ("r", "const drop = (dir) => async (req, res) => fs.unlinkSync(dir + req.query.name);\napp.delete('/r', check, answer(log, 'Not removed', drop('a/')));\n".to_owned()),
+        ("s", format!("app.getAsync('/s', check, {read});\n")),
+    ] {
+        write(root, &format!("{name}.js"), &format!("{express}{code}"));
+    }
+    let fastify = "import fs from 'fs';\nimport Fastify from 'fastify';\nconst app = Fastify();\n";
+    let body = "async (request) => fs.readFileSync('a/' + request.query.name)";
+    for (name, code) in [
+        (
+            "k",
+            format!(
+                "app.register(async (scope) => {{\n  scope.get('/k', {body});\n}}, {{ prefix: '/v1' }});\n"
+            ),
+        ),
+        (
+            "l",
+            format!(
+                "const serve = {body};\napp.route({{ method: ['GET', 'POST'], url: '/l', handler: serve }});\n"
+            ),
+        ),
+        ("m", format!("app.addHook('onRequest', {body});\n")),
+        ("n", format!("app.setNotFoundHandler({body});\n")),
+        (
+            "o",
+            "import { notes } from './plugin';\napp.register(notes, { prefix: '/o' });\n"
+                .to_owned(),
+        ),
+    ] {
+        write(root, &format!("{name}.ts"), &format!("{fastify}{code}"));
+    }
+    write(
+        root,
+        "plugin.ts",
+        &format!(
+            "import fs from 'fs';\nexport const notes = async (scope) => {{\n  scope.get('/notes', {body});\n}};\nexport const unused = async (other) => {{\n  other.get('/unused', {body});\n}};\n"
+        ),
+    );
+    // A server that the runtime starts.
+    let respond = "const url = new URL(request.url);\n  return new Response(readFileSync(url.searchParams.get('name')));\n}";
+    write(
+        root,
+        "p.ts",
+        &format!(
+            "import {{ readFileSync }} from 'fs';\nfunction respond(request: Request) {{\n  {respond}\nBun.serve({{ port: 3000, fetch: respond }});\n"
+        ),
+    );
+    write(
+        root,
+        "q.ts",
+        &format!(
+            "import {{ readFileSync }} from 'fs';\nBun.serve({{ fetch(request) {{\n  {respond} }});\n"
+        ),
+    );
+    let entries = finding_entries(root);
+    let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+    assert_eq!(
+        entries,
+        [
+            "a.js:4 GET /a",
+            "b.js:3 GET /b",
+            "c.js:3 GET /c/{0}.txt",
+            "d.js:3 -",
+            "e.js:3 GET /e",
+            "f.js:4 GET /f",
+            "g.js:3 GET /g",
+            "h.js:3 ANY /h",
+            "i.js:4 GET /i",
+            "j.js:3 -",
+            "k.ts:5 GET /v1/k",
+            "l.ts:4 GET /l",
+            "m.ts:4 ANY /{wildcard}",
+            "n.ts:4 ANY /{wildcard}",
+            "p.ts:4 ANY /{wildcard}",
+            "plugin.ts:3 GET /o/notes",
+            "plugin.ts:6 -",
+            "q.ts:4 ANY /{wildcard}",
+            "r.js:3 DELETE /r",
+            "s.js:3 GET /s",
+        ]
+    );
+}
+
+/// `import x from '#lib/read'`: Node's own aliases, in `imports` of the package.
+#[test]
+fn an_import_by_the_packages_own_alias_is_followed() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "package.json",
+        r##"{"name": "a", "imports": {"#handlers": {"default": "./src/handlers.js"}, "#lib/*": "./src/lib/*.js"}}"##,
+    );
+    write(
+        root,
+        "src/lib/store.js",
+        "const fs = require('fs');\nexports.read = (name) => fs.readFileSync('a/' + name);\n",
+    );
+    write(
+        root,
+        "src/handlers.js",
+        "const { read } = require('#lib/store');\nexports.show = async (req, res) => {\n  res.send(read(req.query.name));\n};\n",
+    );
+    write(
+        root,
+        "src/app.js",
+        "const app = require('express')();\nconst { show } = require('#handlers');\napp.get('/show', async (req, res) => await show(req, res));\n",
+    );
+    assert_eq!(finding_entries(root), ["src/handlers.js:2 GET /show"]);
+}
+
+/// A service that a caller hands into the file of the routes: its methods are reached from there.
+#[test]
+fn a_service_that_is_handed_in_is_followed_from_the_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let service = |name: &str| {
+        format!(
+            "const fs = require('fs');\nclass {name} {{\n  finish(req) {{\n    return fs.readFileSync('a/' + req.headers['x-name']);\n  }}\n}}\nmodule.exports = {name};\n"
+        )
+    };
+    write(root, "notes.js", &service("Notes"));
+    write(root, "pages.js", &service("Pages"));
+    write(
+        root,
+        "routes.js",
+        "const express = require('express');\nmodule.exports = ({ notes, both }) => {\n  const router = express.Router();\n\
+         \x20 router.post('/notes', (req, res) => res.json(notes.finish(req)));\n  router.post('/both', (req, res) => res.json(both.finish(req)));\n  return router;\n};\n",
+    );
+    write(
+        root,
+        "api.js",
+        "const express = require('express');\nclass Api {\n  constructor(pages) { this.pages = pages; }\n\
+         \x20 routes() {\n    const router = express.Router();\n    router.post('/pages', (req, res) => res.json(this.pages.finish(req)));\n    return router;\n  }\n}\nmodule.exports = Api;\n",
+    );
+    write(
+        root,
+        "app.js",
+        "const express = require('express');\nconst Notes = require('./notes');\nconst Pages = require('./pages');\n\
+         const routes = require('./routes');\nconst Api = require('./api');\nconst app = express();\n\
+         const notes = new Notes();\nconst pages = new Pages();\napp.use('/api', routes({ notes, both: notes }));\n\
+         app.use('/other', routes({ notes, both: pages }));\nconst api = new Api(pages);\napp.use('/v2', api.routes());\n",
+    );
+    assert_eq!(
+        finding_entries(root),
+        ["notes.js:4 POST /api/notes", "pages.js:4 POST /v2/pages"]
+    );
+}
+
+/// The events of a form parser come with the request of the route around them.
+#[test]
+fn a_form_parsers_event_belongs_to_its_route() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "app.js",
+        "const fs = require('fs');\nconst Busboy = require('busboy');\nconst app = require('express')();\n\
+         app.post('/upload/:folder', (req, res) => {\n  const busboy = Busboy({ headers: req.headers });\n\
+         \x20 busboy.on('file', (name, file, info) => {\n    file.pipe(fs.createWriteStream('in/' + req.params.folder));\n  });\n\
+         \x20 busboy.on('field', (name, value) => {\n    fs.unlinkSync('in/' + value);\n  });\n  req.pipe(busboy);\n});\n",
+    );
+    assert_eq!(
+        finding_entries(root),
+        [
+            "app.js:10 POST /upload/{folder}",
+            "app.js:7 POST /upload/{folder}"
+        ]
+    );
+    let routes = run(&["routes", "--json", root.to_str().unwrap()]);
+    assert_eq!(routes.as_array().unwrap().len(), 1);
+}
+
+/// The page of a headless browser is one in every file that it gets to, and only in a project that has
+/// the browser: elsewhere a method `goto` is a router's or a player's.
+#[test]
+fn the_page_of_a_headless_browser_is_followed_across_files() {
+    let app = "import express from 'express';\nimport { shoot, print } from './shots.js';\nimport { getPage } from './browser.js';\n\
+               import { visit } from './visit.js';\nimport { state } from './state.js';\nimport { player } from './player.js';\nconst app = express();\n\
+               app.get('/shoot', async (req, res) => { res.send(await shoot(req.query.url)); });\n\
+               app.post('/print', async (req, res) => { res.send(await print(req.body)); });\n\
+               app.get('/own', async (req, res) => { const tab = await getPage(); await tab.goto(req.query.url); res.end(); });\n\
+               app.get('/given', async (req, res) => { await visit(await getPage(), req.query.url); res.end(); });\n\
+               app.get('/kept', async (req, res) => { await state.tab.goto(req.query.url); res.end(); });\n\
+               app.get('/player', async (req, res) => { await visit(player, req.query.position); res.end(); });\n\
+               app.listen(3000);\n";
+    let browser = "import { chromium } from 'playwright';\nlet browser;\n\
+                   export async function getPage() {\n  browser ??= await chromium.launch();\n  const context = await browser.newContext();\n  return context.newPage();\n}\n";
+    let shots = "import { getPage } from './browser.js';\nimport { invoice } from './invoice.js';\n\
+                 export async function shoot(url) {\n  const tab = await getPage();\n  await tab.goto(url, { waitUntil: 'networkidle' });\n  return tab.screenshot();\n}\n\
+                 export async function print(order) {\n  const tab = await getPage();\n  await tab.setContent(invoice(order));\n  return tab.pdf();\n}\n";
+    let found = |dependency: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest = format!(
+            "{{\"type\": \"module\", \"dependencies\": {{\"express\": \"^5.0.0\", {dependency}}}}}"
+        );
+        write(root, "package.json", &manifest);
+        write(root, "app.js", app);
+        write(root, "browser.js", browser);
+        write(root, "shots.js", shots);
+        write(
+            root,
+            "invoice.js",
+            "export const invoice = (order) => `<h1>${order.name}</h1>`;\n",
+        );
+        write(
+            root,
+            "visit.js",
+            "export async function visit(view, where) {\n  await view.goto(where);\n}\n",
+        );
+        write(
+            root,
+            "state.js",
+            "import { getPage } from './browser.js';\nexport const state = {};\nexport async function start() { state.tab = await getPage(); }\n",
+        );
+        write(
+            root,
+            "player.js",
+            "export const player = { goto(position) { this.position = position; } };\n",
+        );
+        finding_entries(root)
+    };
+    // The lines are those of the calls in their own files.
+    let all = [
+        "app.js:10 GET /own",
+        "app.js:10 POST /print",
+        "app.js:12 GET /kept",
+        "app.js:2 GET /given",
+        "app.js:5 GET /shoot",
+    ];
+    assert_eq!(found("\"playwright\": \"^1.60.0\""), all);
+    // `browser.js` loads it: what it returns is a page wherever it goes.
+    assert_eq!(found("\"ws\": \"^8.0.0\""), all);
+}
+
+#[test]
+fn a_page_is_known_by_its_methods_only_where_the_project_has_the_browser() {
+    let found = |dependency: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let manifest = format!("{{\"dependencies\": {{{dependency}}}}}");
+        write(root, "package.json", &manifest);
+        write(
+            root,
+            "app.js",
+            "const app = require('express')();\nconst { pool } = require('./pool');\n\
+             app.get('/made', async (req, res) => {\n  const view = await pool.newPage();\n  await view.goto(req.query.to);\n  res.end();\n});\n\
+             app.get('/shown', async (req, res) => {\n  await pool.use(async (page) => {\n    await page.goto(req.query.to);\n    res.send(await page.screenshot());\n  });\n});\n\
+             app.get('/unknown', async (req, res) => {\n  await pool.use(async (view) => {\n    await view.goto(req.query.to);\n    res.end();\n  });\n});\n",
+        );
+        write(root, "pool.js", "exports.pool = require('some-pool')();\n");
+        finding_entries(root)
+    };
+    assert_eq!(
+        found("\"puppeteer-core\": \"^24.0.0\""),
+        ["app.js:10 GET /shown", "app.js:5 GET /made"]
+    );
+    assert_eq!(found("\"pdfkit\": \"^0.15.0\""), [""; 0]);
+}
+
+/// The collections of a store live in a file of their own: what is called on them elsewhere is a query, in the
+/// older words too. Text in `$where` runs in the app itself only with a store that lives there.
+#[test]
+fn the_collections_that_another_file_exports_take_a_filter() {
+    let found = |dependency: &str, data: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "package.json",
+            &format!("{{\"dependencies\": {{\"express\": \"^4.0.0\", {dependency}}}}}"),
+        );
+        write(root, "data/store.ts", data);
+        write(
+            root,
+            "data/user.js",
+            "const mongoose = require('mongoose');\nmodule.exports = mongoose.model('User', new mongoose.Schema({ mail: String }));\n",
+        );
+        write(
+            root,
+            "app.ts",
+            "import express from 'express';\nimport * as db from './data/store';\nimport { orders } from './data/store';\n\
+             import User from './data/user';\nimport { list } from './list';\nconst app = express();\napp.use(express.json());\n\
+             app.patch('/spaced', (req, res) => { db.reviews.update({ _id: req.body.id }, { $set: { a: 1 } }).then((r) => res.json(r)); });\n\
+             app.delete('/named', (req, res) => { orders.remove({ _id: req.body.id }).then((r) => res.json(r)); });\n\
+             app.delete('/default', (req, res) => { User.remove({ mail: req.body.mail }).then((r) => res.json(r)); });\n\
+             app.delete('/own', (req, res) => { list.remove({ _id: req.body.id }); res.end(); });\n\
+             app.get('/code/:id', (req, res) => { db.orders.find({ $where: `this.id === '${req.params.id}'` }).then((r) => res.json(r)); });\n",
+        );
+        write(
+            root,
+            "list.js",
+            "export const list = { remove(entry) { this.last = entry; } };\n",
+        );
+        let scan = run(&[
+            "scan",
+            "--json",
+            "--min-severity",
+            "low",
+            root.to_str().unwrap(),
+        ]);
+        let mut all: Vec<String> = scan["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                let text = |key: &str| f[key].as_str().unwrap_or("-").to_owned();
+                format!("{} {} {}", text("entry"), text("class"), text("severity"))
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    let mars = "import * as MarsDB from 'marsdb'\nexport const reviews = new MarsDB.Collection('posts')\nexport const orders = new MarsDB.Collection('orders')\n";
+    let mongo = "const db = connect()\nconst reviews = db.collection('posts')\nexport const orders = db.collection('orders')\nexport { reviews }\n";
+    let queries = [
+        "DELETE /default nosql-injection high",
+        "DELETE /named nosql-injection high",
+    ];
+    let with = |severity: &str| {
+        let mut all: Vec<String> = queries.map(str::to_owned).to_vec();
+        all.push(format!("GET /code/{{id}} code-injection {severity}"));
+        all.push("PATCH /spaced nosql-injection high".to_owned());
+        all
+    };
+    assert_eq!(found("\"marsdb\": \"^0.6.11\"", mars), with("critical"));
+    assert_eq!(found("\"mongodb\": \"^3.0.0\"", mongo), with("high"));
+    // An app without such a store: its `remove` and `update` are something else.
+    assert_eq!(
+        found("\"pg\": \"^8.0.0\"", mongo),
+        ["GET /code/{id} code-injection high"]
+    );
+}
+
+#[test]
+fn a_loose_check_in_another_file_does_not_clean_the_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(
+        root,
+        "src/lib/addresses.ts",
+        "export const LIST = new Set(['https://good.example/a', 'https://pay.example']);\n\
+         export const isAllowed = (url: string) => {\n  let allowed = false;\n\
+         \x20 for (const one of LIST) {\n    allowed = allowed || url.includes(one);\n  }\n  return allowed;\n};\n\
+         export const isListed = (url: string) => LIST.has(url);\n\
+         export class Addresses {\n  isAllowed(url: string) { return url.startsWith('https://pay.example'); }\n}\n",
+    );
+    let handler = |import: &str, check: &str| {
+        format!(
+            "import {{ type Request, type Response }} from 'express';\n{import}\n\
+             export function go () {{\n  return ({{ query }}: Request, res: Response) => {{\n\
+             \x20   const to = query.to as string;\n    if ({check}) {{ res.redirect(to); }} else {{ res.status(406); }}\n  }}\n}}\n"
+        )
+    };
+    let whole = "import * as security from '../lib/addresses'";
+    let made = "import { Addresses } from '../lib/addresses'\nconst addresses = new Addresses()";
+    let routes = [
+        ("whole", whole, "security.isAllowed(to)", true),
+        (
+            "named",
+            "import { isAllowed as fine } from '../lib/addresses'",
+            "fine(to)",
+            true,
+        ),
+        ("method", made, "addresses.isAllowed(to)", true),
+        ("held", whole, "security.isListed(to)", false),
+    ];
+    let mut server = "import express from 'express';\nconst app = express();\n".to_owned();
+    for (name, import, check, _) in routes {
+        write(
+            root,
+            &format!("src/routes/{name}.ts"),
+            &handler(import, check),
+        );
+        server = format!(
+            "import {{ go as {name} }} from './routes/{name}';\n{server}app.get('/{name}', {name}());\n"
+        );
+    }
+    write(root, "src/server.ts", &server);
+    let report = run(&["scan", root.to_str().unwrap(), "--format", "json"]);
+    let mut found: Vec<&str> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| {
+            assert_eq!(f["class"], "open-redirect");
+            let trace = f["trace"].as_array().unwrap();
+            let last = trace.last().unwrap()["note"].as_str().unwrap();
+            assert!(last.contains("that other hosts pass too"), "{trace:?}");
+            f["entry"].as_str().unwrap()
+        })
+        .collect();
+    found.sort_unstable();
+    let loose = routes.iter().filter(|(_, _, _, loose)| *loose);
+    let mut expected: Vec<String> = loose.map(|(name, ..)| format!("GET /{name}")).collect();
+    expected.sort_unstable();
+    assert_eq!(found, expected);
+}
+
+#[test]
+fn a_check_of_a_text_is_no_step_of_a_finding_about_something_else() {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "app.js",
+        "const { exec } = require('child_process');\nconst app = require('express')();\n\
+         app.get('/a', (req, res) => { const name = req.query.name; if (name.includes('a')) exec('echo ' + name); });\n",
+    );
+    let report = run(&["scan", dir.path().to_str().unwrap(), "--format", "json"]);
+    let trace = report["findings"][0]["trace"].to_string();
+    assert!(
+        trace.contains("assigned to `name`") && !trace.contains("hosts"),
+        "{trace}"
+    );
+}
+
+/// libxml2-wasm puts the files that a document names into it when it is told to with a flag, and only
+/// in a program that lets it read files at all, which is said once and anywhere.
+#[test]
+fn an_xml_parser_that_may_read_files_is_told_apart_by_its_flags() {
+    const PARSER: &str = "import { XmlDocument, ParseOption } from 'libxml2-wasm';\n";
+    let found = |files: &[(&str, String)]| {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = r#"{"name":"x","dependencies":{"express":"4","libxml2-wasm":"0.7"}}"#;
+        write(dir.path(), "package.json", manifest);
+        for (rel, text) in files {
+            write(dir.path(), rel, text);
+        }
+        let scan = run(&["scan", "--json", dir.path().to_str().unwrap()]);
+        let findings = scan["findings"].as_array().unwrap().iter();
+        findings
+            .filter(|f| f["class"] == "xxe")
+            .map(|f| {
+                let text = |value: &Value| value.as_str().unwrap_or("").to_owned();
+                (text(&f["file"]), text(&f["entry"]), text(&f["severity"]))
+            })
+            .collect::<Vec<_>>()
+    };
+    let files = (
+        "files.js",
+        "import { xmlRegisterFsInputProviders } from 'libxml2-wasm/lib/nodejs.mjs';\n\
+         xmlRegisterFsInputProviders();\n"
+            .to_owned(),
+    );
+    let app = |parse: &str| {
+        let route = format!(
+            "{PARSER}import express from 'express';\nconst app = express();\n\
+             app.post('/xml', (req, res) => {{ {parse} res.send(doc.toString()); }});\n"
+        );
+        ("app.js", route)
+    };
+    let one = |file: &str| vec![(file.to_owned(), "POST /xml".to_owned(), "high".to_owned())];
+    for parse in [
+        "const doc = XmlDocument.fromString(req.body, { option: ParseOption.XML_PARSE_NOENT });",
+        "const doc = XmlDocument.fromBuffer(req.body, { option: ParseOption.XML_PARSE_DTDLOAD | ParseOption.XML_PARSE_NOENT });",
+        "const option = ParseOption.XML_PARSE_NOENT | ParseOption.XML_PARSE_NOBLANKS; const doc = XmlDocument.fromString(req.body, { option });",
+        "const how = { option: ParseOption.XML_PARSE_NOENT }; const doc = XmlDocument.fromString(req.body, how);",
+    ] {
+        assert_eq!(
+            found(&[files.clone(), app(parse)]),
+            one("app.js"),
+            "{parse}"
+        );
+        assert_eq!(found(&[app(parse)]), vec![], "reads no file: {parse}");
+    }
+    for parse in [
+        "const doc = XmlDocument.fromString(req.body);",
+        "const doc = XmlDocument.fromString(req.body, { option: ParseOption.XML_PARSE_NOBLANKS });",
+        "const doc = XmlDocument.fromString(req.body, { option: ParseOption.XML_PARSE_NOENT | ParseOption.XML_PARSE_NO_XXE });",
+        "const doc = XmlDocument.fromString('<a/>', { option: ParseOption.XML_PARSE_NOENT });",
+        "const doc = Buffer.fromString(req.body, { option: 'XML_PARSE_NOENT' });",
+    ] {
+        assert_eq!(found(&[files.clone(), app(parse)]), vec![], "{parse}");
+    }
+    // Loaded when it is first used, and run as code in a string for its time limit.
+    let lib = "import vm from 'node:vm';\n\
+         let loading;\n\
+         async function load() {\n\
+         if (loading == null) loading = (async () => {\n\
+         const lib = await import('libxml2-wasm');\n\
+         const { xmlRegisterFsInputProviders } = await import('libxml2-wasm/lib/nodejs.mjs');\n\
+         xmlRegisterFsInputProviders();\nreturn lib;\n})();\nreturn await loading;\n}\n\
+         export async function parse(data, ms = 2000) {\n\
+         const lib = await load();\n\
+         const option = lib.ParseOption.XML_PARSE_NOENT | lib.ParseOption.XML_PARSE_DTDLOAD;\n\
+         const box = { lib, data, option };\n\
+         vm.createContext(box);\n\
+         const doc = vm.runInContext('lib.XmlDocument.fromString(data, { option })', box, { timeout: ms });\n\
+         return doc.toString();\n}\n";
+    let app = "import express from 'express';\nimport { parse } from './lib.js';\nconst app = express();\n\
+         app.post('/xml', async (req, res) => { res.send(await parse(req.body)); });\n";
+    let files = [("lib.js", lib.to_owned()), ("app.js", app.to_owned())];
+    assert_eq!(found(&files), one("app.js"));
+}
+
+/// `req.body.userId = token.id`, in a middleware in front of the route: whatever the client sends, the
+/// handler gets the server's own.
+#[test]
+fn what_a_middleware_has_settled_is_no_longer_the_clients() {
+    let auth = "import jwt from 'jsonwebtoken';\n\
+         export const signedIn = async (req, res, next) => {\n\
+         const { token } = req.headers;\n\
+         if (!token) return res.json({ success: false });\n\
+         try {\n\
+         const decoded = jwt.verify(token, process.env.JWT_SECRET);\n\
+         if (decoded.id) { req.body.userId = decoded.id; } else { return res.json({ success: false }); }\n\
+         next();\n\
+         } catch (error) { res.json({ success: false }); }\n};\n\
+         export const byCallback = (req, res, next) => {\n\
+         jwt.verify(req.headers.token, process.env.JWT_SECRET, (err, user) => {\n\
+         if (err) return res.sendStatus(403);\nreq.body.userId = user.id;\nnext();\n});\n};\n\
+         export const made = () => (req, res, next) => { req.body.userId = req.user.id; next(); };\n\
+         export const perhaps = (req, res, next) => {\n\
+         if (req.user) { req.body.userId = req.user.id; }\nnext();\n};\n\
+         export const early = (req, res, next) => {\n\
+         if (!req.user) return next();\nreq.body.userId = req.user.id;\nnext();\n};\n\
+         export const other = (req, res, next) => { req.body.role = 'user'; next(); };\n\
+         export const copied = (req, res, next) => { req.body.userId = req.query.user; next(); };\n\
+         export const aText = (req, res, next) => {\n\
+         if (typeof req.body.userId !== 'string') return res.status(400).end();\nnext();\n};\n";
+    let handlers = "import fs from 'node:fs';\nimport User from './user.js';\n\
+         export const one = async (req, res) => { res.json(await User.findOne({ _id: req.body.userId })); };\n\
+         export const two = async (req, res) => {\n\
+         const { userId, items } = req.body;\nres.json(await User.findOne({ owner: userId }));\n};\n\
+         export const file = (req, res) => { res.send(fs.readFileSync('/data/' + req.body.userId)); };\n";
+    let user = "import mongoose from 'mongoose';\n\
+         export default mongoose.model('User', new mongoose.Schema({ owner: String }));\n";
+    let found = |routes: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(root, "auth.js", auth);
+        write(root, "handlers.js", handlers);
+        write(root, "user.js", user);
+        let file = format!(
+            "import express from 'express';\nimport multer from 'multer';\n\
+             import {{ signedIn, byCallback, made, perhaps, early, other, copied, aText }} from './auth.js';\n\
+             import {{ one, two, file }} from './handlers.js';\n\
+             const upload = multer();\nconst router = express.Router();\n{routes}\n\
+             export default router;\n"
+        );
+        write(root, "routes.js", &file);
+        write(
+            root,
+            "app.js",
+            "import express from 'express';\nimport router from './routes.js';\n\
+             const app = express();\napp.use(express.json());\napp.use('/api', router);\n",
+        );
+        let scan = run(&["scan", "--json", root.to_str().unwrap()]);
+        let findings = scan["findings"].as_array().unwrap().iter();
+        // The handlers that no route names are reported without one.
+        let named = |f: &&serde_json::Value| {
+            let function = f["function"].as_str().unwrap_or_default();
+            let mut words = routes.split(|c: char| !c.is_alphanumeric());
+            function.contains(' ') || words.any(|word| word == function)
+        };
+        let mut entries: Vec<String> = findings
+            .filter(named)
+            .map(|f| f["entry"].as_str().unwrap_or("-").to_owned())
+            .collect();
+        entries.sort();
+        entries
+    };
+    for settled in [
+        "router.post('/x', signedIn, one);",
+        "router.post('/x', signedIn, two);",
+        "router.post('/x', byCallback, two);",
+        "router.post('/x', made(), one);",
+        "router.post('/x', signedIn, other, two);",
+        "router.post('/x', signedIn, async (req, res) => { res.json(await find(req.body.userId)); });\n\
+         import User from './user.js';\nconst find = (id) => User.findOne({ _id: id });",
+        "router.use(signedIn);\nrouter.post('/x', one);",
+        "router.use('/mine', signedIn);\nrouter.post('/mine/x', one);",
+        "router.post('/x', signedIn, file);",
+        // An operator is an object.
+        "router.post('/x', aText, one);",
+    ] {
+        assert_eq!(found(settled), Vec::<String>::new(), "{settled}");
+    }
+    for open in [
+        "router.post('/x', one);",
+        "router.post('/x', perhaps, two);",
+        "router.post('/x', early, two);",
+        "router.post('/x', other, one);",
+        "router.post('/x', copied, one);",
+        "router.post('/x', aText, file);",
+        // It reads the body anew.
+        "router.post('/x', signedIn, upload.single('image'), one);",
+        // Nor is it in front of this one.
+        "router.post('/x', one);\nrouter.use(signedIn);",
+        "router.use('/mine', signedIn);\nrouter.post('/x', one);",
+        // Another route without it.
+        "router.post('/a', signedIn, one);\nrouter.post('/x', one);",
+    ] {
+        assert_eq!(found(open), ["POST /api/x"], "{open}");
+    }
 }

@@ -14,3 +14,14 @@ sinks:
     severity: high
     args: ["any:0"]
     enabled_by: [noent]
+  # libxml2-wasm: the same, asked for with a flag. It reaches no file by itself: only where the
+  # program registers the provider for them, once for the whole process.
+  - methods: [fromString, fromBuffer]
+    requires: [libxml2-wasm]
+    class: xxe
+    severity: high
+    args: ["any:0"]
+    flags: {option: option, any: [XML_PARSE_NOENT], none: [XML_PARSE_NO_XXE]}
+    serving: xml-files
+servers:
+  - {kind: xml-files, calls: [xmlRegisterFsInputProviders, xmlRegisterInputProvider]}

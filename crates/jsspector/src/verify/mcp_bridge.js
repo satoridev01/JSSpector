@@ -23,6 +23,10 @@ const STARTUP_MS = spec.startupMs || 20000;
 const REQUEST_MS = spec.requestMs || 30000;
 const MAX_MESSAGE_CHARS = 1024 * 1024;
 const MAX_REQUEST_CHARS = 1024 * 1024;
+// What is kept of a server's words: the reason that it ended may stand at the start, before a long
+// stack, or at the end.
+const KEPT_START = 4000;
+const KEPT_END = 12000;
 const CANDIDATES = Array.isArray(spec.candidates) ? spec.candidates : [];
 const PROTOCOL = '2025-03-26';
 
@@ -37,6 +41,11 @@ let nextId = 1;
 let settle; // resolves `settled` once the first launch has an answer, good or bad
 const settled = new Promise((resolve) => { settle = resolve; });
 let readyAgain = Promise.resolve(); // pending while a crashed server is being restarted
+
+function kept(text) {
+  if (text.length <= KEPT_START + KEPT_END) { return text; }
+  return text.slice(0, KEPT_START) + '\n…\n' + text.slice(-KEPT_END);
+}
 
 function log(text) {
   try { process.stderr.write('[mcp-bridge] ' + text + '\n'); } catch (e) { /* nothing to tell */ }
@@ -53,12 +62,12 @@ function launch(command) {
   const child = spawn(file, args, { cwd: spec.cwd || process.cwd(), env, stdio: ['pipe', 'pipe', 'pipe'] });
   info.child = child;
   child.stderr.setEncoding('utf8');
-  child.stderr.on('data', (chunk) => { info.stderr = (info.stderr + chunk).slice(-4000); });
+  child.stderr.on('data', (chunk) => { info.stderr = kept(info.stderr + chunk); });
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
     info.buffer += chunk;
     if (info.buffer.length > MAX_MESSAGE_CHARS) {
-      info.stderr = (info.stderr + '\nstdout message exceeded verifier limit').slice(-4000);
+      info.stderr = kept(info.stderr + '\nstdout message exceeded verifier limit');
       info.buffer = '';
       stop(info);
       return;
@@ -69,7 +78,8 @@ function launch(command) {
       info.buffer = info.buffer.slice(at + 1);
       if (!line) { continue; }
       let message;
-      try { message = JSON.parse(line); } catch (e) { continue; } // a log line on stdout
+      // A log line on stdout: many a program says there why it ends.
+      try { message = JSON.parse(line); } catch (e) { info.stderr = kept(info.stderr + line + '\n'); continue; }
       onMessage(info, message);
     }
   });
@@ -154,9 +164,9 @@ async function trial(command) {
       ? 'exited (' + (info.exited && (info.exited.code === null ? info.exited.signal : info.exited.code)) + ') before answering initialize'
       : 'did not answer initialize within ' + STARTUP_MS + ' ms';
   }
-  // A crashing server's last words are on stderr a moment after its exit; the tail is enough.
+  // A crashing server's last words are on stderr a moment after its exit.
   await new Promise((resolve) => setTimeout(resolve, 50));
-  trials.push({ command, outcome, stderr: info.stderr.slice(-600) });
+  trials.push({ command, outcome, stderr: info.stderr });
   stop(info);
   return { info: null, outcome };
 }

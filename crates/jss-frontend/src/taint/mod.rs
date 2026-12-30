@@ -12,12 +12,21 @@
 
 mod detection_recipes;
 mod guards;
+mod inputs;
+mod loose_checks;
 pub mod models;
+mod request_types;
 mod walker_calls;
+mod walker_components;
 mod walker_expressions;
 mod walker_functions;
+mod walker_listed;
+mod walker_objects;
 mod walker_routes;
+mod walker_scripts;
 mod walker_statements;
+mod walker_tokens;
+mod walker_walks;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,7 +43,13 @@ use oxc_ast::ast::{
 };
 use oxc_span::{GetSpan, Span};
 
+use inputs::{Inputs, Part, Step};
 use models::{ArgRule, Model, has};
+pub use walker_components::Landed;
+use walker_objects::Held;
+pub use walker_objects::OnObject;
+pub(crate) use walker_objects::is_library;
+pub use walker_tokens::{TokenCall, TokenKey};
 
 fn m() -> &'static Model {
     models::model()
@@ -83,6 +98,8 @@ pub struct Origin {
     /// merged with others (on top of `escaped`, which holds for the whole value). Each entry of
     /// `also` keeps its own the same way.
     pub primary_escaped: ClassMask,
+    /// The inputs of the request that it is, as far as the names on its way tell.
+    pub inputs: Inputs,
 }
 
 /// The source kind of a value a request stored and a later request reads back.
@@ -161,9 +178,13 @@ impl Origin {
 
     /// Remembers `other`'s parameters as carried by this value too.
     fn absorb(&mut self, other: &Origin) {
+        self.inputs = self.inputs.and(&other.inputs);
         let own = self.param.map(|p| (p, self.span.start));
-        // What the own parameter was escaped for so far, before the merge's value-level `and`.
+        // What each parameter was escaped for so far, before the merge's value-level `and`.
         self.primary_escaped |= self.escaped;
+        for entry in &mut self.also {
+            entry.3 |= self.escaped;
+        }
         for (param, at, prefix, escaped) in other.contributors() {
             if own == Some((param, at)) {
                 // The same parameter on two paths: escaped only where both escaped it.
@@ -189,13 +210,20 @@ impl Origin {
 /// Whether a sink of `class` reached through `api` takes a URL whose start matters: SSRF, or
 /// a sink with a `url:N` argument rule (`location.href =`, `window.open`).
 fn url_rule(class: VulnClass, api: &str) -> bool {
-    class == VulnClass::Ssrf || {
-        let last = api.trim_end_matches(" =").rsplit('.').next().unwrap_or("");
-        m().method_sink(last)
-            .or_else(|| m().global_sink(last))
-            .or_else(|| m().assign_sink(api.trim_end_matches(" =")))
-            .is_some_and(|s| s.args.iter().any(|r| matches!(r, ArgRule::UrlPrefix(_))))
+    let of_url = |sink: &models::Sink| {
+        let mut rules = sink.args.iter();
+        rules.any(|rule| matches!(rule, ArgRule::UrlPrefix(_)))
+    };
+    let last = api.trim_end_matches(" =").rsplit('.').next().unwrap_or("");
+    if class == VulnClass::Ssrf {
+        // `page.setContent(html)`: an address anywhere in the markup is asked for.
+        let mut sinks = m().object_sinks(last).iter();
+        return !sinks.any(|(_, sink)| sink.class == class && !of_url(sink));
     }
+    m().method_sink(last)
+        .or_else(|| m().global_sink(last))
+        .or_else(|| m().assign_sink(api.trim_end_matches(" =")))
+        .is_some_and(of_url)
 }
 
 /// The bit of `class` in [`Origin::escaped`].
@@ -215,6 +243,11 @@ const fn class_bit(class: VulnClass) -> ClassMask {
 /// Prefix of the constants that hold a regular expression's capture mask (see
 /// [`Walker::regex_mask`]): no path or name lookup ever builds such a key.
 const REGEX_CONSTANT: &str = "\u{1}regex:";
+
+/// The kind of a route on a plugin's own parameter, which is one where the plugin is registered.
+pub const PLUGIN_ROUTE: &str = "plugin-route";
+/// The kind of a route that an object describes, for the case that nobody is seen to register it.
+pub const OBJECT_ROUTE: &str = "route-object";
 
 /// The `param` of a return summary whose value is client data, whatever the arguments.
 const RETURNS_SOURCE: usize = usize::MAX;
@@ -243,6 +276,12 @@ pub const SCALARS: &str = "<scalar>";
 /// (`const identity = (v) => typeof v === 'string' && /^[\w.-]+$/.test(v)`), used as a guard
 /// by its callers (`if (!identity(id)) throw`).
 pub const PREDICATE: &str = "<predicate>";
+/// [`Summary::api`] of a function every value of which the server listed: a literal, an entry
+/// of a constant table, or a value it held against a list (`ALLOWED.includes(ext) ? ext : ''`).
+pub const LISTED: &str = "<listed>";
+/// [`Summary::api`] of a function that says yes to addresses of other hosts too
+/// (`LIST.some((one) => url.includes(one))`): what its name promises does not hold.
+pub const LOOSE: &str = "<loose-check>";
 
 /// The `api` of a summary that says "the function returns an instance of this class"
 /// ([`Summary::instance_of`]), whole or as one field of a returned object (`out_field`):
@@ -259,6 +298,10 @@ pub type ClassRef = (String, String);
 /// An export that is a member of a class declared in another file (`module.exports = {
 /// getRegistry: Registry.getInstance }` with `Registry` imported): `<at>:file#Registry.getInstance`.
 pub const ELSEWHERE: &str = jss_core::ir::ELSEWHERE;
+
+/// The sink name of `cors()` in a development server's hook. Its finding is about reading
+/// without credentials, so reports and the verifier tell it apart from the rest of its class.
+pub const DEVELOPMENT_SERVER_CORS: &str = "cors() of a development server";
 
 /// The request-kind marker for a context object whose request data is under `.req`.
 const CONTEXT: &str = "context";
@@ -282,6 +325,7 @@ impl Origin {
             dash_free: false,
             response: false,
             primary_escaped: 0,
+            inputs: Inputs::default(),
         }
     }
 
@@ -289,6 +333,32 @@ impl Origin {
         if self.steps.len() < MAX_STEPS {
             self.steps.push((offset, note));
         }
+        self
+    }
+
+    fn with_inputs(mut self, inputs: Inputs) -> Self {
+        self.inputs = inputs;
+        self
+    }
+
+    /// What `step` reads of the value. The members of an answer are its server's, no input of the
+    /// request that chose the server.
+    fn below(mut self, step: &Step) -> Self {
+        if !self.response {
+            self.inputs = self.inputs.below(step);
+        }
+        self
+    }
+
+    /// A text made of the value.
+    fn into_text(mut self) -> Self {
+        self.inputs = self.inputs.text();
+        self
+    }
+
+    /// The value inside an object or a list that the code makes.
+    fn boxed(mut self) -> Self {
+        self.inputs = self.inputs.boxed();
         self
     }
 }
@@ -346,6 +416,8 @@ pub type StoredFields = BTreeMap<String, StoredWrite>;
 /// Result of scanning one program.
 #[derive(Debug, Default)]
 pub struct ScanResult {
+    /// Values of the page's address that the classes of this file hold for their templates.
+    pub landed: Vec<Landed>,
     /// The fields this file stores from request data.
     pub stored: StoredFields,
     pub findings: Vec<RawFinding>,
@@ -378,6 +450,7 @@ pub fn scan_program_with(program: &Program<'_>, external: &Summaries) -> ScanRes
     let names = BTreeMap::new();
     let properties = BTreeMap::new();
     let stored = StoredFields::new();
+    let serving = BTreeSet::new();
     let linking = Linking {
         stored: &stored,
         file: "",
@@ -389,9 +462,11 @@ pub fn scan_program_with(program: &Program<'_>, external: &Summaries) -> ScanRes
         exports: &exports,
         subclasses: &subclasses,
         scalar_props: &[],
+        jsx_urls_checked: false,
         packages: None,
         external_names: &names,
         properties: &properties,
+        serving: &serving,
     };
     scan_file_program(program, &linking, external)
 }
@@ -419,6 +494,8 @@ pub struct Linking<'a> {
     /// Request props that hold only strings and arrays in this file's package (`query` with
     /// Express 5).
     pub scalar_props: &'a [String],
+    /// The elements of this file's package take no script URL (React 19).
+    pub jsx_urls_checked: bool,
     /// The packages sinks require that the file's project depends on (`None`: the scan saw no
     /// manifest, so no sink is held back).
     pub packages: Option<&'a BTreeSet<String>>,
@@ -428,6 +505,9 @@ pub struct Linking<'a> {
     /// Properties every typed assignment in the repository gives the same class
     /// (`config.database = new DatabaseController(..)`): property name -> class.
     pub properties: &'a BTreeMap<String, ClassRef>,
+    /// The kinds of client that the repository serves, as the last round saw it (see
+    /// [`models::Pack::servers`]).
+    pub serving: &'a BTreeSet<String>,
 }
 
 /// [`Linking::external_names`] of a summary map.
@@ -486,10 +566,13 @@ fn scan_file_program_inner(
         external,
         linking,
         source: program.source_text,
+        libraries: crate::declared::Libraries::of(&program.body),
+        bodies: Vec::new(),
         facts: FileFacts::default(),
         field_of: BTreeMap::new(),
         pending_auth: Auth::NoneDetected,
         pending_request_kind: std::cell::Cell::new(None),
+        pending_scalars: std::cell::Cell::new(false),
         pending_server_fields: std::cell::Cell::new(None),
         resolved: std::cell::RefCell::new(BTreeMap::new()),
         router_auth: BTreeMap::new(),
@@ -497,6 +580,15 @@ fn scan_file_program_inner(
         routers: BTreeSet::new(),
         servers: BTreeSet::new(),
         closure_factories: closure_factories(&program.body),
+        collections: walker_listed::constant_collections(&program.body, program.source_text),
+        written: loose_checks::written_names(&program.body),
+        module_functions: walker_listed::module_functions(&program.body),
+        function_names: BTreeSet::new(),
+        handler_makers: BTreeSet::new(),
+        router_aliases: BTreeMap::new(),
+        pending_wrapped: None,
+        listener_request: None,
+        walks: walker_walks::Walks::default(),
         named_server_handlers: Vec::new(),
         router_prefixes: BTreeMap::new(),
         chain_receiver: None,
@@ -509,7 +601,10 @@ fn scan_file_program_inner(
         require_wrappers: BTreeMap::new(),
         record_only: false,
         current_class: None,
+        own_methods: BTreeSet::new(),
+        object_keys: BTreeMap::new(),
         class_fields: BTreeMap::new(),
+        class_requests: BTreeMap::new(),
         ctor_params: BTreeMap::new(),
         param_owner: BTreeMap::new(),
         rest_params: BTreeSet::new(),
@@ -525,6 +620,8 @@ fn scan_file_program_inner(
         caller_kinds: BTreeMap::new(),
         emit_field: None,
         emit_with_param: None,
+        emit_on_object: None,
+        pending_objects: Vec::new(),
         field_slots: BTreeMap::new(),
         field_reads: BTreeMap::new(),
         call_fields: BTreeMap::new(),
@@ -546,6 +643,10 @@ fn scan_file_program_inner(
         nested_fns: BTreeMap::new(),
         declaring: false,
         pending_archive: None,
+        flag_sets: BTreeMap::new(),
+        sandboxes: BTreeMap::new(),
+        scripts: BTreeMap::new(),
+        script_call: None,
     };
     // Summary passes until a pass learns nothing new: each pass sees the previous one's
     // summaries, so a helper declared before the helper it calls gets its summary one pass
@@ -559,6 +660,7 @@ fn scan_file_program_inner(
         // a later `use(auth)` into an earlier route through a previous pass.
         walker.router_auth.clear();
         walker.router_prefixes.clear();
+        walker.walks = Default::default();
         let mut env = Env::new("<module>".to_owned());
         walker.statements(&program.body, &mut env);
         // Summaries and instance fields are only ever added (deduplicated), so their count
@@ -566,6 +668,11 @@ fn scan_file_program_inner(
         let now = walker.summaries.values().map(Vec::len).sum::<usize>()
             + walker
                 .class_fields
+                .values()
+                .map(BTreeMap::len)
+                .sum::<usize>()
+            + walker
+                .class_requests
                 .values()
                 .map(BTreeMap::len)
                 .sum::<usize>();
@@ -580,6 +687,7 @@ fn scan_file_program_inner(
     walker.router_auth.clear();
     walker.router_prefixes.clear();
     walker.result = ScanResult {
+        landed: Vec::new(),
         findings: Vec::new(),
         truncated: walker.result.truncated,
         summaries: Summaries::new(),
@@ -589,11 +697,28 @@ fn scan_file_program_inner(
         stored: StoredFields::new(),
     };
     walker.facts = FileFacts::default();
+    walker.walks = Default::default();
     let mut env = Env::new("<module>".to_owned());
     walker.statements(&program.body, &mut env);
     let mut result = walker.result;
+    // A known-source nested-write finding supersedes the structural candidate at the same
+    // sink. Helpers may produce both when their key is later passed an HTTP request value.
+    let proven_prototype_writes: BTreeSet<(u32, u32)> = result
+        .findings
+        .iter()
+        .filter(|finding| {
+            finding.class == VulnClass::PrototypePollution && finding.origin.kind != "dynamic-key"
+        })
+        .map(|finding| (finding.call.start, finding.call.end))
+        .collect();
+    result.findings.retain(|finding| {
+        finding.class != VulnClass::PrototypePollution
+            || finding.origin.kind != "dynamic-key"
+            || !proven_prototype_writes.contains(&(finding.call.start, finding.call.end))
+    });
     result.summaries = walker.summaries;
     let mut facts = walker.facts;
+    facts.defined = walker.libraries.defined(&program.body);
     // `http.createServer(handle)`: an entry only when `handle` is a function of this file (not
     // `http.createServer(app)` on an app whose own routes are listed already).
     let named = std::mem::take(&mut walker.named_server_handlers);
@@ -620,11 +745,17 @@ fn scan_file_program_inner(
 /// What a file contributes to the entry-point inventory.
 #[derive(Debug, Default, Clone)]
 pub struct FileFacts {
+    /// Classes with a template, and the functions that templates call (see [`crate::components`]).
+    pub components: Vec<crate::components::Component>,
+    /// The rows of the browser's router written here, and where its last table is.
+    pub pages: Vec<crate::components::Page>,
+    pub page_table: Option<Span>,
     pub routes: Vec<RouteFact>,
     /// Entries whose handler is an inline callback walked as part of its enclosing function
     /// (`handler` names that function): they reach only the findings inside the span.
     pub scoped_routes: Vec<(RouteFact, Span)>,
     pub mounts: Vec<MountFact>,
+    pub used: Vec<UsedFact>,
     /// Export name (`default` for `module.exports =` / `export default`) to local name.
     pub exports: BTreeMap<String, String>,
     /// Relative imports, resolved where the file exists in the scan root.
@@ -633,6 +764,15 @@ pub struct FileFacts {
     pub reexports: Vec<String>,
     /// The local variable each function returns (`return router`).
     pub returned_locals: BTreeMap<String, String>,
+    /// Functions that return a request handler written in them.
+    pub handler_factories: BTreeSet<String>,
+    /// What each function has done to the request wherever it calls `next()`.
+    pub settled: BTreeMap<String, jss_core::ir::Settled>,
+    /// Constants and exports made by a call of one of our functions (see
+    /// [`jss_core::ir::Module::made`]).
+    pub made: BTreeMap<String, String>,
+    /// Instances that calls here hand to functions of other files.
+    pub handed: Vec<jss_core::ir::Handed>,
     /// Request inputs each function reads: function -> (location, name).
     pub inputs: BTreeMap<String, BTreeSet<(String, String)>>,
     /// Named functions: name -> (start offset, parameter names).
@@ -642,6 +782,10 @@ pub struct FileFacts {
     /// Named middleware reached by a route registration, keyed by that registration's span.
     /// Each value carries the authentication in force before that middleware runs.
     pub route_handlers: BTreeMap<(u32, u32), Vec<(String, Auth)>>,
+    /// The constants that are request schemas or middlewares made of them.
+    pub(crate) defined: BTreeMap<String, crate::declared::Value>,
+    /// What stands right in front of a route's handler, by the registration's span.
+    pub(crate) checks: BTreeMap<(u32, u32), crate::declared::Value>,
     /// Classes declared here, with their bases.
     pub classes: Vec<jss_core::ir::ClassDecl>,
     /// Properties assigned an instance of one of our classes: (property, class).
@@ -649,6 +793,18 @@ pub struct FileFacts {
     /// Constructors named by a pack's local cap that this file calls (see
     /// [`models::LocalCapSpec`]).
     pub constructed: BTreeSet<String>,
+    /// The calls that sign or check a token.
+    pub token_calls: Vec<TokenCall>,
+    /// The middlewares made here that check tokens, by the start of the call that makes each.
+    pub token_middlewares: BTreeMap<u32, String>,
+}
+
+/// `router.use(signedIn)`: see [`jss_core::ir::Used`].
+#[derive(Debug, Clone)]
+pub struct UsedFact {
+    pub on: (String, String),
+    pub handlers: Vec<String>,
+    pub at: u32,
 }
 
 /// One entry point registered in this file.
@@ -777,6 +933,18 @@ pub struct Summary {
     /// `None` at the top level and for functions no declaration names): a call by name takes
     /// the summaries of the closest declaration it can see, not of every function so named.
     pub scope: Option<u32>,
+    /// Sink summaries only: the object that the caller must hand in for the call to be one
+    /// (`async function open(page, url) { await page.goto(url); }`).
+    pub on_object: Option<OnObject>,
+}
+
+impl Summary {
+    /// The field of the parameter that the function goes on with: the one that it destructures or
+    /// reads itself, or the one that its value was read under later (`const { dir } = options`).
+    fn reads(&self) -> Option<String> {
+        let read = || self.at_sink.inputs.field().filter(|_| !self.rest);
+        self.field.clone().or_else(|| read().map(str::to_owned))
+    }
 }
 
 /// A function of a table (`const _mounts = { admin: require('./admin') }`, `_mounts.main = fn`):
@@ -795,10 +963,52 @@ struct Imported {
     export: Option<String>,
 }
 
+/// What a `const` that holds a check establishes where it is tested in turn
+/// (`const inside = p.startsWith(root + sep); if (!inside) return;`). Only of names that hold
+/// strings: nothing is written into one, so the check stands until the name is assigned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NamedCheck {
+    held: Vec<(String, guards::Fact)>,
+    failed: Vec<(String, guards::Fact)>,
+}
+
+impl NamedCheck {
+    /// Whether it says something of `name`, which it then showed to hold a string.
+    fn is_of(&self, name: &str) -> bool {
+        self.held
+            .iter()
+            .chain(&self.failed)
+            .any(|(about, _)| about == name)
+    }
+
+    /// Whether it says something of `key` or a path under it, or rests on it as a base.
+    fn speaks_of(&self, key: &str) -> bool {
+        let of = |other: &String| {
+            let rest = other.strip_prefix(key);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        self.held.iter().chain(&self.failed).any(|(about, fact)| {
+            of(about) || matches!(fact, guards::Fact::Contained(_, bases) if bases.iter().any(of))
+        })
+    }
+}
+
 /// Per-function state.
 #[derive(Debug, Clone)]
 struct Env {
     vars: BTreeMap<String, Origin>,
+    /// What a name held before it was made a number or passed a check of its form. It is safe for
+    /// everything that takes a text, and still names a record (see [`Walker::id_behind`]).
+    ids: BTreeMap<String, Origin>,
+    /// Constants of this function that hold a check: name -> what it establishes. One is gone
+    /// once a name it speaks of is assigned: the check was of the old value.
+    named_checks: BTreeMap<String, NamedCheck>,
+    /// Local dictionaries initialized as plain `{}` objects. A lookup of `__proto__` on one
+    /// inherits `Object.prototype` unless the code checks for an own key first.
+    plain_maps: BTreeSet<String>,
+    /// `(dictionary, computed key)` pairs initialized with a truthiness check such as
+    /// `if (!map[key]) map[key] = {}`. The inherited `__proto__` skips that initializer.
+    inherited_map_keys: BTreeSet<(String, String)>,
     /// Names bound to request objects, with the source kind they produce.
     requests: BTreeMap<String, &'static str>,
     /// Locals holding a record loaded from a store (`const user = await Model.findByPk(id)`).
@@ -826,12 +1036,17 @@ struct Env {
     require_params: BTreeMap<String, usize>,
     /// Variables bound to an object literal: the taint of each field.
     fields: BTreeMap<String, BTreeMap<String, Origin>>,
+    /// Those fields that are set on some paths only (`if (status) q.status = status`): a client
+    /// that leaves the parameter out leaves the field out.
+    optional: BTreeMap<String, BTreeSet<String>>,
     /// Access paths a guard validated: no longer tainted.
     clean: BTreeSet<String>,
     /// Access paths a guard proved scalar: never an object.
     scalars: BTreeSet<String>,
     /// Access paths a guard validated for some classes only (bits of [`class_bit`]).
     partial: BTreeMap<String, ClassMask>,
+    /// Access paths that passed a check which other hosts pass too: where, and what it asks.
+    passed: BTreeMap<String, (u32, String)>,
     /// Names bound to `new C()` of a class whose objects hold no HTML (`URLSearchParams`):
     /// method sinks such as `.append()` do not apply to them.
     plain: BTreeSet<String>,
@@ -845,8 +1060,14 @@ struct Env {
     /// Variables holding an instance of a class known only by where it is declared: what a
     /// function returns (`const db = getDBClient(cfg)`, a factory of several classes).
     remote: BTreeMap<String, Vec<ClassRef>>,
+    /// Library objects whose requests the program checks one by one, and what makes them (see
+    /// [`models::CheckedBy`]).
+    checked: BTreeSet<String>,
     /// Variables bound to a DOM node created here (`document.createElement('iframe')`).
     nodes: BTreeSet<String>,
+    /// Response objects given a content type that may be HTML, on any path
+    /// ([`html_typed_response`]).
+    html_typed: BTreeSet<String>,
     /// Variables holding a whole request object that can carry any field the client sends
     /// (`const data = req.body`, `const { body } = req`): see [`ArgRule::Whole`].
     whole: BTreeSet<String>,
@@ -862,7 +1083,8 @@ struct Env {
     /// base, the segment does not climb, so joining it onto any base stays confined.
     joined: BTreeMap<String, (Vec<String>, String)>,
     /// Relative paths (`const rel = path.relative(base, file)`): rel -> (the base's access
-    /// paths, `file`). `rel.startsWith('..')` false puts `file` inside the base.
+    /// paths, `file`). `rel.startsWith('..')` false puts `file` inside the base. Also a path's
+    /// normal form and its parts, without a base.
     relative_of: BTreeMap<String, (Vec<String>, String)>,
     /// Copies of a URL's host (`const host = url.hostname`): name -> that field's access path.
     host_alias: BTreeMap<String, String>,
@@ -912,12 +1134,18 @@ struct Env {
 #[derive(Debug, Clone)]
 struct PathState {
     vars: BTreeMap<String, Origin>,
+    named_checks: BTreeMap<String, NamedCheck>,
+    plain_maps: BTreeSet<String>,
+    inherited_map_keys: BTreeSet<(String, String)>,
     clean: BTreeSet<String>,
     scalars: BTreeSet<String>,
     partial: BTreeMap<String, ClassMask>,
+    passed: BTreeMap<String, (u32, String)>,
     fields: BTreeMap<String, BTreeMap<String, Origin>>,
+    optional: BTreeMap<String, BTreeSet<String>>,
     nodes: BTreeSet<String>,
     node_tags: BTreeMap<String, String>,
+    html_typed: BTreeSet<String>,
 }
 
 /// The value after two paths meet: tainted if either path left it tainted, with the weaker
@@ -938,27 +1166,43 @@ impl Env {
     fn save(&self) -> PathState {
         PathState {
             vars: self.vars.clone(),
+            named_checks: self.named_checks.clone(),
+            plain_maps: self.plain_maps.clone(),
+            inherited_map_keys: self.inherited_map_keys.clone(),
             clean: self.clean.clone(),
             scalars: self.scalars.clone(),
             partial: self.partial.clone(),
+            passed: self.passed.clone(),
             fields: self.fields.clone(),
+            optional: self.optional.clone(),
             nodes: self.nodes.clone(),
             node_tags: self.node_tags.clone(),
+            html_typed: self.html_typed.clone(),
         }
     }
 
     fn restore(&mut self, state: PathState) {
         self.vars = state.vars;
+        self.named_checks = state.named_checks;
+        self.plain_maps = state.plain_maps;
+        self.inherited_map_keys = state.inherited_map_keys;
         self.clean = state.clean;
         self.scalars = state.scalars;
         self.partial = state.partial;
+        self.passed = state.passed;
         self.fields = state.fields;
+        self.optional = state.optional;
         self.nodes = state.nodes;
         self.node_tags = state.node_tags;
+        self.html_typed = state.html_typed;
     }
 
     /// Joins another path's state into this one: taint from either, facts from both.
     fn join_with(&mut self, other: &PathState) {
+        // A plain-object value on either reachable path can still be chosen by an attacker.
+        self.plain_maps.extend(other.plain_maps.iter().cloned());
+        self.inherited_map_keys
+            .extend(other.inherited_map_keys.iter().cloned());
         for (name, origin) in &other.vars {
             match self.vars.get_mut(name) {
                 Some(current) => join(current, origin),
@@ -969,8 +1213,14 @@ impl Env {
         }
         self.clean.retain(|k| other.clean.contains(k));
         self.scalars.retain(|k| other.scalars.contains(k));
+        self.passed
+            .retain(|k, check| other.passed.get(k) == Some(check));
+        self.named_checks
+            .retain(|name, check| other.named_checks.get(name) == Some(check));
         // A node on both paths only: `let x = markup; if (c) { x = doc.createElement('b') }`.
         self.nodes.retain(|k| other.nodes.contains(k));
+        // A type given on either path may be the one the response is sent with.
+        self.html_typed.extend(other.html_typed.iter().cloned());
         self.node_tags
             .retain(|k, tag| other.node_tags.get(k) == Some(tag));
         self.partial
@@ -981,7 +1231,19 @@ impl Env {
                 }
                 None => false,
             });
+        for (name, fields) in &other.optional {
+            let optional = self.optional.entry(name.clone()).or_default();
+            optional.extend(fields.iter().cloned());
+        }
         for (name, fields) in &other.fields {
+            if let Some(ours) = self.fields.get(name) {
+                let once = fields
+                    .keys()
+                    .filter(|field| !ours.contains_key(*field))
+                    .chain(ours.keys().filter(|field| !fields.contains_key(*field)));
+                let optional = self.optional.entry(name.clone()).or_default();
+                optional.extend(once.cloned());
+            }
             let entry = self.fields.entry(name.clone()).or_default();
             for (field, origin) in fields {
                 match entry.get_mut(field) {
@@ -994,6 +1256,18 @@ impl Env {
         }
     }
 
+    /// The place in a request that an access path names: `body.id` for `req.body.id` and
+    /// `ctx.request.body.id`.
+    fn of_request(&self, key: &str) -> Option<String> {
+        let (root, place) = key.split_once('.')?;
+        let place = place.strip_prefix("request.").unwrap_or(place);
+        let (property, names) = place.split_once('.').unwrap_or((place, ""));
+        let part = Part::of_property(property).filter(|part| *part != Part::Url)?;
+        let dot = if names.is_empty() { "" } else { "." };
+        let of_request = self.requests.contains_key(root);
+        of_request.then(|| format!("{}{dot}{names}", part.name()))
+    }
+
     /// Drops every fact about `key` and the paths under it: it was written.
     fn forget(&mut self, key: &str) {
         let prefix = format!("{key}.");
@@ -1003,6 +1277,15 @@ impl Env {
             .retain(|k| k != key && !k.starts_with(prefix.as_str()));
         self.partial
             .retain(|k, _| k != key && !k.starts_with(prefix.as_str()));
+        self.passed
+            .retain(|k, _| k != key && !k.starts_with(prefix.as_str()));
+        self.forget_checks(key);
+    }
+
+    /// Drops the constants' checks that speak of `key`, and the one `key` holds.
+    fn forget_checks(&mut self, key: &str) {
+        self.named_checks
+            .retain(|name, check| name != key && !check.speaks_of(key));
     }
 
     /// A request object or one of its object-valued parts (`req`, `req.body`, `ctx.request`):
@@ -1050,7 +1333,27 @@ impl Env {
     }
 
     /// Records what a guard established.
-    fn learn(&mut self, facts: Vec<(String, guards::Fact)>) {
+    fn learn(&mut self, mut facts: Vec<(String, guards::Fact)>) {
+        // `rel === '..' || rel.startsWith('../')` was false.
+        let below = facts.iter().filter(|(key, fact)| {
+            *fact == guards::Fact::NotBelowParent
+                && facts
+                    .iter()
+                    .any(|(k, f)| k == key && *f == guards::Fact::NotParent)
+        });
+        let below: Vec<String> = below.map(|(key, _)| key.clone()).collect();
+        facts.extend(below.into_iter().map(|key| (key, guards::Fact::NoUpward)));
+        // Nor does it climb from anywhere else.
+        let safe = class_bit(VulnClass::PathTraversal);
+        let still = facts.iter().filter(|(key, fact)| {
+            *fact == guards::Fact::NoUpward && self.relative_of.contains_key(key)
+        });
+        let still: Vec<String> = still.map(|(key, _)| key.clone()).collect();
+        facts.extend(
+            still
+                .into_iter()
+                .map(|key| (key, guards::Fact::Clean(safe))),
+        );
         // Values confined to a base that is a parameter: as much the attacker's as the base the
         // caller passes, for what the base confines.
         let mut rebased: Vec<(String, Origin, ClassMask)> = Vec::new();
@@ -1178,7 +1481,11 @@ impl Env {
                 }
                 guards::Fact::Allowed if self.is_request_object(&key) => {}
                 guards::Fact::Clean(guards::ALL) | guards::Fact::Allowed => {
-                    self.vars.remove(&key);
+                    if let Some(origin) = self.vars.remove(&key)
+                        && fact != guards::Fact::Allowed
+                    {
+                        self.ids.insert(key.clone(), origin);
+                    }
                     self.clean.insert(key);
                 }
                 // Safe for some classes only: still tainted, escaped for those.
@@ -1195,13 +1502,20 @@ impl Env {
                     self.scalars.insert(key);
                 }
                 // Translated above when `key` is a relative path; nothing to keep otherwise.
-                guards::Fact::NoUpward => {}
+                guards::Fact::NoUpward | guards::Fact::NotParent | guards::Fact::NotBelowParent => {
+                }
                 guards::Fact::NoLeadingDash => {
                     if let Some(origin) = self.vars.get_mut(&key) {
                         origin.dash_free = true;
                     }
                 }
                 guards::Fact::Contained(..) => {}
+                guards::Fact::Loose(at, note) => match self.vars.get_mut(&key) {
+                    Some(origin) => *origin = origin.clone().step(at, note),
+                    None => {
+                        self.passed.insert(key, (at, note));
+                    }
+                },
             }
         }
         for (key, mut base, classes) in rebased {
@@ -1225,11 +1539,16 @@ impl Env {
     fn new(function: String) -> Self {
         Self {
             vars: BTreeMap::new(),
+            ids: BTreeMap::new(),
+            named_checks: BTreeMap::new(),
+            plain_maps: BTreeSet::new(),
+            inherited_map_keys: BTreeSet::new(),
             requests: BTreeMap::new(),
             records: BTreeSet::new(),
             sockets: BTreeSet::new(),
             inputs: BTreeMap::new(),
             fields: BTreeMap::new(),
+            optional: BTreeMap::new(),
             auth: Auth::NoneDetected,
             params: Vec::new(),
             tables: std::rc::Rc::new(BTreeMap::new()),
@@ -1239,6 +1558,7 @@ impl Env {
             clean: BTreeSet::new(),
             scalars: BTreeSet::new(),
             partial: BTreeMap::new(),
+            passed: BTreeMap::new(),
             plain: BTreeSet::new(),
             server_fields: BTreeMap::new(),
             declared: BTreeMap::new(),
@@ -1246,8 +1566,10 @@ impl Env {
             instances: BTreeMap::new(),
             local_instances: BTreeMap::new(),
             remote: BTreeMap::new(),
+            checked: BTreeSet::new(),
             tuples: BTreeMap::new(),
             nodes: BTreeSet::new(),
+            html_typed: BTreeSet::new(),
             whole: BTreeSet::new(),
             node_tags: BTreeMap::new(),
             derived: BTreeMap::new(),
@@ -1272,11 +1594,17 @@ impl Env {
     fn closure(&self, function: String) -> Self {
         Self {
             vars: self.vars.clone(),
+            ids: self.ids.clone(),
+            // A nested function may declare the same names for other things.
+            named_checks: BTreeMap::new(),
+            plain_maps: self.plain_maps.clone(),
+            inherited_map_keys: self.inherited_map_keys.clone(),
             requests: self.requests.clone(),
             records: self.records.clone(),
             sockets: self.sockets.clone(),
             inputs: self.inputs.clone(),
             fields: self.fields.clone(),
+            optional: self.optional.clone(),
             auth: self.auth,
             params: Vec::new(),
             tables: self.tables.clone(),
@@ -1287,6 +1615,7 @@ impl Env {
             clean: self.clean.clone(),
             scalars: self.scalars.clone(),
             partial: self.partial.clone(),
+            passed: self.passed.clone(),
             plain: self.plain.clone(),
             server_fields: self.server_fields.clone(),
             declared: self.declared.clone(),
@@ -1294,8 +1623,10 @@ impl Env {
             instances: self.instances.clone(),
             local_instances: self.local_instances.clone(),
             remote: self.remote.clone(),
+            checked: self.checked.clone(),
             tuples: self.tuples.clone(),
             nodes: self.nodes.clone(),
+            html_typed: self.html_typed.clone(),
             whole: self.whole.clone(),
             node_tags: self.node_tags.clone(),
             derived: self.derived.clone(),
@@ -1321,21 +1652,31 @@ impl Env {
         }
     }
 
+    /// What was built from the value that `name` (`item`, `item.path`) or a member of it had
+    /// before a write is not built from it now.
+    fn unrelate(&mut self, name: &str) {
+        let of = |key: &String| {
+            let rest = key.strip_prefix(name);
+            rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+        };
+        self.derived.retain(|_, from| !of(from));
+        self.same_file.retain(|_, file| !of(file));
+        self.joined
+            .retain(|_, (bases, seg)| !of(seg) && !bases.iter().any(of));
+        self.relative_of
+            .retain(|_, (bases, file)| !of(file) && !bases.iter().any(of));
+        self.host_alias.retain(|_, field| !of(field));
+        self.url_parsed.retain(|_, from| !of(from));
+    }
+
     /// A strong update, in a branch too: every branch saves the state before it and joins it
     /// after (`if (!p) { p = '/usr/bin/chromium'; install(p); }` installs the constant, and past
     /// the `if` `p` is the caller's again).
     fn bind(&mut self, name: &str, taint: Option<Origin>) {
+        self.plain_maps.remove(name);
+        self.inherited_map_keys.retain(|(map, _)| map != name);
         self.forget(name);
-        // What was built from the value `name` had before this write is not built from it now.
-        self.derived.retain(|_, from| from != name);
-        self.same_file.retain(|_, file| file != name);
-        self.joined
-            .retain(|_, (bases, seg)| seg != name && !bases.iter().any(|b| b == name));
-        self.relative_of
-            .retain(|_, (bases, file)| file != name && !bases.iter().any(|b| b == name));
-        self.host_alias
-            .retain(|_, field| field.split('.').next() != Some(name));
-        self.url_parsed.retain(|_, from| from != name);
+        self.unrelate(name);
         match taint {
             Some(origin) => {
                 self.vars.insert(name.to_owned(), origin);
@@ -1407,6 +1748,8 @@ struct Walker<'e> {
     linking: &'e Linking<'e>,
     /// The file's text, for the lines of route templates.
     source: &'e str,
+    /// The functions that the walk is in, the innermost last.
+    bodies: Vec<Span>,
     /// Entry-point facts (kept from the final pass only).
     facts: FileFacts,
     /// Summary pass: the field each destructured parameter source stands for, by span start.
@@ -1415,8 +1758,22 @@ struct Walker<'e> {
     pending_auth: Auth,
     /// The request kind for the next route handler entered (`dev-server`), when not plain `http`.
     pending_request_kind: std::cell::Cell<Option<&'static str>>,
+    /// A schema lets only texts, numbers and lists of them into the client's handler that is entered next.
+    pending_scalars: std::cell::Cell<bool>,
     /// The `server_fields` of the client source the next callback is registered for.
     pending_server_fields: std::cell::Cell<Option<&'static [String]>>,
+    /// The key that an object literal stands under, by the start of its span: `{ read_file: { .. } }`. Kept
+    /// from pass to pass, because an object is also walked without the one around it.
+    object_keys: BTreeMap<u32, String>,
+    /// Variables that hold a set of flags, by the names of these ([`Self::flags_under`]).
+    flag_sets: BTreeMap<String, BTreeSet<String>>,
+    /// Objects that code in a string can be run with (see [`walker_scripts`]).
+    sandboxes: BTreeMap<String, walker_scripts::Sandbox>,
+    /// Variables that hold a script made of such a string: the code, and where it starts.
+    scripts: BTreeMap<String, (String, u32)>,
+    /// While walking such code: the call that runs it, and its first argument. The code has no line of
+    /// its own.
+    script_call: Option<(Span, Span)>,
     /// Import specifiers resolved so far (resolving tries many candidate paths).
     resolved: std::cell::RefCell<BTreeMap<String, Option<String>>>,
     /// Routers with authentication middleware applied to every later route: `router.use(auth)`.
@@ -1433,6 +1790,24 @@ struct Walker<'e> {
     servers: BTreeSet<String>,
     /// Top-level functions that return a function they define (see [`closure_factories`]).
     closure_factories: BTreeSet<String>,
+    /// The module's constant lists and tables (see [`walker_listed::constant_collections`]).
+    collections: BTreeMap<String, walker_listed::Collection>,
+    /// Where the bodies of the module's own functions start.
+    module_functions: BTreeSet<u32>,
+    /// The names of the functions of this file, from every pass: a route's handler given to a
+    /// wrapper by name (`asyncHandler(list)`) is one of them.
+    function_names: BTreeSet<String>,
+    /// Functions of this file that return a request handler, from every pass.
+    handler_makers: BTreeSet<String>,
+    /// Other names of a router: `const r = apiRouter`, the scope that a plugin gets.
+    router_aliases: BTreeMap<String, String>,
+    /// The function the next walk of a wrapper's argument finds (see [`wrapped_handler`]).
+    pending_wrapped: Option<Wrapped>,
+    /// While walking a server's inline request listener: its request parameter, and the method
+    /// of its entry. A function of ours that it hands the request to handles it as well.
+    listener_request: Option<(String, &'static str)>,
+    /// The keys and walks of the named function being walked (see [`walker_walks`]).
+    walks: walker_walks::Walks,
     /// `http.createServer(handle)` with a named handler: kept as entries only if `handle` turns
     /// out to be a function of this file (known once the file is walked).
     named_server_handlers: Vec<RouteFact>,
@@ -1458,12 +1833,20 @@ struct Walker<'e> {
     /// caching and a fallback): name -> that parameter's index. So `const m = load(spec)` names the
     /// module `require(spec)`, the way a mount helper's `router.use(prefix, load(spec))` does.
     require_wrappers: BTreeMap<String, usize>,
+    /// What this file imports of the libraries that check a request against a schema.
+    libraries: crate::declared::Libraries,
     /// Re-walking a route-table loop for one row: record routes, emit no findings.
     record_only: bool,
     /// The named class whose methods are being walked.
     current_class: Option<String>,
+    /// The methods the class being walked declares: a call of one of them is the program's own,
+    /// not a model's method of the same name.
+    own_methods: BTreeSet<String>,
     /// Taint stored in instance fields (`this.url = url`), per class.
     class_fields: BTreeMap<String, BTreeMap<String, Origin>>,
+    /// Fields of a class that keep a request object (`this.request = request`): class ->
+    /// field -> kind of request.
+    class_requests: BTreeMap<String, BTreeMap<String, &'static str>>,
     /// Summary pass: constructor parameter spans, so what reaches a sink through a field is
     /// summarized under `Class.constructor`.
     ctor_params: BTreeMap<u32, String>,
@@ -1522,6 +1905,12 @@ struct Walker<'e> {
     /// While summarizing a sink that also needs another parameter from the caller (a nested
     /// write's second key): that parameter's index, for the summary [`Self::emit`] derives.
     emit_with_param: Option<usize>,
+    /// While summarizing a method of an object that one of the function's parameters holds: that
+    /// parameter's origin offset and what it has to be, for the summary [`Self::emit`] derives.
+    emit_on_object: Option<(u32, OnObject)>,
+    /// The library objects that the promise of the call being walked gives its callback
+    /// (`browser.newPage().then((page) => ...)`).
+    pending_objects: Vec<ClassRef>,
     /// The request kind this file's calls pass to a function as its first argument
     /// (`handleToolCall(request)` from an MCP handler): its conventionally named request
     /// parameter is that kind, not an HTTP request. `http` wins over any other.
@@ -1536,6 +1925,8 @@ struct Walker<'e> {
     /// Variables bound to a regular expression (`const re = /a(.*)/`): `re.exec(s)` returns
     /// parts of `s`; with the classes its captures are safe for (an anchored allowlist).
     regexes: BTreeMap<String, ClassMask>,
+    /// The texts and patterns that the module's constants hold.
+    written: loose_checks::WrittenNames,
     modules: BTreeMap<String, Imported>,
     /// Local names bound to relative modules: name -> (specifier, export or None).
     relative: BTreeMap<String, (String, Option<String>)>,
@@ -1760,6 +2151,49 @@ fn contains(list: &[&str], name: &str) -> bool {
     list.contains(&name)
 }
 
+/// The name a member of `this` is kept under in its class: `this.x` as `x`, `this.#x` as `#x`.
+fn own_field(member: &oxc_ast::ast::MemberExpression<'_>) -> Option<String> {
+    match member {
+        oxc_ast::ast::MemberExpression::PrivateFieldExpression(private) => {
+            Some(format!("#{}", private.field.name.as_str()))
+        }
+        other => other
+            .static_property_name()
+            .and_then(|name| name.as_str().map(str::to_owned)),
+    }
+}
+
+/// `this.route.snapshot`, which [`guards::path_key`] has no key for: a guard on a member of `this`
+/// says nothing about another method.
+fn path_of_this(expr: &Expression<'_>) -> Option<String> {
+    let mut names = Vec::new();
+    let mut cursor = expr.get_inner_expression();
+    while names.len() < 8 {
+        if matches!(cursor, Expression::ThisExpression(_)) {
+            names.push("this".to_owned());
+            names.reverse();
+            return Some(names.join("."));
+        }
+        let member = cursor.as_member_expression()?;
+        names.push(own_field(member)?);
+        cursor = member.object().get_inner_expression();
+    }
+    None
+}
+
+/// `result` in `this.result.first.html`.
+fn held_by_this(expr: &Expression<'_>) -> Option<String> {
+    let mut cursor = expr.get_inner_expression();
+    for _ in 0..8 {
+        let member = cursor.as_member_expression()?;
+        cursor = member.object().get_inner_expression();
+        if matches!(cursor, Expression::ThisExpression(_)) {
+            return own_field(member);
+        }
+    }
+    None
+}
+
 fn prop_name(key: &PropertyKey<'_>) -> Option<String> {
     key.static_name()
         .and_then(|name| name.as_str().map(str::to_owned))
@@ -1937,6 +2371,36 @@ fn lookup_value(call: &CallExpression<'_>, env: &Env) -> Option<String> {
     guards::path_key(value)
 }
 
+/// The value a returned lookup checks, when what is returned is truthy only if the list holds
+/// it: the lookup itself, `!!` of it, or with a fallback that is no value (`|| null`).
+fn returned_lookup(returned: &Expression<'_>, env: &Env) -> Option<String> {
+    match returned.get_inner_expression() {
+        Expression::CallExpression(call) => lookup_value(call, env),
+        Expression::LogicalExpression(l)
+            if l.operator != LogicalOperator::And
+                && match l.right.get_inner_expression() {
+                    Expression::NullLiteral(_) => true,
+                    Expression::BooleanLiteral(b) => !b.value,
+                    Expression::Identifier(id) => id.name == "undefined",
+                    _ => false,
+                } =>
+        {
+            returned_lookup(&l.left, env)
+        }
+        Expression::UnaryExpression(not) if not.operator == UnaryOperator::LogicalNot => {
+            match not.argument.get_inner_expression() {
+                Expression::UnaryExpression(inner)
+                    if inner.operator == UnaryOperator::LogicalNot =>
+                {
+                    returned_lookup(&inner.argument, env)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The object literal a return gives, also behind a condition whose other outcome is no value
 /// (`dir ? { url, path } : null`, `ok && { url }`).
 fn returned_object<'a, 'b>(expr: &'b Expression<'a>) -> Option<&'b ObjectExpression<'a>> {
@@ -1978,21 +2442,18 @@ fn table_entry(key: String, value: &Expression<'_>) -> Option<TableEntry> {
 /// A registration's last argument can be its handler: not data (`api.get(url, {})`,
 /// `api.del(url, undefined)`), which a client sends.
 fn handler_like(call: &CallExpression<'_>) -> bool {
-    call.arguments
-        .last()
-        .and_then(Argument::as_expression)
-        .is_some_and(|e| {
-            !matches!(
-                e.get_inner_expression(),
-                Expression::ObjectExpression(_)
-                    | Expression::StringLiteral(_)
-                    | Expression::TemplateLiteral(_)
-                    | Expression::NumericLiteral(_)
-                    | Expression::ArrayExpression(_)
-                    | Expression::BooleanLiteral(_)
-            ) && !e.is_null()
-                && !e.is_undefined()
-        })
+    handler_argument(&call.arguments).is_some_and(|e| {
+        !matches!(
+            e.get_inner_expression(),
+            Expression::ObjectExpression(_)
+                | Expression::StringLiteral(_)
+                | Expression::TemplateLiteral(_)
+                | Expression::NumericLiteral(_)
+                | Expression::ArrayExpression(_)
+                | Expression::BooleanLiteral(_)
+        ) && !e.is_null()
+            && !e.is_undefined()
+    })
 }
 
 /// Middleware guarding the routes registered after it on a router.
@@ -2735,15 +3196,121 @@ fn annotated_class(annotation: Option<&oxc_ast::ast::TSTypeAnnotation<'_>>) -> O
         .then(|| name.to_owned())
 }
 
-/// The handler key and source kind of an object literal that defines an LLM tool: a schema under
-/// one of the pack's schema keys (not an array) and a function under a handler key, and none of
-/// the keys of a route configuration.
-fn tool_object(
-    object: &ObjectExpression<'_>,
-) -> Option<(&'static str, &'static models::ToolObjectSpec)> {
+/// An object literal that defines a tool.
+struct ToolObject<'o, 'a> {
+    /// The key that its handler is under.
+    handler: &'static str,
+    spec: &'static models::ToolObjectSpec,
+    /// Which parameters of the handler hold the client's arguments.
+    params: Params,
+    /// Its schema has no place for an object (see [`takes_no_object`]).
+    scalars: bool,
+    /// A handler given by name: `handler: readFile`.
+    reference: Option<&'o Expression<'a>>,
+    name: Option<String>,
+}
+
+/// The text of a literal, also of a template without values.
+fn literal_text(expr: &Expression<'_>) -> Option<String> {
+    match expr.get_inner_expression() {
+        Expression::StringLiteral(l) => l.value.as_str().map(str::to_owned),
+        Expression::TemplateLiteral(t) if t.expressions.is_empty() => t
+            .quasis
+            .first()
+            .and_then(|quasi| quasi.value.cooked.and_then(|text| text.as_str()))
+            .map(str::to_owned),
+        _ => None,
+    }
+}
+
+/// The literal `name` of an object: `{ name: 'read', execute }`.
+fn object_name(object: &ObjectExpression<'_>) -> Option<String> {
+    object.properties.iter().find_map(|property| {
+        let ObjectPropertyKind::ObjectProperty(p) = property else {
+            return None;
+        };
+        (prop_name(&p.key).as_deref() == Some("name"))
+            .then(|| literal_text(&p.value))
+            .flatten()
+    })
+}
+
+/// The parameters of a tool's handler that hold the client's arguments: those the pack names, or the
+/// second of `(ctx, args) => ...`.
+fn tool_params(
+    params: &oxc_ast::ast::FormalParameters<'_>,
+    named: Option<&str>,
+    context: &[String],
+) -> Params {
+    let first = params.items.first().and_then(|p| match &p.pattern {
+        BindingPattern::BindingIdentifier(id) => Some(id.name.as_str().trim_start_matches('_')),
+        _ => None,
+    });
+    if params.items.len() > 1
+        && first.is_some_and(|name| context.contains(&name.to_ascii_lowercase()))
+    {
+        return Params::Second;
+    }
+    named.map_or(Params::First, Params::parse)
+}
+
+/// Whether a value can be a tool's schema: not an array.
+fn is_schema(value: &Expression<'_>) -> bool {
+    matches!(
+        value,
+        Expression::ObjectExpression(_)
+            | Expression::CallExpression(_)
+            | Expression::Identifier(_)
+            | Expression::StaticMemberExpression(_)
+    )
+}
+
+/// Whether a schema that is written in place (`z.object({ id: z.string() })`) checks each argument for a type
+/// that is no object: the library refuses a call with `{ "$ne": "" }` there.
+fn takes_no_object(schema: &str) -> bool {
+    const OPEN: [&str; 11] = [
+        "any(",
+        "unknown(",
+        "record(",
+        "map(",
+        "custom(",
+        "lazy(",
+        "json(",
+        "assthrough(",
+        "atchall(",
+        "oose",
+        "...",
+    ];
+    schema.strip_prefix("z.object(").is_some_and(|fields| {
+        fields.contains("z.")
+            && !fields.contains("bject(")
+            && !OPEN.iter().any(|it| fields.contains(it))
+    })
+}
+
+/// The object literal as a tool's definition: a schema under one of the pack's schema keys and a
+/// function under a handler key, and none of the keys of a route configuration. `key` is the key the
+/// object itself stands under (`{ read_file: { inputSchema, handler } }`).
+fn tool_object<'o, 'a>(
+    object: &'o ObjectExpression<'a>,
+    linking: &Linking<'_>,
+    key_around: Option<&str>,
+    source: &str,
+) -> Option<ToolObject<'o, 'a>> {
     m().tool_objects.iter().find_map(|spec| {
+        if spec.serving
+            && (!linking.serving.contains(&spec.kind)
+                || linking.packages.is_some_and(|packages| {
+                    spec.unless_packages.iter().any(|p| packages.contains(p))
+                }))
+        {
+            return None;
+        }
         let mut schema = false;
-        let mut handler: Option<&'static str> = None;
+        let mut scalars = false;
+        let mut has_name = false;
+        let mut name = None;
+        let mut handler: Option<(&'static str, Params, Option<&'o Expression<'a>>)> = None;
         for property in &object.properties {
             let ObjectPropertyKind::ObjectProperty(p) = property else {
                 continue;
@@ -2755,26 +3322,81 @@ fn tool_object(
                 return None;
             }
             let value = p.value.get_inner_expression();
-            if has(&spec.schema_keys, &key)
-                && matches!(
-                    value,
-                    Expression::ObjectExpression(_)
-                        | Expression::CallExpression(_)
-                        | Expression::Identifier(_)
-                        | Expression::StaticMemberExpression(_)
-                )
-            {
+            if has(&spec.schema_keys, &key) && is_schema(value) {
                 schema = true;
+                scalars = takes_no_object(value.span().source_text(source));
             }
-            if matches!(
-                value,
-                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
-            ) && let Some(found) = spec.handler_keys.iter().find(|k| **k == key)
-            {
-                handler = Some(found.as_str());
+            if has(&spec.name_keys, &key) {
+                has_name = true;
+                name = literal_text(value).or(name);
+            }
+            // `{ definition: { name, inputSchema }, handler }`, `{ tool: readFileTool, handler }`
+            if has(&spec.definition_keys, &key) {
+                match value {
+                    Expression::ObjectExpression(inner) => {
+                        for property in &inner.properties {
+                            let ObjectPropertyKind::ObjectProperty(p) = property else {
+                                continue;
+                            };
+                            let Some(key) = prop_name(&p.key) else {
+                                continue;
+                            };
+                            let value = p.value.get_inner_expression();
+                            schema |= has(&spec.schema_keys, &key) && is_schema(value);
+                            if has(&spec.name_keys, &key) {
+                                has_name = true;
+                                name = literal_text(value).or(name);
+                            }
+                        }
+                    }
+                    Expression::Identifier(_) | Expression::StaticMemberExpression(_) => {
+                        schema = true;
+                        has_name = true;
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(found) = spec.handler_keys.iter().find(|k| **k == key) {
+                let params =
+                    |params| tool_params(params, spec.params.as_deref(), &spec.context_params);
+                match value {
+                    Expression::ArrowFunctionExpression(f) => {
+                        handler = Some((found.as_str(), params(&f.params), None));
+                    }
+                    Expression::FunctionExpression(f) => {
+                        handler = Some((found.as_str(), params(&f.params), None));
+                    }
+                    Expression::Identifier(_)
+                    | Expression::StaticMemberExpression(_)
+                    | Expression::CallExpression(_)
+                        if spec.serving =>
+                    {
+                        handler = Some((
+                            found.as_str(),
+                            spec.params.as_deref().map_or(Params::First, Params::parse),
+                            Some(&p.value),
+                        ));
+                    }
+                    _ => {}
+                }
             }
         }
-        handler.filter(|_| schema).map(|h| (h, spec))
+        if !schema {
+            return None;
+        }
+        let (handler, params, reference) = handler?;
+        if spec.serving && !has_name {
+            // `{ read_file: { description, inputSchema, handler } }`: named by its key.
+            name = Some(key_around?.to_owned());
+        }
+        Some(ToolObject {
+            handler,
+            spec,
+            params,
+            scalars,
+            reference,
+            name,
+        })
     })
 }
 
@@ -2786,6 +3408,26 @@ fn is_regex(expr: &Expression<'_>) -> bool {
         Expression::CallExpression(c) => c.callee.is_specific_id("RegExp"),
         _ => false,
     }
+}
+
+/// Whether what a pattern leaves in its rest can still hold a field of rights: `false` for
+/// `const { role, isAdmin, ...rest } = req.body`, where the route takes them out by name.
+fn leaves_rights(object: &oxc_ast::ast::ObjectPattern<'_>) -> bool {
+    const RIGHTS: [&str; 7] = [
+        "role",
+        "admin",
+        "permission",
+        "privilege",
+        "staff",
+        "superuser",
+        "rights",
+    ];
+    !object.properties.iter().any(|property| {
+        prop_name(&property.key).is_some_and(|key| {
+            let key = key.to_ascii_lowercase();
+            RIGHTS.iter().any(|right| key.contains(right))
+        })
+    })
 }
 
 /// The names a binding pattern declares.
@@ -2852,13 +3494,17 @@ fn summary_returns(
 ) -> Option<Origin> {
     let mut returned = None;
     for s in summaries.iter().filter(|s| s.api == RETURNS) {
+        let inputs = &s.at_sink.inputs;
         let origin = if s.param == RETURNS_SOURCE {
             let mut origin = Origin::source(s.at_sink.kind, span);
             origin.object = s.at_sink.object;
             origin.upload = s.at_sink.upload;
-            Some(origin)
+            Some(origin.with_inputs(inputs.returned(&[])))
         } else {
-            argument_taint(arguments, s.param, s.rest)
+            argument_taint(arguments, s.param, s.rest).map(|mut o| {
+                o.inputs = o.inputs.through(inputs, None, &[]);
+                o
+            })
         };
         // A response: only of a URL whose start the caller let the attacker choose.
         let origin = origin
@@ -2879,6 +3525,19 @@ fn summary_returns(
         );
     }
     returned
+}
+
+/// What a global function that passes its argument on makes of it: the object that a text spells
+/// out, the values of an object, or a text.
+fn read_as(name: &str, value: Origin) -> Origin {
+    match name {
+        "JSON.parse" => value.below(&Step::Parsed),
+        "Object.values" => value.below(&Step::Unknown).boxed(),
+        "Object.entries" => value.below(&Step::Unknown).boxed().boxed(),
+        "url.parse" => value.into_text(),
+        _ if has(&m().object_globals, name) => value,
+        _ => value.into_text(),
+    }
 }
 
 /// Merges a tuple's position taints into the positions seen so far.
@@ -2927,19 +3586,27 @@ fn sink_for_api(api: &str) -> Option<&'static models::Sink> {
         .or_else(|| model.module_sink(api, ""))
         .or_else(|| model.method_sink(api))
         .or_else(|| model.method_sink(last))
+        .or_else(|| model.object_sinks(last).first().map(|(_, sink)| sink))
 }
 
 /// `s.replace(/[^a-z0-9_-]/g, '')`: the classes a value is safe for once only the characters of
-/// the negated class remain (`None` if the arguments are no such strip).
+/// the negated class remain, or once the separators of a path are gone (`None` if the arguments
+/// are no such strip).
 fn allowlist_strip(arguments: &[Argument<'_>]) -> Option<ClassMask> {
     let (Some(Argument::RegExpLiteral(regex)), Some(Argument::StringLiteral(replacement))) =
         (arguments.first(), arguments.get(1))
     else {
         return None;
     };
-    if replacement.value.as_str() != Some("")
-        || !regex.regex.flags.contains(oxc_ast::ast::RegExpFlags::G)
-    {
+    let with = replacement.value.as_str()?;
+    if !regex.regex.flags.contains(oxc_ast::ast::RegExpFlags::G) {
+        return None;
+    }
+    // `name.replace(/[/\\:]/g, '_')`: one name of a file, whatever else is in it.
+    if !with.contains(['/', '\\']) && guards::separator_class(regex.regex.pattern.text.as_str()) {
+        return Some(class_bit(VulnClass::PathTraversal));
+    }
+    if !with.is_empty() {
         return None;
     }
     let mut kept = guards::negated_class(regex.regex.pattern.text.as_str())?;
@@ -2947,6 +3614,69 @@ fn allowlist_strip(arguments: &[Argument<'_>]) -> Option<ClassMask> {
         kept = guards::with_both_cases(kept);
     }
     Some(guards::mask(&kept))
+}
+
+/// The literal behind `||` or `??` (`process.env.BASE || '/notes'`), else the expression itself.
+fn default_value<'e, 'a>(expr: &'e Expression<'a>) -> &'e Expression<'a> {
+    match expr.get_inner_expression() {
+        Expression::LogicalExpression(or)
+            if or.operator != LogicalOperator::And
+                && matches!(
+                    or.right.get_inner_expression(),
+                    Expression::StringLiteral(_)
+                ) =>
+        {
+            &or.right
+        }
+        _ => expr,
+    }
+}
+
+/// The path that a simple pattern stands for: `/^\/files\/(.+)$/` is `/files/{0}`. `None` for one
+/// that matches more than its text and its groups.
+fn pattern_path(expr: &Expression<'_>) -> Option<String> {
+    let Expression::RegExpLiteral(regex) = expr.get_inner_expression() else {
+        return None;
+    };
+    let pattern = regex.regex.pattern.text.as_str();
+    let mut rest = pattern.strip_prefix('^')?.trim_end_matches('$');
+    let (mut path, mut groups) = (String::new(), 0);
+    while let Some(first) = rest.chars().next() {
+        let after = rest.get(first.len_utf8()..)?;
+        rest = match first {
+            '\\' => {
+                let sign = after.chars().next().filter(char::is_ascii_punctuation)?;
+                path.push(sign);
+                after.get(1..)?
+            }
+            '(' if !after.starts_with('?') => {
+                let end = after.find(')')?;
+                // A group in a group, or one that is repeated.
+                let inner = after.get(..end)?;
+                let next = after.get(end + 1..)?;
+                if inner.contains('(') || next.starts_with(['?', '*', '+', '{']) {
+                    return None;
+                }
+                path.push_str(&format!("{{{groups}}}"));
+                groups += 1;
+                next
+            }
+            '/' | '-' | '_' | '~' => {
+                path.push(first);
+                after
+            }
+            other if other.is_ascii_alphanumeric() => {
+                path.push(other);
+                after
+            }
+            _ => return None,
+        };
+        // `x*`, `\/?`: more than one text.
+        if rest.starts_with(['?', '*', '+', '{']) {
+            return None;
+        }
+    }
+    path.starts_with('/').then_some(path)
 }
 
 /// A route path written as a literal, or built from literals: `urljoin(base, 'api/x')`,
@@ -3017,40 +3747,53 @@ fn note_url_parts(name: &str, init: &Expression<'_>, env: &mut Env) {
     }
 }
 
-/// The names a destructuring assignment writes: `({ file, dir: d } = body)`, `[a, ...b] = xs`.
-fn assignment_target_names(target: &AssignmentTarget<'_>, out: &mut Vec<String>) {
+/// The names a destructuring assignment writes (`({ file, dir: d } = body)`, `[a, ...b] = xs`), each
+/// with the steps to it from the assigned value, which is `way` below another one.
+fn assignment_target_names(
+    target: &AssignmentTarget<'_>,
+    way: &[Step],
+    out: &mut Vec<(String, Vec<Step>)>,
+) {
     use oxc_ast::ast::{AssignmentTargetMaybeDefault as D, AssignmentTargetProperty as P};
-    fn maybe_default(target: &D<'_>, out: &mut Vec<String>) {
+    let maybe_default = |target: &D<'_>, step: Step, out: &mut Vec<(String, Vec<Step>)>| {
+        let way: Vec<Step> = way.iter().cloned().chain([step]).collect();
         match target {
-            D::AssignmentTargetWithDefault(d) => assignment_target_names(&d.binding, out),
+            D::AssignmentTargetWithDefault(d) => assignment_target_names(&d.binding, &way, out),
             other => {
                 if let Some(target) = other.as_assignment_target() {
-                    assignment_target_names(target, out);
+                    assignment_target_names(target, &way, out);
                 }
             }
         }
-    }
+    };
     match target {
-        AssignmentTarget::AssignmentTargetIdentifier(id) => out.push(id.name.as_str().to_owned()),
+        AssignmentTarget::AssignmentTargetIdentifier(id) => {
+            out.push((id.name.as_str().to_owned(), way.to_vec()));
+        }
         AssignmentTarget::ObjectAssignmentTarget(o) => {
             for property in &o.properties {
                 match property {
                     P::AssignmentTargetPropertyIdentifier(i) => {
-                        out.push(i.binding.name.as_str().to_owned());
+                        let name = i.binding.name.as_str().to_owned();
+                        let step = Step::Name(name.clone());
+                        out.push((name, way.iter().cloned().chain([step]).collect()));
                     }
-                    P::AssignmentTargetPropertyProperty(p) => maybe_default(&p.binding, out),
+                    P::AssignmentTargetPropertyProperty(p) => {
+                        let step = prop_name(&p.name).map_or(Step::Unknown, Step::Name);
+                        maybe_default(&p.binding, step, out);
+                    }
                 }
             }
             if let Some(rest) = &o.rest {
-                assignment_target_names(&rest.target, out);
+                assignment_target_names(&rest.target, way, out);
             }
         }
         AssignmentTarget::ArrayAssignmentTarget(a) => {
             for element in a.elements.iter().flatten() {
-                maybe_default(element, out);
+                maybe_default(element, Step::Element, out);
             }
             if let Some(rest) = &a.rest {
-                assignment_target_names(&rest.target, out);
+                assignment_target_names(&rest.target, way, out);
             }
         }
         _ => {}
@@ -3280,6 +4023,242 @@ fn wrapper_auth(expr: &Expression<'_>) -> Auth {
     }
 }
 
+/// Names of a handler's first parameter that is what a client source's callback receives (a
+/// tool's arguments, a request, an event's data). A wrapper that hands the callback something of
+/// its own first (`withDb(async (db, args) => ...)`) calls it otherwise.
+const CLIENT_DATA_NAMES: [&str; 16] = [
+    "request",
+    "req",
+    "args",
+    "arguments",
+    "params",
+    "input",
+    "data",
+    "payload",
+    "event",
+    "evt",
+    "message",
+    "msg",
+    "job",
+    "e",
+    "_event",
+    "_",
+];
+
+/// Whether a function written for a wrapper takes what the registration gives a handler of
+/// `role`: a route's is `(req, res)`, `(ctx)`, `({ body }, res)`; a client source's takes the
+/// client's data first.
+fn takes_the_handlers_input(expr: &Expression<'_>, role: Role) -> bool {
+    let params = match expr.get_inner_expression() {
+        Expression::ArrowFunctionExpression(f) => &f.params,
+        Expression::FunctionExpression(f) => &f.params,
+        _ => return false,
+    };
+    let model = m();
+    let name = |index: usize| {
+        params
+            .items
+            .get(index)
+            .and_then(|p| p.pattern.get_identifier_name())
+    };
+    let destructured = params.items.first().and_then(|p| match &p.pattern {
+        BindingPattern::ObjectPattern(object) => Some(object),
+        _ => None,
+    });
+    match role {
+        Role::Route => {
+            name(0).is_some_and(|n| {
+                has(&model.request_names, n.as_str()) || has(&model.context_names, n.as_str())
+            }) || name(1).is_some_and(|n| ["res", "response", "reply"].contains(&n.as_str()))
+                || destructured.is_some_and(|object| {
+                    object
+                        .properties
+                        .iter()
+                        .any(|p| prop_name(&p.key).is_some_and(|k| has(&model.request_props, &k)))
+                })
+        }
+        Role::Client(..) => match name(0) {
+            Some(first) => CLIENT_DATA_NAMES.contains(&first.as_str()),
+            // `({ name }) => ...`; with a data name after it, the first was handed in.
+            None => {
+                destructured.is_some()
+                    && !name(1).is_some_and(|n| CLIENT_DATA_NAMES.contains(&n.as_str()))
+            }
+        },
+        _ => false,
+    }
+}
+
+/// `this.show` for `this.show.bind(this)`: the same function.
+fn unbound<'e, 'a>(expr: &'e Expression<'a>) -> &'e Expression<'a> {
+    match expr.get_inner_expression() {
+        Expression::CallExpression(call) => match call.callee.get_inner_expression() {
+            Expression::StaticMemberExpression(bind) if bind.property.name == "bind" => {
+                bind.object.get_inner_expression()
+            }
+            _ => expr,
+        },
+        _ => expr,
+    }
+}
+
+/// What answers all requests of a server that the runtime starts: `respond` in
+/// `Bun.serve({ fetch: respond })` and `Deno.serve(respond)`.
+fn runtime_server<'e, 'a>(
+    callee: &Callee,
+    arguments: &'e [Argument<'a>],
+) -> Option<&'e Expression<'a>> {
+    let Callee::Method {
+        object: Some(runtime),
+        method,
+    } = callee
+    else {
+        return None;
+    };
+    let last = arguments.last().and_then(Argument::as_expression)?;
+    match (runtime.as_str(), method.as_str()) {
+        ("Bun", "serve") => object_prop(last, &["fetch"]),
+        ("Deno", "serve") => Some(object_prop(last, &["handler"]).unwrap_or(last)),
+        _ => None,
+    }
+}
+
+/// A route that an object describes: `{ method: 'GET', path: '/notes', handler }`.
+struct RouteObject {
+    /// None named: any.
+    methods: Vec<String>,
+    path: String,
+    /// What the handler goes by.
+    handler: String,
+    /// The key that it is written under, when it is written in the object.
+    written: Option<String>,
+}
+
+/// The name of a function's first parameter.
+fn first_parameter(expr: &Expression<'_>) -> Option<String> {
+    let params = match expr.get_inner_expression() {
+        Expression::ArrowFunctionExpression(f) => &f.params,
+        Expression::FunctionExpression(f) => &f.params,
+        _ => return None,
+    };
+    let name = params.items.first()?.pattern.get_identifier_name()?;
+    Some(name.to_string())
+}
+
+/// The handler of a registration: its last argument, or the last of a list of handlers
+/// (`app.get('/a', [check, (req, res) => ...])`).
+fn handler_argument<'e, 'a>(arguments: &'e [Argument<'a>]) -> Option<&'e Expression<'a>> {
+    let last = arguments.last().and_then(Argument::as_expression)?;
+    match last.get_inner_expression() {
+        Expression::ArrayExpression(list) => list
+            .elements
+            .last()
+            .and_then(ArrayExpressionElement::as_expression)
+            .filter(|handler| {
+                is_function_value(handler) || wrapped_handler(handler, Role::Route).is_some()
+            }),
+        _ => Some(last),
+    }
+}
+
+/// The function written here that a registration gets through a wrapper, and so the handler:
+/// `app.get(path, asyncHandler(async (req, res) => ...))`,
+/// `server.setRequestHandler(schema, withTelemetry(async (request) => ...))`, also through two
+/// or three wrappers. A call with two functions, or whose function takes something else
+/// (`morgan((tokens, req, res) => ...)`), is no such wrapper.
+fn wrapped_handler<'e, 'a>(expr: &'e Expression<'a>, role: Role) -> Option<&'e Expression<'a>> {
+    let mut at = expr.get_inner_expression();
+    for _ in 0..3 {
+        let Expression::CallExpression(call) = at else {
+            return None;
+        };
+        if matches!(&call.callee, Expression::Identifier(id) if id.name == "require") {
+            return None;
+        }
+        let arguments = call
+            .arguments
+            .iter()
+            .filter_map(Argument::as_expression)
+            .map(Expression::get_inner_expression);
+        let mut functions = arguments.clone().filter(|a| {
+            matches!(
+                a,
+                Expression::ArrowFunctionExpression(_) | Expression::FunctionExpression(_)
+            )
+        });
+        match (functions.next(), functions.next()) {
+            (Some(function), None) => {
+                return takes_the_handlers_input(function, role).then_some(function);
+            }
+            (None, None) => {
+                let mut calls = arguments.filter(|a| matches!(a, Expression::CallExpression(_)));
+                match (calls.next(), calls.next()) {
+                    (Some(inner), None) => at = inner,
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// [`wrapped_handler`] for a function that gets the name of what its wrapper makes (`exports.show =
+/// asyncHandler(async (req, res) => ...)`), with the login that the wrappers ask for. A call that
+/// runs its callback on the spot (`list.map((req) => ...)`) wraps nothing, and one that registers
+/// it (`exports.notes = Router().get('/a', (req, res) => ...)`) makes a router.
+fn named_by_wrapper<'e, 'a>(expr: &'e Expression<'a>) -> Option<(&'e Expression<'a>, Auth)> {
+    let function = wrapped_handler(expr, Role::Route)?;
+    let mut auth = Auth::NoneDetected;
+    let mut at = expr.get_inner_expression();
+    while let Expression::CallExpression(call) = at {
+        let method = call.callee.get_inner_expression().as_member_expression();
+        let method = method.and_then(|member| member.static_property_name());
+        let model = m();
+        let runs_or_registers = |name: &str| {
+            model.callbacks.contains_key(name)
+                || [
+                    &model.promise_methods,
+                    &model.route_methods,
+                    &model.mount_methods,
+                    &model.route_chain_methods,
+                ]
+                .into_iter()
+                .any(|methods| has(methods, name))
+        };
+        if method
+            .and_then(|name| name.as_str())
+            .is_some_and(runs_or_registers)
+        {
+            return None;
+        }
+        auth = auth.max(wrapper_auth(at));
+        let mut calls = call
+            .arguments
+            .iter()
+            .filter_map(Argument::as_expression)
+            .map(Expression::get_inner_expression)
+            .filter(|argument| matches!(argument, Expression::CallExpression(_)));
+        match calls.next() {
+            Some(inner) => at = inner,
+            None => break,
+        }
+    }
+    Some((function, auth))
+}
+
+/// A function a wrapper was given in a callback position: walked as the handler it is.
+#[derive(Debug, Clone)]
+struct Wrapped {
+    span: Span,
+    name: Option<String>,
+    role: Role,
+    /// The login its wrappers ask for, where nothing else has noted it.
+    auth: Auth,
+    /// Named by a constant or a property: a registration that gets the function knows better.
+    by_constant: bool,
+}
+
 /// Authentication required by a route's middleware argument. Besides Express-style positional
 /// middleware, Fastify accepts lifecycle hooks in an options object:
 /// `{ onRequest: [fastify.authenticate] }`.
@@ -3379,6 +4358,88 @@ fn require_arg_ident(expr: &Expression<'_>) -> Option<String> {
         Expression::Identifier(id) => Some(id.name.as_str().to_owned()),
         _ => None,
     }
+}
+
+/// An object literal given to `send`, answered as JSON text under a JSON type: not a page,
+/// whatever is built into it. A type the response already has stays, so not after one that may be
+/// HTML ([`html_typed_response`]; one set by an earlier middleware is not seen).
+fn sent_as_json(api: &str, argument: Option<&Argument<'_>>, env: &Env) -> bool {
+    api.strip_suffix(".send")
+        .is_some_and(|response| !env.html_typed.contains(response))
+        && argument
+            .and_then(Argument::as_expression)
+            .is_some_and(|e| matches!(e.get_inner_expression(), Expression::ObjectExpression(_)))
+}
+
+/// The response a call gives a content type that may be HTML: `res.type('html')`,
+/// `res.set('Content-Type', 'text/html')` (also `setHeader`, `header`), or headers
+/// (`res.writeHead(200, { ... })`). What the code does not spell out may be HTML.
+fn html_typed_response(call: &CallExpression<'_>) -> Option<String> {
+    let member = call.callee.get_inner_expression().as_member_expression()?;
+    let mut arguments = call.arguments.iter().filter_map(Argument::as_expression);
+    let html = match member.static_property_name()?.as_str()? {
+        "type" | "contentType" => arguments.next().is_some_and(may_say_html),
+        "set" | "setHeader" | "header" => match (arguments.next(), arguments.next()) {
+            (Some(name), Some(value)) => {
+                literal_path(name).is_none_or(|name| name.eq_ignore_ascii_case("content-type"))
+                    && may_say_html(value)
+            }
+            (Some(headers), None) => may_type_html(headers),
+            _ => false,
+        },
+        "writeHead" => arguments.skip(1).any(may_type_html),
+        _ => false,
+    };
+    html.then(|| guards::path_key(receiver_of_chain(member.object())))
+        .flatten()
+}
+
+/// Whether headers may hold an HTML content type: any object the code does not write out.
+fn may_type_html(headers: &Expression<'_>) -> bool {
+    match headers.get_inner_expression() {
+        Expression::ObjectExpression(object) => {
+            object.properties.iter().any(|property| match property {
+                ObjectPropertyKind::ObjectProperty(p) => {
+                    prop_name(&p.key).is_none_or(|key| key.eq_ignore_ascii_case("content-type"))
+                        && may_say_html(&p.value)
+                }
+                ObjectPropertyKind::SpreadProperty(_) => true,
+            })
+        }
+        // A header's name read back, or a status message.
+        Expression::StringLiteral(_) => false,
+        _ => true,
+    }
+}
+
+/// `'html'`, `'text/html'`, `'application/xhtml+xml'`, or a type known only at run time.
+fn may_say_html(kind: &Expression<'_>) -> bool {
+    match kind.get_inner_expression() {
+        Expression::StringLiteral(l) => l
+            .value
+            .as_str()
+            .is_none_or(|text| text.to_ascii_lowercase().contains("htm")),
+        _ => true,
+    }
+}
+
+/// An options object whose `headers` set an HTML content type.
+fn answers_html(argument: &Argument<'_>) -> bool {
+    let Some(options) = argument.as_expression() else {
+        return false;
+    };
+    let Some(headers) = object_prop(options, &["headers"]) else {
+        return false;
+    };
+    let Expression::ObjectExpression(headers) = headers.get_inner_expression() else {
+        return false;
+    };
+    headers.properties.iter().any(|property| {
+        matches!(property, ObjectPropertyKind::ObjectProperty(p)
+            if prop_name(&p.key).is_some_and(|key| key.eq_ignore_ascii_case("content-type"))
+                && literal_path(&p.value)
+                    .is_some_and(|value| value.to_ascii_lowercase().contains("text/html")))
+    })
 }
 
 /// `{ name: value }` → value, for the first of `names` present.

@@ -41,6 +41,7 @@ pub const BUILTIN_PACKS: &[(&str, &str)] = &[
     ("archive", include_str!("../../../../packs/archive.yaml")),
     ("auth", include_str!("../../../../packs/auth.yaml")),
     ("react", include_str!("../../../../packs/react.yaml")),
+    ("angular", include_str!("../../../../packs/angular.yaml")),
     ("dom", include_str!("../../../../packs/dom.yaml")),
     (
         "prototype-pollution",
@@ -61,6 +62,7 @@ pub const BUILTIN_PACKS: &[(&str, &str)] = &[
     ("cors", include_str!("../../../../packs/cors.yaml")),
     ("upload", include_str!("../../../../packs/upload.yaml")),
     ("jwt", include_str!("../../../../packs/jwt.yaml")),
+    ("access", include_str!("../../../../packs/access.yaml")),
     (
         "mass-assignment",
         include_str!("../../../../packs/mass-assignment.yaml"),
@@ -74,6 +76,10 @@ pub const BUILTIN_PACKS: &[(&str, &str)] = &[
         include_str!("../../../../packs/llm-tools.yaml"),
     ),
     ("git-ssh", include_str!("../../../../packs/git-ssh.yaml")),
+    (
+        "headless-browser",
+        include_str!("../../../../packs/headless-browser.yaml"),
+    ),
     (
         "multipart",
         include_str!("../../../../packs/multipart.yaml"),
@@ -150,10 +156,21 @@ pub struct Pack {
     /// parameter is the model's (attacker-steerable) input.
     #[serde(default)]
     pub tool_objects: Vec<ToolObjectSpec>,
+    /// Classes that define a tool, with a method that runs it.
+    #[serde(default)]
+    pub tool_classes: Vec<ToolClassSpec>,
+    /// What shows that a repository serves a kind of client, for the conventions that hold only
+    /// there (`serving`).
+    #[serde(default)]
+    pub servers: Vec<ServerSpec>,
     /// Instances of a module family: what `axios.create()`, `simpleGit()` or `new NodeSSH()`
     /// returns is the family's client, whose methods are its sinks.
     #[serde(default)]
     pub instances: BTreeMap<String, InstanceSpec>,
+    /// Objects that a library gives out, and whose methods are sinks on such an object only (see
+    /// [`ObjectSpec`]).
+    #[serde(default)]
+    pub objects: Vec<ObjectSpec>,
     /// Query operators whose operand is compared as a value (`{ email: { $eq: x } }`), and
     /// ORM option keys that wrap the filter (`{ where: { email } }`): not NoSQL injection points.
     #[serde(default)]
@@ -191,6 +208,9 @@ pub struct Pack {
     /// Token verification calls whose secret or algorithms can make every token valid.
     #[serde(default)]
     pub token_verifiers: Vec<TokenVerifier>,
+    /// Calls that sign a token, or load the private key for it.
+    #[serde(default)]
+    pub token_signers: Vec<TokenSigner>,
     /// Sub-objects of a module that are the same family: `fs.promises`.
     #[serde(default)]
     pub module_namespaces: Vec<String>,
@@ -204,6 +224,8 @@ pub struct Pack {
     pub auth: AuthSpec,
     #[serde(default)]
     pub jsx: JsxSpec,
+    #[serde(default)]
+    pub components: Option<ComponentSpec>,
     /// Fields of a procedure's options that are client input (`params: input` sources).
     #[serde(default)]
     pub input_fields: Vec<String>,
@@ -223,6 +245,24 @@ pub struct JsxSpec {
     /// function they wrap is the component the const names.
     #[serde(default)]
     pub component_wrappers: Vec<String>,
+}
+
+/// Classes with a template of their own (Angular), and what they take from the framework's
+/// protection: a value that one of these methods trusts is markup only where a template binds it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentSpec {
+    /// The decorator of a class with a template, and the one of a function that templates call.
+    pub component: String,
+    pub pipe: String,
+    pub trusts_html: Vec<String>,
+    pub trusts_url: Vec<String>,
+    /// The properties of an element that take markup.
+    pub html_bindings: Vec<String>,
+    /// The module family of the router, whose tables say which path shows which component.
+    pub router: String,
+    /// What the code says when the router keeps the path behind a `#`.
+    pub hash_marks: Vec<String>,
 }
 
 /// How authentication shows in code.
@@ -267,6 +307,7 @@ pub enum SeverityAuth {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct MemberSource {
+    /// The object by its path (`window.location`), or `*` and the end of one, in any case.
     pub object: String,
     pub property: String,
     pub kind: String,
@@ -274,6 +315,27 @@ pub struct MemberSource {
     /// with the page's own origin): no URL-start rule (`javascript:`, open redirects) applies.
     #[serde(default)]
     pub fixed_start: bool,
+    /// The part of the address that it holds, by the name of a request's property.
+    #[serde(default)]
+    pub part: Option<String>,
+    /// Only in a file that imports something of this module family.
+    #[serde(default)]
+    pub needs: Option<String>,
+}
+
+impl MemberSource {
+    /// Whether this is the read of `property` of the object at `path`.
+    pub fn reads(&self, path: &str, property: &str) -> bool {
+        self.property == property
+            && match self.object.strip_prefix('*') {
+                Some(end) => path
+                    .len()
+                    .checked_sub(end.len())
+                    .and_then(|at| path.get(at..))
+                    .is_some_and(|own| own.eq_ignore_ascii_case(end)),
+                None => self.object == path,
+            }
+    }
 }
 
 /// An option that raises a sink's severity and the arguments it checks: `spawn(.., { shell: true })`.
@@ -299,12 +361,22 @@ pub struct SinkSpec {
     /// Methods, on any receiver (`write`) or a named one (`document.write`).
     #[serde(default)]
     pub methods: Vec<String>,
+    /// The methods are sinks only on an object of this kind (see [`Pack::objects`]).
+    #[serde(default)]
+    pub object: Option<String>,
+    /// Keys whose value is the sink, in an object that a query method is given (one that is a NoSQL
+    /// sink): `Order.find({ $where: 'this.id == ' + id })`.
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// Packages with one of which the sink is critical: stores that run `$where` inside of the app.
+    #[serde(default)]
+    pub critical_with: Vec<String>,
     /// Assignment targets: `location.href = value`.
     #[serde(default)]
     pub assign: Vec<String>,
     pub class: VulnClassName,
     pub severity: SeverityName,
-    /// `any:N`, `built:N`, `url:N`, `html:N`, `markup:N` or `object:N`.
+    /// `any:N`, `built:N`, `url:N`, `html:N`, `markup:N`, `object:N` or `field:N`.
     pub args: Vec<String>,
     /// Option keys (in a later object argument) that confine the sink: `sendFile(p, { root })`.
     #[serde(default)]
@@ -314,13 +386,26 @@ pub struct SinkSpec {
     /// external entities only then.
     #[serde(default)]
     pub enabled_by: Vec<String>,
+    /// The same for an option that is a set of flags: libxml2-wasm `fromString(xml, { option:
+    /// ParseOption.XML_PARSE_NOENT | .. })`.
+    #[serde(default)]
+    pub flags: Option<FlagsSpec>,
+    /// Only in a repository that serves this kind (see [`Pack::servers`]): what the call needs is
+    /// switched on in another place.
+    #[serde(default)]
+    pub serving: Option<String>,
     /// Names one of which the first argument must hold, compared without case, for the call to be
     /// a sink: `res.setHeader('Location', url)` sets a redirect, other headers do not.
     #[serde(default)]
     pub named: Vec<String>,
+    /// The call is a sink only when an options argument answers with HTML:
+    /// `new Response(body, { headers: { 'content-type': 'text/html' } })`.
+    #[serde(default)]
+    pub html_response: bool,
     /// The keys of an object-literal argument that carry the URL a `url:N` rule checks, in place
-    /// of the request-option keys (`res.writeHead(302, { Location: url })`), or the object a
-    /// `whole:N` rule checks (`prisma.user.create({ data: req.body })`).
+    /// of the request-option keys (`res.writeHead(302, { Location: url })`), the object a
+    /// `whole:N` rule checks (`prisma.user.create({ data: req.body })`), or the option a `field:N`
+    /// rule checks.
     #[serde(default)]
     pub option_keys: Vec<String>,
     #[serde(default)]
@@ -343,6 +428,19 @@ pub struct SinkSpec {
     /// attacker's when they chose that URL's start (`await fetch(url)`).
     #[serde(default)]
     pub result: Option<String>,
+}
+
+/// See [`SinkSpec::flags`].
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FlagsSpec {
+    /// The option that holds the set.
+    pub option: String,
+    /// One of these must be in it, by name.
+    pub any: Vec<String>,
+    /// And none of these.
+    #[serde(default)]
+    pub none: Vec<String>,
 }
 
 /// A secondary argument rule with its own severity.
@@ -379,6 +477,9 @@ pub struct RequestSpec {
     /// Request properties that can hold objects (parsed JSON bodies, `qs` queries).
     #[serde(default)]
     pub object_props: Vec<String>,
+    /// Methods of a request that give its whole parsed body: `await req.json()`.
+    #[serde(default)]
+    pub whole_methods: Vec<String>,
     /// Properties holding uploads, whose `upload_server_fields` the server chooses.
     #[serde(default)]
     pub upload_objects: Vec<String>,
@@ -557,6 +658,24 @@ pub struct ClientSource {
     /// upload's temporary `path`.
     #[serde(default)]
     pub server_fields: Vec<String>,
+    /// Only in a repository that serves this kind by another sign (see [`Pack::servers`]):
+    /// `registerTool(name, options, handler)`, a helper of the project's own.
+    #[serde(default)]
+    pub serving: bool,
+}
+
+/// What shows that a repository serves clients of a kind: a registration of that kind on a server,
+/// or the server it makes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerSpec {
+    pub kind: String,
+    /// Classes whose instance is such a server: `new McpServer(..)`.
+    #[serde(default)]
+    pub new: Vec<String>,
+    /// Functions whose call does it: `xmlRegisterFsInputProviders()` lets an XML parser read files.
+    #[serde(default)]
+    pub calls: Vec<String>,
 }
 
 /// A library call that opens an archive whose entries' names it checks (no absolute path, no
@@ -632,6 +751,13 @@ pub struct Propagation {
     pub build_methods: Vec<String>,
     #[serde(default)]
     pub iteration_methods: Vec<String>,
+    /// Methods that send what their receiver gives through the functions they are called with
+    /// (`source.pipe(...)`), and the makers of such functions whose result is what their callback
+    /// returns (`map((p) => p.q)`); any other one hands the value on.
+    #[serde(default)]
+    pub stream_methods: Vec<String>,
+    #[serde(default)]
+    pub stream_maps: Vec<String>,
     #[serde(default)]
     pub pass_globals: Vec<String>,
     /// The `pass_globals` whose result can be an object built from the text (`JSON.parse`):
@@ -725,6 +851,56 @@ pub struct InstanceSpec {
     pub fluent: Vec<String>,
 }
 
+/// An object that a library gives out: the page of a headless browser. It is made deep inside of a
+/// library's own objects (`(await browser.newContext()).newPage()`), so it is known by what makes it,
+/// by its type, or by methods that nothing else has, and only in a project that has the library.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObjectSpec {
+    /// What sinks and helpers call it.
+    pub kind: String,
+    /// The module family it comes from ...
+    #[serde(default)]
+    pub module: String,
+    /// ... or the packages, when no pack needs their functions.
+    #[serde(default)]
+    pub packages: Vec<String>,
+    /// Classes, by their last name, whose `new` is one: `new Datastore(options)`, `new MarsDB.Collection('orders')`.
+    #[serde(default)]
+    pub classes: Vec<String>,
+    /// Methods that return one, whatever they are called on ...
+    pub made_by: Vec<String>,
+    /// ... or a list of them.
+    #[serde(default)]
+    pub listed_by: Vec<String>,
+    /// The names of its types in the library's modules (`page: Page`).
+    #[serde(default)]
+    pub types: Vec<String>,
+    /// Methods that only it has: a value whose origin is not seen is one where the file calls one
+    /// of them on it.
+    #[serde(default)]
+    pub shown_by: Vec<String>,
+    /// How a program checks all that the object asks for.
+    #[serde(default)]
+    pub checked_by: Option<CheckedBy>,
+}
+
+/// A handler for the requests of an object that refuses some of them by their address.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckedBy {
+    /// Methods that take the handler, on the object or on what makes it.
+    pub listeners: Vec<String>,
+    /// The method with which it refuses a request.
+    pub refusal: String,
+    /// Words in the name of a check that it calls ...
+    pub words: Vec<String>,
+    /// ... with something else than these properties of the request.
+    pub not_about: Vec<String>,
+    /// Parts of an address that it compares.
+    pub parts: Vec<String>,
+}
+
 /// An LLM tool definition (see [`Pack::tool_objects`]).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -744,6 +920,43 @@ pub struct ToolObjectSpec {
     #[serde(default)]
     pub name_keys: Vec<String>,
     pub kind: String,
+    /// Only in a repository that serves this kind (see [`Pack::servers`]). Such an object must have
+    /// a name, of its own or as the key it stands under, and its handler may be given by name.
+    #[serde(default)]
+    pub serving: bool,
+    /// Keys of an object inside that holds the schema and the name: `{ definition: { name,
+    /// inputSchema }, handler }`.
+    #[serde(default)]
+    pub definition_keys: Vec<String>,
+    /// First parameters that are the program's own, before the arguments: `(ctx, args) => ...`.
+    #[serde(default)]
+    pub context_params: Vec<String>,
+    /// Not in a project that depends on one of these: with a model's client of its own, the tool
+    /// is as likely its agent's.
+    #[serde(default)]
+    pub unless_packages: Vec<String>,
+}
+
+/// A class that defines a tool (see [`Pack::tool_classes`]): `class Run extends MCPTool { name =
+/// 'run'; async execute(input) { ... } }`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolClassSpec {
+    /// Its base class ...
+    #[serde(default)]
+    pub extends: Vec<String>,
+    /// ... or a field that only a tool has (`inputSchema`).
+    #[serde(default)]
+    pub fields: Vec<String>,
+    /// The methods that take the tool's arguments.
+    pub methods: Vec<String>,
+    #[serde(default)]
+    pub name_keys: Vec<String>,
+    #[serde(default)]
+    pub context_params: Vec<String>,
+    pub kind: String,
+    #[serde(default)]
+    pub serving: bool,
 }
 
 /// A service worker (see [`Pack::service_worker`]): `self.addEventListener('fetch', ...)`.
@@ -911,6 +1124,7 @@ pub enum VulnClassName {
     OpenRedirect,
     UnsafeReflection,
     Redos,
+    BrokenAccessControl,
 }
 
 impl VulnClassName {
@@ -933,6 +1147,7 @@ impl VulnClassName {
             Self::OpenRedirect => VulnClass::OpenRedirect,
             Self::UnsafeReflection => VulnClass::UnsafeReflection,
             Self::Redos => VulnClass::Redos,
+            Self::BrokenAccessControl => VulnClass::BrokenAccessControl,
         }
     }
 }
@@ -949,6 +1164,18 @@ pub struct UrlAttributesSpec {
     /// Element methods that set an attribute by name: `a.setAttribute('href', v)`.
     #[serde(default)]
     pub setters: Vec<String>,
+    /// The packages whose JSX elements take no script URL, from a major version on.
+    #[serde(default)]
+    pub jsx_checked_from: Vec<CheckedFrom>,
+}
+
+/// From a major version of a package on, its elements check the URL themselves: React 19 puts an
+/// error in the place of `javascript:`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckedFrom {
+    pub package: String,
+    pub major: u64,
 }
 
 /// A severity cap for a source kind that holds unless the repository constructs one of
@@ -1000,6 +1227,40 @@ pub struct TokenVerifier {
     /// The argument holding the options (`algorithms`).
     #[serde(default)]
     pub options_arg: Option<usize>,
+    /// Only a call with so many arguments: `jws.verify(token, key)` has another meaning than
+    /// `jws.verify(token, algorithm, key)`.
+    #[serde(default)]
+    pub arguments: Option<usize>,
+    /// Versions of the module before this one take a token without a signature (`alg: none`),
+    /// whatever the key is.
+    #[serde(default)]
+    pub unsigned_below: Option<String>,
+    /// Versions of the module before this one let the token choose its algorithm: signed `HS256`
+    /// with the text of the public key it is valid.
+    #[serde(default)]
+    pub public_key_below: Option<String>,
+}
+
+impl TokenVerifier {
+    /// The call makes a middleware, which checks the token of each request later.
+    pub fn makes_middleware(&self) -> bool {
+        self.options_arg == Some(0)
+    }
+}
+
+/// A call that signs a token (`jwt.sign(payload, key)`), or that loads the key for one
+/// (`importPKCS8(pem, 'RS256')`): where its private key is.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TokenSigner {
+    pub module: String,
+    pub exports: Vec<String>,
+    /// The argument holding the key.
+    #[serde(default)]
+    pub key_arg: Option<usize>,
+    /// The options of the first argument holding the key.
+    #[serde(default)]
+    pub key_options: Vec<String>,
 }
 
 /// `unless_new` anywhere (`new StreamableHTTPServerTransport(..)`).
@@ -1018,6 +1279,7 @@ pub struct UrlAttributes {
     pub sink: Sink,
     pub tags: BTreeMap<String, Vec<String>>,
     pub setters: Vec<String>,
+    pub jsx_checked_from: Vec<CheckedFrom>,
 }
 
 /// [`LocalCapSpec`], resolved.
@@ -1077,6 +1339,15 @@ pub enum ArgRule {
     /// `req.query`, an alias of one, or an object literal that spreads one), not a field read
     /// from it: `User.create(req.body)`, never `User.create({ name: req.body.name })`.
     Whole(usize),
+    /// A field of an options object, one of the sink's `option_keys`, that the client can set: by
+    /// that name, or in a whole request object that nothing overwrites (`res.render('page', req.body)`
+    /// brings Handlebars its `layout`).
+    Field(usize),
+    /// A filter that names a record by its id and says nothing of an owner: `{ where: { id } }`,
+    /// `{ _id: id }`, `eq(notes.id, id)`, or the name of the column before the value (`'id', id`).
+    Record(usize),
+    /// The id of a record: `findById(id)`.
+    RecordId(usize),
 }
 
 impl ArgRule {
@@ -1094,6 +1365,9 @@ impl ArgRule {
             "object-after-name" => Self::ObjectAfterName(index),
             "fragment" => Self::Fragment(index),
             "whole" => Self::Whole(index),
+            "field" => Self::Field(index),
+            "record" => Self::Record(index),
+            "record-id" => Self::RecordId(index),
             _ => return None,
         })
     }
@@ -1108,8 +1382,14 @@ pub struct Sink {
     pub confined_by: Vec<String>,
     /// See [`SinkSpec::enabled_by`].
     pub enabled_by: Vec<String>,
+    /// See [`SinkSpec::flags`].
+    pub flags: Option<FlagsSpec>,
+    /// See [`SinkSpec::serving`].
+    pub serving: Option<String>,
     /// See [`SinkSpec::named`].
     pub named: Vec<String>,
+    /// See [`SinkSpec::html_response`].
+    pub html_response: bool,
     /// See [`SinkSpec::option_keys`].
     pub option_keys: Vec<String>,
     /// (option, severity, rules)
@@ -1121,6 +1401,8 @@ pub struct Sink {
     pub cleared_by: Vec<VulnClass>,
     /// See [`SinkSpec::requires`].
     pub requires: Vec<String>,
+    /// See [`SinkSpec::critical_with`].
+    pub critical_with: Vec<String>,
     /// See [`SinkSpec::result`]: the call returns the response of its URL.
     pub response: bool,
 }
@@ -1135,10 +1417,16 @@ pub struct Model {
     /// Further sinks of other classes on a method that already has one (`res.setHeader` sets a
     /// redirect or a CORS grant, by its header name): each is checked as well.
     pub(crate) extra_method_sinks: BTreeMap<String, Vec<Sink>>,
+    /// Sinks of a method on an object of a library: method -> (kind of the object, sink).
+    pub(crate) object_sinks: BTreeMap<String, Vec<(String, Sink)>>,
+    /// Sinks by the key of an object (see [`SinkSpec::keys`]).
+    pub(crate) key_sinks: BTreeMap<String, Sink>,
     pub(crate) assign_sinks: BTreeMap<String, Sink>,
     pub request_names: Vec<String>,
     pub request_props: Vec<String>,
     pub request_methods: Vec<String>,
+    /// See [`RequestSpec::whole_methods`].
+    pub whole_methods: Vec<String>,
     pub upload_server_fields: Vec<String>,
     pub context_names: Vec<String>,
     pub hono_context_names: Vec<String>,
@@ -1192,12 +1480,18 @@ pub struct Model {
     pub service_worker: ServiceWorkerSpec,
     pub stored: StoredSpec,
     pub tool_objects: Vec<ToolObjectSpec>,
+    pub tool_classes: Vec<ToolClassSpec>,
+    pub servers: Vec<ServerSpec>,
     pub instances: BTreeMap<String, InstanceSpec>,
+    pub objects: Vec<ObjectSpec>,
     pub jsx_html_props: Vec<String>,
     pub jsx_html_value_keys: Vec<String>,
     pub component_wrappers: Vec<String>,
     pub props_kind: Option<String>,
     pub page_kinds: Vec<String>,
+    pub stream_methods: Vec<String>,
+    pub stream_maps: Vec<String>,
+    pub components: Option<ComponentSpec>,
     pub pass_globals: Vec<String>,
     pub object_globals: Vec<String>,
     pub clearing: Vec<String>,
@@ -1242,6 +1536,7 @@ pub struct Model {
     pub cross_origin_factories: Vec<CrossOriginFactory>,
     pub upload_storages: Vec<UploadStorage>,
     pub token_verifiers: Vec<TokenVerifier>,
+    pub token_signers: Vec<TokenSigner>,
     pub module_namespaces: Vec<String>,
     pub url_option_keys: Vec<String>,
     pub module_pass: Vec<String>,
@@ -1295,6 +1590,17 @@ impl Model {
                 model.errors.push(error);
             }
         }
+        let of_objects = model.object_sinks.values().flatten();
+        let mut unknown: Vec<&String> = of_objects
+            .map(|(kind, _)| kind)
+            .filter(|kind| model.object(kind).is_none())
+            .collect();
+        unknown.dedup();
+        let unknown = unknown
+            .iter()
+            .map(|kind| format!("a sink of an object that no pack describes: {kind}"));
+        let unknown: Vec<String> = unknown.collect();
+        model.errors.extend(unknown);
         model
     }
 
@@ -1425,7 +1731,10 @@ impl Model {
                 args,
                 confined_by: spec.confined_by.clone(),
                 enabled_by: spec.enabled_by.clone(),
+                flags: spec.flags.clone(),
+                serving: spec.serving.clone(),
                 named: spec.named.clone(),
+                html_response: spec.html_response,
                 option_keys: spec.option_keys.clone(),
                 escalate,
                 also: spec
@@ -1441,9 +1750,15 @@ impl Model {
                 ignore_kinds: spec.ignore_kinds.clone(),
                 cleared_by: spec.cleared_by.iter().map(|c| c.class()).collect(),
                 requires: spec.requires.clone(),
+                critical_with: spec.critical_with.clone(),
                 response: spec.result.as_deref() == Some("url"),
             };
             self.sink_packages.extend(spec.requires.iter().cloned());
+            self.sink_packages
+                .extend(spec.critical_with.iter().cloned());
+            for key in &spec.keys {
+                self.key_sinks.insert(key.clone(), sink.clone());
+            }
             if let Some(module) = &spec.module {
                 for export in &spec.exports {
                     self.module_sinks
@@ -1454,6 +1769,11 @@ impl Model {
                 self.global_sinks.insert(name.clone(), sink.clone());
             }
             for name in &spec.methods {
+                if let Some(kind) = &spec.object {
+                    let sinks = self.object_sinks.entry(name.clone()).or_default();
+                    sinks.push((kind.clone(), sink.clone()));
+                    continue;
+                }
                 match self.method_sinks.get(name) {
                     Some(existing) if existing.class != sink.class => {
                         self.extra_method_sinks
@@ -1474,6 +1794,7 @@ impl Model {
         self.request_names.extend(r.names);
         self.request_props.extend(r.props);
         self.request_methods.extend(r.methods);
+        self.whole_methods.extend(r.whole_methods);
         self.upload_server_fields.extend(r.upload_server_fields);
         self.context_names.extend(r.context_names);
         self.hono_context_names.extend(r.hono_context_names);
@@ -1545,12 +1866,27 @@ impl Model {
             .extend(pack.sanitizers.assertion_prefixes);
         self.route_verbs
             .extend(pack.routes.verbs.iter().map(|v| v.to_ascii_lowercase()));
+        self.sink_packages.extend(
+            pack.tool_objects
+                .iter()
+                .flat_map(|spec| spec.unless_packages.iter().cloned()),
+        );
         self.tool_objects.extend(pack.tool_objects);
+        self.tool_classes.extend(pack.tool_classes);
+        self.servers.extend(pack.servers);
         for (family, spec) in pack.instances {
             let entry = self.instances.entry(family).or_default();
             entry.factories.extend(spec.factories);
             entry.classes.extend(spec.classes);
             entry.fluent.extend(spec.fluent);
+        }
+        for object in pack.objects {
+            let of_it = self.modules.iter();
+            let of_it = of_it.filter(|(_, family)| **family == object.module);
+            self.sink_packages
+                .extend(of_it.map(|(package, _)| package.clone()));
+            self.sink_packages.extend(object.packages.iter().cloned());
+            self.objects.push(object);
         }
         if let Some(worker) = pack.service_worker {
             self.service_worker
@@ -1578,17 +1914,22 @@ impl Model {
                     args: vec![ArgRule::UrlPrefix(0)],
                     confined_by: Vec::new(),
                     enabled_by: Vec::new(),
+                    flags: None,
+                    serving: None,
                     named: Vec::new(),
+                    html_response: false,
                     option_keys: Vec::new(),
                     escalate: None,
                     also: Vec::new(),
                     ignore_kinds: Vec::new(),
                     cleared_by: Vec::new(),
                     requires: Vec::new(),
+                    critical_with: Vec::new(),
                     response: false,
                 },
                 tags: spec.tags,
                 setters: spec.setters,
+                jsx_checked_from: spec.jsx_checked_from,
             });
         }
         self.validators.extend(pack.sanitizers.validators);
@@ -1634,6 +1975,9 @@ impl Model {
         self.scalar_kinds.extend(r.scalar_kinds);
         self.scalar_props_from.extend(r.scalar_props_from);
         self.member_sources.extend(pack.member_sources);
+        self.stream_methods.extend(pack.propagation.stream_methods);
+        self.stream_maps.extend(pack.propagation.stream_maps);
+        self.components = pack.components.or(self.components.take());
         for (kind, cap) in pack.severity_caps {
             self.severity_caps.insert(kind, cap.severity());
         }
@@ -1649,6 +1993,7 @@ impl Model {
             .extend(pack.cross_origin_factories);
         self.upload_storages.extend(pack.upload_storages);
         self.token_verifiers.extend(pack.token_verifiers);
+        self.token_signers.extend(pack.token_signers);
         self.module_namespaces.extend(pack.module_namespaces);
         self.url_option_keys.extend(pack.url_option_keys);
         self.module_pass.extend(pack.module_pass);
@@ -1717,6 +2062,25 @@ impl Model {
         self.extra_method_sinks
             .get(method)
             .map_or(&[], Vec::as_slice)
+    }
+
+    /// The sinks that a method is on an object of a library, with the kind of that object.
+    pub fn object_sinks(&self, method: &str) -> &[(String, Sink)] {
+        self.object_sinks.get(method).map_or(&[], Vec::as_slice)
+    }
+
+    /// Whether a method of this name asks a NoSQL store: its first argument is a filter.
+    pub fn is_nosql_query(&self, method: &str) -> bool {
+        self.method_sink(method)
+            .into_iter()
+            .chain(self.extra_method_sinks(method))
+            .chain(self.object_sinks(method).iter().map(|(_, sink)| sink))
+            .any(|sink| sink.class == VulnClass::NosqlInjection)
+    }
+
+    /// The kind of library object that `kind` names.
+    pub fn object(&self, kind: &str) -> Option<&ObjectSpec> {
+        self.objects.iter().find(|object| object.kind == kind)
     }
 
     /// The sink an assignment to `target` (an access path) is.
@@ -1800,6 +2164,12 @@ impl Model {
                         self.extra_method_sinks
                             .iter()
                             .filter(|(_, sinks)| sinks.iter().any(|sink| sink.class == class))
+                            .map(|(name, _)| name),
+                    )
+                    .chain(
+                        self.object_sinks
+                            .iter()
+                            .filter(|(_, sinks)| sinks.iter().any(|(_, s)| s.class == class))
                             .map(|(name, _)| name),
                     )
                     .map(|name| {
@@ -1913,5 +2283,9 @@ mod tests {
     fn a_bad_pack_is_reported_not_dropped() {
         let model = Model::from_packs([("bad", "name: bad\nsinks: [{class: nope}]\n")]);
         assert_eq!(model.errors.len(), 1);
+        let sink = "{object: tab, methods: [goto], class: ssrf, severity: high, args: ['url:0']}";
+        let text = format!("name: bad\nsinks: [{sink}]\n");
+        let model = Model::from_packs([("bad", text.as_str())]);
+        assert_eq!(model.errors.len(), 1, "{:?}", model.errors);
     }
 }

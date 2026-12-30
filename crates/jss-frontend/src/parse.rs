@@ -112,9 +112,40 @@ pub fn parse_with(allocator: &Allocator, source: &str, source_type: SourceType) 
     }
 }
 
+/// How many syntax errors `source` has as the kind of file that `name` says, `None` for no source file or
+/// a parse that gave up. On a stack of its own, as large as such a text can need.
+pub fn syntax_errors(name: &str, source: &str) -> Option<usize> {
+    let kind = SourceKind::from_file_name(std::ffi::OsStr::new(name))?;
+    let stack = crate::process::parser_stack_bound(source.as_bytes());
+    let count = || {
+        let allocator = Allocator::default();
+        let outcome = parse_with(&allocator, source, source_type(kind, PackageType::CommonJs));
+        (!outcome.fatal).then_some(outcome.syntax_errors)
+    };
+    std::thread::scope(|scope| {
+        let parser = std::thread::Builder::new().stack_size(stack);
+        parser.spawn_scoped(scope, count).ok()?.join().ok()?
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_errors_of_a_text_are_counted_by_the_name_of_its_file() {
+        assert_eq!(syntax_errors("src/a.ts", "const a: number = 1;"), Some(0));
+        assert_eq!(syntax_errors("a.tsx", "const a = <b>{c}</b>;"), Some(0));
+        assert_eq!(
+            syntax_errors("a.js", "const a = <b>{c}</b>; return a"),
+            Some(0)
+        );
+        assert_ne!(syntax_errors("a.js", "const a = (1;"), Some(0));
+        assert_eq!(syntax_errors("a.py", "a = 1"), None);
+        // Deeper than the stack of a caller would bear.
+        let deep = format!("a = {}1{};", "(".repeat(20_000), ")".repeat(20_000));
+        assert_eq!(syntax_errors("a.js", &deep), Some(0));
+    }
 
     fn st(kind: SourceKind) -> SourceType {
         source_type(kind, PackageType::CommonJs)

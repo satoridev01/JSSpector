@@ -36,10 +36,18 @@ pub enum Fact {
     NoLeadingDash,
     /// A relative path known not to climb (`rel.startsWith('..')` was false): the walker
     /// turns it into containment of what `rel` was computed from (`path.relative(base, file)`).
+    /// Also the parts of a path (`file.split('/')`), none of which is `..`.
     NoUpward,
+    /// Not `..` itself (`rel === '..'` was false), and not something below it
+    /// (`rel.startsWith('../')` was false): each says little, both together [`Fact::NoUpward`].
+    NotParent,
+    NotBelowParent,
     /// Equal to a value the server holds: a constant (`x === 'a'`) or a member of a set it
     /// holds (`HOSTS.has(x)`). Clean for every class; for a URL's host, the URL goes there.
     Allowed,
+    /// An address that passed a check which other hosts pass too: where the test stands, and
+    /// what it asks ([`jss_core::LooseCheck::note`]).
+    Loose(u32, String),
 }
 
 thread_local! {
@@ -185,7 +193,34 @@ pub fn facts(test: &Expression<'_>, truth: bool, out: &mut Vec<(String, Fact)>) 
                 BinaryOperator::StrictInequality | BinaryOperator::Inequality
             );
             if !(equal && truth || unequal && !truth) {
+                for (a, other) in [(&b.left, &b.right), (&b.right, &b.left)] {
+                    if parent_marker(other)
+                        && (equal || unequal)
+                        && let Some(key) = path_key(a)
+                    {
+                        out.push((key, Fact::NotParent));
+                    }
+                }
                 return;
+            }
+            // `p.indexOf(base + path.sep) === 0` is `p.startsWith(base + path.sep)`. Without a
+            // separator a sibling of the base passes, and it is left to be reported.
+            for (a, other) in [(&b.left, &b.right), (&b.right, &b.left)] {
+                if let Expression::CallExpression(call) = a.get_inner_expression()
+                    && let Expression::NumericLiteral(zero) = other.get_inner_expression()
+                    && zero.value == 0.0
+                    && call.arguments.len() == 1
+                    && let Some(member) = call.callee.get_inner_expression().as_member_expression()
+                    && member
+                        .static_property_name()
+                        .is_some_and(|n| n.as_str() == Some("indexOf"))
+                    && let Some(key) = path_key(member.object())
+                    && let Some(base) = call.arguments.first().and_then(Argument::as_expression)
+                    && separator_end(base).is_some()
+                {
+                    begins_with(key, Some(base.get_inner_expression()), out);
+                    return;
+                }
             }
             // `typeof x === 'string'`
             for (a, other) in [(&b.left, &b.right), (&b.right, &b.left)] {
@@ -196,6 +231,19 @@ pub fn facts(test: &Expression<'_>, truth: bool, out: &mut Vec<(String, Fact)>) 
                     && let Some(key) = path_key(&u.argument)
                 {
                     out.push((key, Fact::Scalar));
+                    return;
+                }
+            }
+            // `path.basename(name) === name`: the call would have changed anything else.
+            for (a, other) in [(&b.left, &b.right), (&b.right, &b.left)] {
+                if let Expression::CallExpression(call) = a.get_inner_expression()
+                    && let Some(key) = path_key(other)
+                    && first_key(call).as_ref() == Some(&key)
+                    && let Some((name, qualified)) = callee_names(call)
+                    && (has(&model().clearing, &name)
+                        || qualified.is_some_and(|q| has(&model().clearing, &q)))
+                {
+                    out.push((key, Fact::Clean(named_mask(&name, None))));
                     return;
                 }
             }
@@ -215,7 +263,7 @@ pub fn facts(test: &Expression<'_>, truth: bool, out: &mut Vec<(String, Fact)>) 
 }
 
 /// `facts` without repeats, first occurrence kept.
-fn dedup(facts: &mut Vec<(String, Fact)>) {
+pub fn dedup(facts: &mut Vec<(String, Fact)>) {
     let mut seen: Vec<(String, Fact)> = Vec::with_capacity(facts.len());
     facts.retain(|fact| {
         if seen.contains(fact) {
@@ -314,12 +362,35 @@ fn word_mask(lower: &str) -> ClassMask {
     scoped_mask(|list| list.iter().any(|w| lower.contains(w.as_str()))).unwrap_or(ALL)
 }
 
-/// The access path of a call's first argument.
+/// The access path of a call's first argument, also as a text: `RE.test(String(name || ''))`.
 fn first_key(call: &oxc_ast::ast::CallExpression<'_>) -> Option<String> {
-    call.arguments
-        .first()
-        .and_then(Argument::as_expression)
-        .and_then(path_key)
+    text_key(call.arguments.first()?.as_expression()?)
+}
+
+/// The access path of a value or of its text: `name` for `String(name || '')`.
+pub fn text_key(value: &Expression<'_>) -> Option<String> {
+    let mut argument = value;
+    for _ in 0..4 {
+        argument = match argument.get_inner_expression() {
+            Expression::CallExpression(text)
+                if text.arguments.len() == 1
+                    && matches!(&text.callee, Expression::Identifier(id) if id.name == "String") =>
+            {
+                text.arguments.first()?.as_expression()?
+            }
+            Expression::LogicalExpression(or)
+                if or.operator != LogicalOperator::And
+                    && matches!(
+                        or.right.get_inner_expression(),
+                        Expression::StringLiteral(_)
+                    ) =>
+            {
+                &or.left
+            }
+            _ => break,
+        };
+    }
+    path_key(argument)
 }
 
 /// A validator call that returned true: `isValid(x)`, `/^\w+$/.test(x)`, `ALLOWED.includes(x)`,
@@ -338,7 +409,9 @@ fn validator_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String
         let pattern = regex.regex.pattern.text.as_str();
         let classes = match anchored_allowlist(pattern, &regex.regex.flags.to_string()) {
             Some(set) => mask(&set),
-            None if fixed_origin_regex(pattern) => class_bit(VulnClass::Ssrf),
+            None if fixed_origin_regex(pattern) => {
+                class_bit(VulnClass::Ssrf) | class_bit(VulnClass::OpenRedirect)
+            }
             None if local_path_regex(pattern) => class_bit(VulnClass::OpenRedirect),
             None => 0,
         };
@@ -347,6 +420,10 @@ fn validator_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String
         {
             out.push((key, Fact::Clean(classes)));
         }
+        return;
+    }
+    // `parts.every((part) => part !== '..')`
+    if name == "every" && no_part_climbs(call, true, out) {
         return;
     }
     // A function of ours is judged by its body (its predicate summary), not its name.
@@ -383,7 +460,7 @@ fn validator_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String
                         ))
             });
         for argument in call.arguments.iter().take(count) {
-            let Some(key) = argument.as_expression().and_then(path_key) else {
+            let Some(key) = argument.as_expression().and_then(text_key) else {
                 continue;
             };
             if classes == 0 {
@@ -406,39 +483,44 @@ fn validator_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String
             .first()
             .and_then(Argument::as_expression)
             .map(Expression::get_inner_expression);
-        let classes = match argument {
-            // `v.match(/^\d+$/)`
-            Some(Expression::RegExpLiteral(regex)) => anchored_allowlist(
-                regex.regex.pattern.text.as_str(),
-                &regex.regex.flags.to_string(),
-            )
-            .map(|set| mask(&set)),
-            // `url.startsWith('https://api.example.com/')`: the origin is fixed; a bare scheme
-            // or a relative prefix (`'uploads/'` on raw input) proves nothing.
-            Some(Expression::StringLiteral(literal)) => literal
-                .value
-                .as_str()
-                .filter(|text| fixed_origin(text))
-                .map(|_| class_bit(VulnClass::Ssrf) | class_bit(VulnClass::OpenRedirect)),
-            // `resolved.startsWith(base + path.sep)`: contained in a base directory, if the base
-            // is not the attacker's (checked where the fact is learned). Without a separator a
-            // sibling sharing the base's name passes too (`/srv/data` is a prefix of
-            // `/srv/data-old/x`): accepted for paths, where the base's own name limits it. An
-            // origin must end with its `/` (`https://api.example.com` is a prefix of
-            // `https://api.example.com.evil.net/`).
-            Some(base) => {
-                let mut classes = class_bit(VulnClass::PathTraversal);
-                if separator_end(base) == Some('/') {
-                    classes |= class_bit(VulnClass::Ssrf) | class_bit(VulnClass::OpenRedirect);
-                }
-                out.push((key, Fact::Contained(classes, base_keys(base))));
-                return;
+        begins_with(key, argument, out);
+    }
+}
+
+/// What holds of `key` once it begins with (or matches) `argument`.
+fn begins_with(key: String, argument: Option<&Expression<'_>>, out: &mut Vec<(String, Fact)>) {
+    let classes = match argument {
+        // `v.match(/^\d+$/)`
+        Some(Expression::RegExpLiteral(regex)) => anchored_allowlist(
+            regex.regex.pattern.text.as_str(),
+            &regex.regex.flags.to_string(),
+        )
+        .map(|set| mask(&set)),
+        // `url.startsWith('https://api.example.com/')`: the origin is fixed; a bare scheme
+        // or a relative prefix (`'uploads/'` on raw input) proves nothing.
+        Some(Expression::StringLiteral(literal)) => literal
+            .value
+            .as_str()
+            .filter(|text| fixed_origin(text))
+            .map(|_| class_bit(VulnClass::Ssrf) | class_bit(VulnClass::OpenRedirect)),
+        // `resolved.startsWith(base + path.sep)`: contained in a base directory, if the base
+        // is not the attacker's (checked where the fact is learned). Without a separator a
+        // sibling sharing the base's name passes too (`/srv/data` is a prefix of
+        // `/srv/data-old/x`): accepted for paths, where the base's own name limits it. An
+        // origin must end with its `/` (`https://api.example.com` is a prefix of
+        // `https://api.example.com.evil.net/`).
+        Some(base) => {
+            let mut classes = class_bit(VulnClass::PathTraversal);
+            if separator_end(base) == Some('/') {
+                classes |= class_bit(VulnClass::Ssrf) | class_bit(VulnClass::OpenRedirect);
             }
-            None => None,
-        };
-        if let Some(classes) = classes.filter(|c| *c != 0) {
-            out.push((key, Fact::Clean(classes)));
+            out.push((key, Fact::Contained(classes, base_keys(base))));
+            return;
         }
+        None => None,
+    };
+    if let Some(classes) = classes.filter(|c| *c != 0) {
+        out.push((key, Fact::Clean(classes)));
     }
 }
 
@@ -571,6 +653,22 @@ fn fixed_origin_regex(pattern: &str) -> bool {
         })
         && !host.contains(".*")
         && !host.contains(".+")
+        && !any_dot_inside(host)
+}
+
+/// Whether a dot that admits any character stands before the last dot of a host: `www.good\.example`
+/// matches `wwwxgood.example`. In place of the last one there is no host that somebody can have.
+fn any_dot_inside(host: &str) -> bool {
+    let mut open = false;
+    let mut escaped = false;
+    for c in host.chars() {
+        if c == '.' && open {
+            return true;
+        }
+        open |= c == '.' && !escaped;
+        escaped = c == '\\' && !escaped;
+    }
+    false
 }
 
 /// `isX`, `hasX`, `canX`, `checkX`...: a name that reads as a yes/no question.
@@ -651,6 +749,25 @@ fn rejecter_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String,
         }
         return;
     }
+    // `parts.some((part) => part === '..')` was false.
+    if name == "some" && no_part_climbs(call, false, out) {
+        return;
+    }
+    // `rel.startsWith('..' + path.sep)` was false, `part.startsWith('.')` was.
+    if has(&model().upward_checks, &name)
+        && let Some(start) = call.arguments.first().and_then(Argument::as_expression)
+        && let Some(member) = callee.as_member_expression()
+        && let Some(key) = path_key(member.object())
+    {
+        if below_parent_marker(start) {
+            out.push((key, Fact::NotBelowParent));
+            return;
+        }
+        if matches!(start, Expression::StringLiteral(dot) if dot.value.as_str() == Some(".")) {
+            out.push((key, Fact::NotParent));
+            return;
+        }
+    }
     // `rel.startsWith('..')` was false: `rel` does not climb. Computed in place
     // (`path.relative(base, file).startsWith('..')`): `file` is inside `base`.
     if has(&model().upward_checks, &name)
@@ -704,6 +821,24 @@ fn rejecter_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String,
             .as_str()
             .is_some_and(|m| model().rejected_markers.iter().any(|r| m == r.as_str()))
         && let Some(member) = callee.as_member_expression()
+        && let Some((key, parts)) = path_or_parts(member.object())
+    {
+        out.push((
+            key.clone(),
+            Fact::Clean(class_bit(VulnClass::PathTraversal)),
+        ));
+        // `parts.includes('..')`: nor does the path that they were cut from.
+        if !parts && marker.value.as_str() == Some("..") {
+            out.push((key, Fact::NoUpward));
+        }
+        return;
+    }
+    // `name.includes('/')` was false: one name, which reaches no other folder. (On
+    // Windows a `\` would divide it too.)
+    if has(&model().receiver_rejecters, &name)
+        && let Some(Argument::StringLiteral(marker)) = call.arguments.first()
+        && marker.value.as_str() == Some("/")
+        && let Some(member) = callee.as_member_expression()
         && let Some(key) = path_key(member.object())
     {
         out.push((key, Fact::Clean(class_bit(VulnClass::PathTraversal))));
@@ -724,6 +859,123 @@ fn rejecter_call(call: &oxc_ast::ast::CallExpression<'_>, out: &mut Vec<(String,
 /// `..` itself (the base's parent) passes.
 fn upward_marker(argument: Option<&Argument<'_>>) -> bool {
     matches!(argument, Some(Argument::StringLiteral(s)) if s.value.as_str() == Some(".."))
+}
+
+/// `'..'`: the parent of a directory, compared with as a whole.
+fn parent_marker(value: &Expression<'_>) -> bool {
+    matches!(value.get_inner_expression(), Expression::StringLiteral(s) if s.value.as_str() == Some(".."))
+}
+
+/// `'../'`, `'..' + path.sep`, `` `..${sep}` ``: the start of a path below the parent.
+fn below_parent_marker(value: &Expression<'_>) -> bool {
+    let ends = separator_end(value).is_some();
+    ends && match value.get_inner_expression() {
+        Expression::StringLiteral(s) => matches!(s.value.as_str(), Some("../" | "..\\")),
+        Expression::BinaryExpression(b) => parent_marker(&b.left),
+        Expression::TemplateLiteral(t) => {
+            let first = t.quasis.first().and_then(|q| q.value.cooked.as_ref());
+            first.and_then(|text| text.as_str()) == Some("..") && t.expressions.len() == 1
+        }
+        _ => false,
+    }
+}
+
+/// `file.split('/')`, by a separator of paths: what is cut into parts.
+fn cut_path<'a>(value: &'a Expression<'_>) -> Option<&'a Expression<'a>> {
+    let Expression::CallExpression(call) = value.get_inner_expression() else {
+        return None;
+    };
+    let member = call.callee.get_inner_expression().as_member_expression()?;
+    if member.static_property_name()?.as_str() != Some("split") {
+        return None;
+    }
+    let by_separator = match call
+        .arguments
+        .first()?
+        .as_expression()?
+        .get_inner_expression()
+    {
+        Expression::RegExpLiteral(regex) => regex.regex.pattern.text.contains('/'),
+        Expression::StringLiteral(s) => matches!(s.value.as_str(), Some("/" | "\\")),
+        other => separator_end(other) == Some('s'),
+    };
+    by_separator.then(|| member.object())
+}
+
+/// The access path of `file` or `parts`, or, for `file.split('/')`, that of what was cut (`true`).
+fn path_or_parts(value: &Expression<'_>) -> Option<(String, bool)> {
+    match cut_path(value) {
+        Some(whole) => text_key(whole).map(|key| (key, true)),
+        None => path_key(value).map(|key| (key, false)),
+    }
+}
+
+/// For `parts.some((part) => ...)` that was false, or `parts.every(...)` that was true: whether
+/// that says of each part of a path that it is not `..`, and so of the path that it stays below. A
+/// pattern for names says less: `[\w.-]+` admits `..`.
+fn no_part_climbs(
+    call: &oxc_ast::ast::CallExpression<'_>,
+    truth: bool,
+    out: &mut Vec<(String, Fact)>,
+) -> bool {
+    let Some(Argument::ArrowFunctionExpression(check)) = call.arguments.first() else {
+        return false;
+    };
+    let part = check.params.items.first();
+    let (Some(test), Some(part)) = (
+        check.get_expression(),
+        part.and_then(|part| part.pattern.get_identifier_name()),
+    ) else {
+        return false;
+    };
+    let mut each = Vec::new();
+    facts(test, truth, &mut each);
+    let below = each.iter().any(|(key, fact)| {
+        key == part.as_str()
+            && matches!(
+                fact,
+                Fact::NotParent | Fact::NoUpward | Fact::Allowed | Fact::Clean(ALL)
+            )
+    });
+    let list = call.callee.get_inner_expression().as_member_expression();
+    match list.and_then(|list| path_or_parts(list.object())) {
+        Some((path, true)) if below => {
+            out.push((path, Fact::Clean(class_bit(VulnClass::PathTraversal))));
+        }
+        // The walker knows whether this list is the parts of a path.
+        Some((parts, false)) if below => out.push((parts, Fact::NoUpward)),
+        _ => return false,
+    }
+    true
+}
+
+/// For a value that shows whether a path climbs (`const rel = path.relative(base, file)`, its
+/// `normalize`d form, its parts): the access paths of the base, if any, and that path. `of_path`
+/// tells whether a callee is a function of the `path` module.
+pub fn climb_shown_by(
+    value: &Expression<'_>,
+    of_path: impl Fn(&Expression<'_>) -> bool,
+) -> Option<(Vec<String>, String)> {
+    if let Some(whole) = cut_path(value) {
+        return Some((Vec::new(), text_key(whole)?));
+    }
+    let Expression::CallExpression(call) = value.get_inner_expression() else {
+        return None;
+    };
+    // A climb is left at its start only.
+    let normalizes = callee_names(call).is_some_and(|(name, qualified)| {
+        let system = |q: String| q.ends_with("posix.normalize") || q.ends_with("win32.normalize");
+        name == "normalize" && (of_path(&call.callee) || qualified.is_some_and(system))
+    });
+    if normalizes {
+        return Some((Vec::new(), first_key(call)?));
+    }
+    if !is_relative_call(call) {
+        return None;
+    }
+    let argument = |at: usize| call.arguments.get(at).and_then(Argument::as_expression);
+    let bases = argument(0).map(relative_base_keys).unwrap_or_default();
+    (!bases.is_empty()).then_some((bases, path_key(argument(1)?)?))
 }
 
 /// `path.relative(base, file)` (a pack's `relative_calls`, also imported bare).
@@ -972,6 +1224,17 @@ pub fn negated_class(pattern: &str) -> Option<CharSet> {
     class_body(inner)
 }
 
+/// Whether a strip takes out both separators of a path: `s.replace(/[/\\:*?]/g, '_')`.
+pub fn separator_class(pattern: &str) -> bool {
+    let class = pattern.strip_suffix('+').unwrap_or(pattern);
+    class
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .filter(|inner| !inner.starts_with('^'))
+        .and_then(class_body)
+        .is_some_and(|set| set.contains('/') && set.contains('\\'))
+}
+
 /// The characters a regex body (between anchors) can match.
 fn sequence(body: &str) -> Option<CharSet> {
     let mut set = CharSet::default();
@@ -1191,7 +1454,8 @@ pub fn mask(set: &CharSet) -> ClassMask {
 /// shell metacharacters for commands.
 fn denylist_mask(pattern: &str) -> ClassMask {
     let mut classes = 0;
-    if pattern.contains("\\.\\.") {
+    // `/[/\\]/.test(name)` was false: one name, not a path.
+    if pattern.contains("\\.\\.") || separator_class(pattern) {
         classes |= class_bit(VulnClass::PathTraversal);
     }
     if let Some(set) = pattern
@@ -1280,5 +1544,7 @@ mod tests {
         assert!(!fixed_origin_regex(r"^https?:\/\/"));
         assert!(!fixed_origin_regex(r"^https?:\/\/.*\.example\.com\/"));
         assert!(!fixed_origin_regex(r"https:\/\/api\.example\.com\/"));
+        // A dot for any character: `apixexample.com` is somebody else's.
+        assert!(!fixed_origin_regex(r"^https:\/\/api.example\.com\/"));
     }
 }

@@ -245,6 +245,16 @@ pub fn scan(bytes: &[u8]) -> Scan {
     }
 }
 
+/// The lexical `{}` depth at each requested byte offset, when that offset begins in code.
+/// Offsets must be sorted. `None` means the offset lies in a string or comment, or was not
+/// reached as a token boundary. This is a placement check, not a full JavaScript parse.
+pub fn code_brace_depths(bytes: &[u8], offsets: &[usize]) -> Vec<Option<usize>> {
+    let mut scanner = Scanner::new(bytes);
+    let mut depths = vec![None; offsets.len()];
+    scanner.run_with_probes(offsets, &mut depths);
+    depths
+}
+
 /// Lexer state of the [`scan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -265,6 +275,7 @@ struct Scanner<'a> {
     bytes: &'a [u8],
     mode: Mode,
     depth: usize,
+    brace_depth: usize,
     max_depth: usize,
     /// For each open template `${`, the depth right after its `{`.
     templates: Vec<usize>,
@@ -291,6 +302,7 @@ impl<'a> Scanner<'a> {
             bytes,
             mode: Mode::Code,
             depth: 0,
+            brace_depth: 0,
             max_depth: 0,
             templates: Vec::new(),
             last_significant: None,
@@ -305,8 +317,19 @@ impl<'a> Scanner<'a> {
     }
 
     fn run(&mut self) {
+        self.run_with_probes(&[], &mut []);
+    }
+
+    fn run_with_probes(&mut self, offsets: &[usize], depths: &mut [Option<usize>]) {
         let mut i = 0usize;
+        let mut probe = 0usize;
         while let Some(&byte) = self.bytes.get(i) {
+            if offsets.get(probe) == Some(&i) {
+                if let Some(result) = depths.get_mut(probe) {
+                    *result = (self.mode == Mode::Code).then_some(self.brace_depth);
+                }
+                probe += 1;
+            }
             if byte == b'\n' || byte == b'\r' {
                 let crlf = byte == b'\r' && self.bytes.get(i + 1) == Some(&b'\n');
                 self.line_break(i);
@@ -382,7 +405,8 @@ impl<'a> Scanner<'a> {
         let mut significant = true;
         let mut next = i + 1;
         match byte {
-            b'(' | b'[' | b'{' => self.open(),
+            b'(' | b'[' => self.open(),
+            b'{' => self.open_brace(),
             b')' | b']' => self.close(),
             b'}' => self.close_brace(),
             b'\'' | b'"' => {
@@ -434,7 +458,7 @@ impl<'a> Scanner<'a> {
             }
             b'$' if self.bytes.get(i + 1) == Some(&b'{') => {
                 self.line_chars += 2;
-                self.open();
+                self.open_brace();
                 self.templates.push(self.depth);
                 self.mode = Mode::Code;
                 self.last_significant = Some(i + 1);
@@ -449,6 +473,11 @@ impl<'a> Scanner<'a> {
     fn open(&mut self) {
         self.depth += 1;
         self.max_depth = self.max_depth.max(self.depth);
+    }
+
+    fn open_brace(&mut self) {
+        self.open();
+        self.brace_depth += 1;
     }
 
     fn close(&mut self) {
@@ -466,6 +495,7 @@ impl<'a> Scanner<'a> {
             self.mode = Mode::Template;
         }
         self.close();
+        self.brace_depth = self.brace_depth.saturating_sub(1);
     }
 
     /// A line terminator at `i`, in any mode.
@@ -505,7 +535,8 @@ impl<'a> Scanner<'a> {
                 break;
             };
             match byte {
-                b'(' | b'[' | b'{' => self.open(),
+                b'(' | b'[' => self.open(),
+                b'{' => self.open_brace(),
                 b')' | b']' => self.close(),
                 // Only depth is tracked here: the line ends right after, in code.
                 b'}' => {
@@ -517,6 +548,7 @@ impl<'a> Scanner<'a> {
                         self.templates.pop();
                     }
                     self.close();
+                    self.brace_depth = self.brace_depth.saturating_sub(1);
                 }
                 _ => {}
             }
@@ -602,6 +634,22 @@ mod tests {
         let src = "const a = [1, 2, { b: (3) }];\nfunction f(x) {\n  return x;\n}\n";
         assert_eq!(check(src.as_bytes()), Ok(src));
         assert_eq!(check(b""), Ok(""));
+    }
+
+    #[test]
+    fn brace_probes_ignore_strings_and_reject_template_markers() {
+        let source = "function outer() {\nconst sample = `{` ;\n//#region a\nconst text = `\n//#region fake\n`;\n//#endregion\n}\n";
+        let offsets: Vec<usize> = source
+            .match_indices("//#region")
+            .chain(source.match_indices("//#endregion"))
+            .map(|(offset, _)| offset)
+            .collect();
+        let mut offsets = offsets;
+        offsets.sort_unstable();
+        assert_eq!(
+            code_brace_depths(source.as_bytes(), &offsets),
+            [Some(1), None, Some(1)]
+        );
     }
 
     #[test]

@@ -63,8 +63,18 @@ fn indexed_json_report_command_prints_the_reconstructed_file_contents() {
 /// probes, and their load skews the others' process timings.
 static LOCAL_LISTENERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn local_listeners() -> std::sync::MutexGuard<'static, ()> {
+pub(super) fn local_listeners() -> std::sync::MutexGuard<'static, ()> {
     LOCAL_LISTENERS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Tests that attack a small app behind a gate, in containers of their own: one at a time for the
+/// computer's sake, and beside those of [`local_listeners`], which they do not disturb.
+static APPS_WITH_A_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn app_with_a_gate() -> std::sync::MutexGuard<'static, ()> {
+    APPS_WITH_A_GATE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
@@ -281,12 +291,12 @@ fn differential_controls_preserve_the_request_and_bounded_response() {
 
 #[test]
 fn nosql_body_query_override_is_explicit_in_the_evidence() {
-    let evidence = nosql_differential_evidence("user_id", &[], true);
+    let evidence = nosql_differential_evidence("user_id", &[], true, "`$eq`");
     assert!(evidence.contains("validator-compatible scalar `user_id`"));
     assert!(evidence.contains("{ ...request.body, ...request.query }"));
-    assert!(!nosql_differential_evidence("user_id", &[], false).contains("JSON body"));
+    assert!(!nosql_differential_evidence("user_id", &[], false, "`$eq`").contains("JSON body"));
 
-    let credentials = nosql_differential_evidence("email", &["password"], false);
+    let credentials = nosql_differential_evidence("email", &["password"], false, "`$eq`");
     assert!(credentials.contains("`email: {$ne}`, `password: {$ne}`"));
 }
 
@@ -411,6 +421,4683 @@ fn mongodb_collection_shim_follows_callback_and_promise_drivers() {
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), expected);
     }
+}
+
+#[test]
+fn a_read_with_an_appended_ending_is_proven_by_a_marker_file_of_that_ending() {
+    let _serial = local_listeners();
+    use jss_core::{Auth, Finding, Severity, SinkLoc, SourceLoc, VulnClass};
+
+    if !available() {
+        eprintln!("read with an appended ending: skipped (no Docker daemon)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    // The answer says only whether the file is there: the marker file has to exist as `….log`.
+    let source = "const http = require('http');\n\
+        const fs = require('fs');\n\
+        const path = require('path');\n\
+        http.createServer((req, res) => {\n\
+          const url = new URL(req.url, 'http://x');\n\
+          req.query = Object.fromEntries(url.searchParams);\n\
+          const name = req.query.name;\n\
+          fs.readFile(path.join(__dirname, 'logs', name + '.log'), (err) => {\n\
+            res.statusCode = err ? 404 : 200;\n\
+            res.end(err ? 'missing' : 'found');\n\
+          });\n\
+        }).listen(process.env.PORT || 3000);\n";
+    write(dir.path(), "server.js", source);
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"logs","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    let finding = Finding {
+        file: "server.js".to_owned(),
+        sink: SinkLoc {
+            file: None,
+            api: "fs.readFile".to_owned(),
+            arg: "path.join(__dirname, 'logs', name + '.log')".to_owned(),
+            line: 8,
+            col: 1,
+        },
+        class: VulnClass::PathTraversal,
+        severity: Severity::High,
+        confidence: "heuristic",
+        auth: Auth::NoneDetected,
+        function: "<anonymous>".to_owned(),
+        entry: Some("GET /log".to_owned()),
+        entry_at: None,
+        source: SourceLoc {
+            kind: "http",
+            expr: "req.query.name".to_owned(),
+            line: 7,
+            col: 14,
+            inputs: Vec::new(),
+        },
+        stored_by: None,
+        trace: Vec::new(),
+        key: "k".to_owned(),
+        fingerprint: "f".to_owned(),
+    };
+    let planned = crate::verify::plan::plan_with_source(&finding, Some(source)).unwrap();
+    let crate::verify::plan::Plan::Http(probe) = planned else {
+        panic!("{planned:?}");
+    };
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    let outcome = session.exercise(&probe);
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    // What a fix is tried against is the same proof again.
+    let again = session.replay_verified_attempt(&probe);
+    assert!(matches!(again, Outcome::Verified { .. }), "{again:?}");
+    session.teardown();
+}
+
+/// This app ends when it is asked for a file that is not there: every control of a proof does that. What comes
+/// next must not meet nobody, or a proven attack looks repaired.
+#[test]
+fn an_app_that_a_request_has_ended_is_started_for_the_next_one_in_docker() {
+    let _serial = local_listeners();
+    if !available() || local_runtime_requested() {
+        eprintln!("an app that a request has ended: skipped (no Docker daemon)");
+        return;
+    }
+    let source = "const http = require('http');\n\
+        const fs = require('fs');\n\
+        http.createServer((req, res) => {\n\
+          const url = new URL(req.url, 'http://x');\n\
+          req.query = Object.fromEntries(url.searchParams);\n\
+          if (!req.query.name) return res.end('files');\n\
+          fs.createReadStream('files/' + req.query.name).pipe(res);\n\
+        }).listen(process.env.PORT || 3000);\n";
+    let (_folder, probe, mut session) = path_read_app(source);
+    let outcome = session.exercise(&probe);
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    let direct = session.last_verified_attempt.borrow().clone();
+    let compared = session.last_verified_read_oracle.borrow().clone();
+    let missing = Attempt {
+        target: "/?name=none".to_owned(),
+        ..direct
+            .or(compared.map(|oracle| oracle.present))
+            .expect("a proof keeps its request")
+    };
+    let _ = session.fetch(&missing);
+    // On a busy computer Docker takes its time to say so.
+    let ended = awaited(Duration::from_secs(20), || {
+        (!session.container_running(&session.app)).then_some(())
+    });
+    assert!(ended.is_some());
+    let again = session.replay_verified_attempt(&probe);
+    let running = session.container_running(&session.app);
+    session.teardown();
+    assert!(matches!(again, Outcome::Verified { .. }), "{again:?}");
+    assert!(running);
+}
+
+/// The folder that this app reads from comes with its first upload: until then every path through it ends the
+/// app. All attacks after the first one were sent to nobody.
+#[test]
+fn attacks_after_the_one_that_ended_the_app_still_arrive_in_docker() {
+    let _serial = local_listeners();
+    if !available() || local_runtime_requested() {
+        eprintln!("attacks after the one that ended the app: skipped (no Docker daemon)");
+        return;
+    }
+    let source = "const http = require('http');\n\
+        const fs = require('fs');\n\
+        http.createServer((req, res) => {\n\
+          const url = new URL(req.url, 'http://x');\n\
+          req.query = Object.fromEntries(url.searchParams);\n\
+          if (!req.query.name) return res.end('files');\n\
+          if (req.query.name.startsWith('..')) process.exit(1);\n\
+          fs.createReadStream(req.query.name).pipe(res);\n\
+        }).listen(process.env.PORT || 3000);\n";
+    let (_folder, probe, mut session) = path_read_app(source);
+    let outcome = session.exercise(&probe);
+    let started = session.started_again.get();
+    session.teardown();
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert!((1..=MOST_STARTS).contains(&started), "{started}");
+}
+
+/// An app with one route that reads a file, and the attack on it.
+fn path_read_app(source: &str) -> (tempfile::TempDir, Probe, Session) {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.js", source);
+    write(dir.path(), "files/one.txt", "one");
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"files","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    let found = jss_core::discover(dir.path(), &jss_core::DiscoverOptions::default()).unwrap();
+    let pool = jss_frontend::ParsePool::new(None).unwrap();
+    let mut reports = pool.scan(&found.files, jss_core::ClassSet::ALL);
+    jss_frontend::attach_entries(&found.root, &mut reports);
+    let mut findings = reports.into_iter().flat_map(|report| report.findings);
+    let finding = findings
+        .find(|finding| finding.class == jss_core::VulnClass::PathTraversal)
+        .expect("the file is named by the request");
+    let planned = crate::verify::plan::plan_with_source(&finding, Some(source)).unwrap();
+    let crate::verify::plan::Plan::Http(probe) = planned else {
+        panic!("{planned:?}");
+    };
+    let session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    (dir, *probe, session)
+}
+
+/// An app whose store is a package of its own inside of it, as MarsDB, TingoDB and NeDB are: there is no
+/// database to look into. `/quoted`, `/text`, `/first` and `/one` are routes without the flaw.
+fn embedded_store_app() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "store/index.js",
+        "const holds = (value, wanted) => {\n\
+           if (!wanted || typeof wanted !== 'object') return value === wanted;\n\
+           return Object.entries(wanted).every(([name, it]) => { if (name === '$ne') return value !== it; if (name === '$in') return it.includes(value); throw new Error('Unrecognized operator: ' + name); });\n\
+         };\n\
+         const fits = (query) => (record) => Object.entries(query).every(([name, wanted]) =>\n\
+           name === '$where' ? Function('obj', 'return ' + wanted).call(record, record) : holds(record[name], wanted));\n\
+         exports.Collection = class Collection {\n\
+           constructor(records) { this.records = records; }\n\
+           async find(query) { return this.records.filter(fits(query)); }\n\
+           async update(query, change) { const all = this.records.filter(fits(query)); all.forEach((it) => Object.assign(it, change.$set)); return { modified: all.length }; }\n\
+           async remove(query) { const all = this.records.filter(fits(query)); this.records = this.records.filter((it) => !all.includes(it)); return all.length; }\n\
+         };\n",
+    );
+    write(
+        dir.path(),
+        "store/package.json",
+        r#"{"name":"marsdb","version":"0.6.11","main":"index.js"}"#,
+    );
+    write(
+        dir.path(),
+        "web.js",
+        "const http = require('http');\n\
+         module.exports = () => {\n\
+           const routes = [];\n\
+           const on = (method) => (path, handler) => routes.push({ method, path, handler });\n\
+           const serve = (req, res) => {\n\
+             const url = new URL(req.url, 'http://x');\n\
+             const route = routes.find((it) => it.method === req.method && it.path === url.pathname);\n\
+             res.json = (value) => { res.setHeader('content-type', 'application/json'); res.end(JSON.stringify(value)); };\n\
+             if (!route) { res.statusCode = 404; return res.end(); }\n\
+             req.query = Object.fromEntries(url.searchParams);\n\
+             let text = '';\n\
+             req.on('data', (part) => { text += part; });\n\
+             req.on('end', async () => {\n\
+               try { req.body = JSON.parse(text || '{}'); await route.handler(req, res); } catch (error) { res.statusCode = 400; res.end('wrong'); }\n\
+             });\n\
+           };\n\
+           return { get: on('GET'), patch: on('PATCH'), delete: on('DELETE'), listen: (port) => http.createServer(serve).listen(port) };\n\
+         };\n",
+    );
+    write(
+        dir.path(),
+        "server.js",
+        "const { Collection } = require('marsdb');\n\
+         const app = require('./web')();\n\
+         const orders = new Collection([{ id: 'a1' }, { id: 'b2' }]);\n\
+         const reviews = new Collection([{ _id: 'r1', fresh: true }, { _id: 'r2', fresh: true }]);\n\
+         const none = (id) => [{ id, unknown: true }];\n\
+         app.get('/orders', async (req, res) => {\n\
+           const found = await orders.find({ $where: `this.id === '${req.query.id}'` });\n\
+           res.json(found.length ? found : none(req.query.id));\n\
+         });\n\
+         app.get('/quoted', async (req, res) => {\n\
+           const found = await orders.find({ $where: 'this.id === ' + JSON.stringify(req.query.id) });\n\
+           res.json(found.length ? found : none(req.query.id));\n\
+         });\n\
+         app.patch('/reviews', async (req, res) => {\n\
+           res.json(await reviews.update({ _id: req.body.id }, { $set: { message: 'x' } }));\n\
+         });\n\
+         app.delete('/gone', async (req, res) => {\n\
+           res.json({ removed: await reviews.remove({ _id: req.body.id }) });\n\
+         });\n\
+         app.patch('/text', async (req, res) => {\n\
+           res.json(await reviews.update({ _id: String(req.body.id) }, { $set: { message: 'x' } }));\n\
+         });\n\
+         app.patch('/first', async (req, res) => {\n\
+           res.json(await reviews.update({ fresh: true }, { $set: { fresh: false } }));\n\
+         });\n\
+         app.listen(process.env.PORT || 3000);\n",
+    );
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"orders","version":"1.0.0","dependencies":{"marsdb":"file:./store"},"scripts":{"start":"node server.js"}}"#,
+    );
+    dir
+}
+
+/// The attack on the finding of `class` in the app at `root`, for the route `path`. The store is no code of the
+/// app: it is scanned without it, as with a package that npm brings.
+fn planned_for(root: &std::path::Path, class: jss_core::VulnClass, path: &str) -> Probe {
+    let own = tempfile::tempdir().unwrap();
+    for file in ["package.json", "server.js", "web.js"] {
+        std::fs::copy(root.join(file), own.path().join(file)).unwrap();
+    }
+    let found = jss_core::discover(own.path(), &jss_core::DiscoverOptions::default()).unwrap();
+    let pool = jss_frontend::ParsePool::new(None).unwrap();
+    let mut reports = pool.scan(&found.files, jss_core::ClassSet::ALL);
+    jss_frontend::attach_entries(&found.root, &mut reports);
+    let findings = reports.into_iter().flat_map(|report| report.findings);
+    let mut findings = findings.filter(|finding| finding.class == class);
+    let wanted = |finding: &jss_core::Finding| {
+        let entry = finding.entry.as_deref();
+        entry.is_some_and(|entry| entry.ends_with(path))
+    };
+    let finding = findings.find(wanted).expect("the route has the flaw");
+    let source = std::fs::read_to_string(root.join("server.js")).unwrap();
+    match crate::verify::plan::plan_with_source(&finding, Some(&source)) {
+        Ok(crate::verify::plan::Plan::Http(probe)) => *probe,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A condition in the value decides which records the store gives, where the value stands in its code. As text
+/// it decides nothing, although the answer repeats it.
+#[test]
+fn code_in_the_filter_of_a_store_is_proven_by_its_condition_in_docker() {
+    let _serial = local_listeners();
+    if !available() || local_runtime_requested() {
+        eprintln!("code in the filter of a store: skipped (no Docker daemon)");
+        return;
+    }
+    let dir = embedded_store_app();
+    let probe = planned_for(dir.path(), jss_core::VulnClass::CodeInjection, "/orders");
+    let quoted = Probe {
+        path: "/quoted".to_owned(),
+        ..probe.clone()
+    };
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    let flaw = session.exercise(&probe);
+    let safe = session.exercise(&quoted);
+    session.teardown();
+    let Outcome::Verified { poc, .. } = flaw else {
+        panic!("{flaw:?}");
+    };
+    assert!(poc.response.contains("a1") && poc.response.contains("b2"));
+    assert_eq!(poc.controls.len(), 1);
+    assert!(poc.controls[0].response.contains("unknown"));
+    assert!(matches!(safe, Outcome::NotReproduced { .. }), "{safe:?}");
+}
+
+/// Nobody has to log in here, and no database shows what was changed: the store's own count tells it.
+#[test]
+fn an_operator_that_changes_every_record_of_an_embedded_store_is_proven_in_docker() {
+    let _serial = local_listeners();
+    if !available() || local_runtime_requested() {
+        eprintln!("an operator in an embedded store: skipped (no Docker daemon)");
+        return;
+    }
+    let dir = embedded_store_app();
+    let planned = |path| planned_for(dir.path(), jss_core::VulnClass::NosqlInjection, path);
+    let (probe, removal) = (planned("/reviews"), planned("/gone"));
+    let at = |path: &str| Probe {
+        path: path.to_owned(),
+        ..probe.clone()
+    };
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    // It changes both records for the first request of all, whatever that asks for.
+    let first = session.exercise(&at("/first"));
+    let text = session.exercise(&at("/text"));
+    let changed = session.exercise(&probe);
+    // The body of a DELETE has to arrive as well.
+    let removed = session.exercise(&removal);
+    session.teardown();
+    for safe in [first, text] {
+        assert!(matches!(safe, Outcome::NotReproduced { .. }), "{safe:?}");
+    }
+    for flaw in [changed, removed] {
+        let Outcome::Verified { poc, .. } = flaw else {
+            panic!("{flaw:?}");
+        };
+        let evidence = poc.evidence;
+        assert!(evidence.contains("changed 2 records"), "{evidence}");
+    }
+}
+
+/// The route of these apps hands its value to a helper, which puts a name behind it.
+#[test]
+fn a_read_is_proven_under_the_name_that_only_the_call_shows() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("read under a name behind the value: skipped (no Docker daemon)");
+        return;
+    }
+    let source = "const http = require('http');\n\
+        const fs = require('fs');\n\
+        const path = require('path');\n\
+        const notesOf = (name) => path.join(__dirname, 'projects', name, '.notes', 'INDEX.md');\n\
+        const logOf = (name) => path.join(__dirname, 'logs', `${name}-log.txt`);\n\
+        http.createServer((req, res) => {\n\
+          const url = new URL(req.url, 'http://x');\n\
+          req.query = Object.fromEntries(url.searchParams);\n\
+          const name = req.query.name || 'a';\n\
+          const send = (error, text) => { res.statusCode = error ? 404 : 200; res.end(text || 'none'); };\n\
+          if (url.pathname === '/notes') return fs.readFile(notesOf(name), send);\n\
+          if (url.pathname === '/log') return fs.readFile(logOf(name), send);\n\
+          if (url.pathname === '/own') return fs.readFile(notesOf(path.basename(name)), send);\n\
+          send(true);\n\
+        }).listen(process.env.PORT || 3000);\n";
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.js", source);
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    for (route, name) in [
+        ("/notes", Some("/.notes/INDEX.md")),
+        ("/log", Some("-log.txt")),
+        ("/own", None),
+    ] {
+        let class = jss_core::VulnClass::PathTraversal;
+        let at = format!("'{route}'");
+        let entry = format!("GET {route}");
+        let (mut finding, probe) = finding_in(source, class, "fs.readFile", &at, &entry);
+        finding.fingerprint = format!("f{}", route.len());
+        assert_eq!(
+            (&probe.read_suffix, &probe.read_filename_suffix),
+            (&None, &None)
+        );
+        session
+            .activate_sink(&finding)
+            .expect("the sink should be there");
+        let outcome = session.exercise(&probe);
+        let Some(name) = name else {
+            assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+            continue;
+        };
+        let Outcome::Verified { poc, .. } = &outcome else {
+            panic!("{route}: {outcome:?}");
+        };
+        assert!(poc.response.contains(&session.canary.token), "{poc:?}");
+        // The test that goes with a fix plants its file under the same name.
+        let named = probe.clone().with_the_name_behind(name);
+        assert_eq!(session.as_proven(&probe), named);
+        // What a fix is tried against is the same proof again.
+        session.relaunch_raw(&[]).unwrap();
+        let again = session.replay_verified_attempt(&probe);
+        assert!(matches!(again, Outcome::Verified { .. }), "{again:?}");
+    }
+    session.teardown();
+}
+
+#[test]
+fn a_network_beside_the_address_pools_of_docker_is_small_and_its_own() {
+    let subnets = spare_subnets("jss-verify-net-1");
+    for subnet in &subnets {
+        let (address, bits) = subnet.split_once('/').unwrap();
+        let address: std::net::Ipv4Addr = address.parse().unwrap();
+        assert_eq!(bits, "27");
+        // The first address of a block of 32, and none of a pool that Docker takes by itself.
+        assert_eq!(address.octets()[3] % 32, 0, "{subnet}");
+        assert_eq!(address.octets()[0], 10, "{subnet}");
+    }
+    let different: std::collections::BTreeSet<_> = subnets.iter().collect();
+    assert_eq!(different.len(), subnets.len());
+    assert_ne!(subnets, spare_subnets("jss-verify-net-2"));
+}
+
+#[test]
+fn one_command_sends_a_request_and_reads_what_it_hit() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hits");
+    // A handler that answers first and reaches its sink a moment later.
+    write(
+        dir.path(),
+        "driver.js",
+        "const fs = require('fs'); process.stdout.write('answer ' + process.argv[2]); process.stderr.write('meta\\n');\n\
+         const [hit, wait] = process.argv[2].split(' ');\n\
+         if (hit === 'hit') require('child_process').spawn('sh', ['-c', 'sleep ' + wait + '; echo token-1 >> ' + process.env.HITS], { detached: true, stdio: 'ignore' }).unref();\n\
+         process.exitCode = 3;",
+    );
+    let run = |spec: &str| {
+        // The markers of other findings are passed first.
+        let script = observed_request(LOOKS)
+            .replace(
+                crate::verify::sink_binding::HIT_FILE,
+                &file.to_string_lossy(),
+            )
+            .replace(
+                "/jss-driver.js",
+                &dir.path().join("driver.js").to_string_lossy(),
+            );
+        let output = Command::new("sh")
+            .args(["-c", &script, "sh", spec, "token-1"])
+            .env("HITS", &file)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3));
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("answer {spec}")
+        );
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    assert_eq!(run("hit 0.05"), "meta\n__JSS_SINK__token-1\n");
+    // The hit of the request before is not this one's.
+    assert_eq!(run("none 0"), "meta\n");
+}
+
+#[test]
+fn a_marker_file_that_the_app_floods_is_read_only_at_its_beginning() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("hits");
+    std::fs::write(&file, format!("token-1\n{}", "\n".repeat(8 << 20))).unwrap();
+    let script = await_sink_hit(LOOKS, "$1").replace(
+        crate::verify::sink_binding::HIT_FILE,
+        &file.to_string_lossy(),
+    );
+    let output = Command::new("sh")
+        .args(["-c", &script, "sh", "token-1"])
+        .output()
+        .unwrap();
+    assert!(output.stderr.starts_with(b"__JSS_SINK__token-1\n"));
+    // Every empty line comes back with the tag: the whole file would be more than 100 MB.
+    assert!(output.stderr.len() < 1 << 20, "{}", output.stderr.len());
+}
+
+#[test]
+fn only_a_cookie_goes_along_with_what_a_visitors_browser_sends() {
+    use jss_core::VulnClass;
+    let token = || SessionCred::Bearer {
+        cookies: "sid=t".to_owned(),
+        token: "t".to_owned(),
+        headers: vec!["x-access-token".to_owned()],
+    };
+    for class in [
+        VulnClass::CrossOriginAccess,
+        VulnClass::OpenRedirect,
+        VulnClass::Xss,
+    ] {
+        let sent = token().sent_for(class);
+        assert!(matches!(sent, SessionCred::Cookie { pair } if pair == "sid=t"));
+    }
+    // The attacker's own client sets any header.
+    let own = token().sent_for(VulnClass::CommandInjection);
+    assert!(matches!(own, SessionCred::Bearer { .. }));
+}
+
+/// A verification that stops at the first proof.
+fn until_first(
+    root: &std::path::Path,
+    findings: &[jss_core::Finding],
+    missing: crate::verify::Missing,
+    fix: &crate::verify::fix::FixOptions,
+    exploit: &crate::verify::ExploitOptions,
+) -> Result<Vec<crate::verify::Verdict>, String> {
+    let until = crate::verify::Until {
+        proofs: Some(1),
+        time: None,
+    };
+    crate::verify::run_until(root, findings, missing, fix, exploit, until)
+}
+
+/// Of three flaws in one app the first two are proven when two are asked for, and none is begun
+/// when the time is over.
+#[test]
+fn a_verification_goes_on_until_it_has_as_many_proofs_as_were_asked_for() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("several proofs: skipped (no Docker daemon)");
+        return;
+    }
+    let source = "const http = require('http');\n\
+        const fs = require('fs');\n\
+        const path = require('path');\n\
+        http.createServer((req, res) => {\n\
+          const url = new URL(req.url, 'http://x');\n\
+          req.query = Object.fromEntries(url.searchParams);\n\
+          const file = path.join(__dirname, 'public', req.query.name || 'a.txt');\n\
+          if (url.pathname === '/one') {\n\
+            fs.readFile(file, (e1, text) => { res.statusCode = e1 ? 404 : 200; res.end(text); });\n\
+          } else if (url.pathname === '/two') {\n\
+            fs.readFile(file, (e2, text) => { res.statusCode = e2 ? 404 : 200; res.end(text); });\n\
+          } else if (url.pathname === '/three') {\n\
+            fs.readFile(file, (e3, text) => { res.statusCode = e3 ? 404 : 200; res.end(text); });\n\
+          } else { res.statusCode = 404; res.end(); }\n\
+        }).listen(process.env.PORT || 3000);\n";
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.js", source);
+    write(dir.path(), "public/a.txt", "a\n");
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"several","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    let found = |at: &str, route: &str| {
+        let class = jss_core::VulnClass::PathTraversal;
+        let (mut finding, _) = finding_in(source, class, "fs.readFile", at, route);
+        finding.fingerprint = route.rsplit('/').next().unwrap().to_owned();
+        finding
+    };
+    let all = [
+        found("(e1, text)", "GET /one"),
+        found("(e2, text)", "GET /two"),
+        found("(e3, text)", "GET /three"),
+    ];
+    let outcomes = |until: crate::verify::Until| {
+        let fix = crate::verify::fix::FixOptions {
+            enabled: false,
+            ..Default::default()
+        };
+        let exploit = crate::verify::ExploitOptions::default();
+        let missing = crate::verify::Missing::Fail;
+        let verdicts =
+            crate::verify::run_until(dir.path(), &all, missing, &fix, &exploit, until).unwrap();
+        let labels = verdicts.iter().map(|one| match &one.outcome {
+            crate::verify::Outcome::Skipped { reason } => reason.clone(),
+            other => other.label().to_owned(),
+        });
+        labels.collect::<Vec<_>>()
+    };
+    let until = |proofs, seconds: Option<u64>| crate::verify::Until {
+        proofs,
+        time: seconds.map(std::time::Duration::from_secs),
+    };
+    assert_eq!(
+        outcomes(until(Some(2), Some(900))),
+        [
+            "verified",
+            "verified",
+            "not attempted after an earlier selected finding verified"
+        ]
+    );
+    assert_eq!(
+        outcomes(until(Some(9), Some(0))),
+        ["not attempted: the time of this verification was used up"; 3]
+    );
+}
+
+#[test]
+fn a_run_that_stops_at_the_first_proof_goes_past_a_file_that_is_only_there() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("existence oracle: skipped (no Docker daemon)");
+        return;
+    }
+    // The first route only tells whether a file is there, the second one answers with it.
+    let source = "const http = require('http');\n\
+        const fs = require('fs');\n\
+        const path = require('path');\n\
+        http.createServer((req, res) => {\n\
+          const url = new URL(req.url, 'http://x');\n\
+          req.query = Object.fromEntries(url.searchParams);\n\
+          const file = path.join(__dirname, 'public', req.query.name || 'a.txt');\n\
+          if (url.pathname === '/has') {\n\
+            fs.readFile(file, (err) => { res.statusCode = err ? 404 : 200; res.end(err ? 'no' : 'yes'); });\n\
+          } else if (url.pathname === '/read') {\n\
+            fs.readFile(file, (err, text) => { res.statusCode = err ? 404 : 200; res.end(text); });\n\
+          } else { res.statusCode = 404; res.end(); }\n\
+        }).listen(process.env.PORT || 3000);\n";
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.js", source);
+    write(dir.path(), "public/a.txt", "a\n");
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    let found = |api: &str, at: &str, route: &str| {
+        let (mut finding, _) =
+            finding_in(source, jss_core::VulnClass::PathTraversal, api, at, route);
+        finding.fingerprint = route.rsplit('/').next().unwrap().to_owned();
+        finding
+    };
+    let verdicts = until_first(
+        dir.path(),
+        &[
+            found("fs.readFile", "(err) =>", "GET /has"),
+            found("fs.readFile", "(err, text) =>", "GET /read"),
+        ],
+        crate::verify::Missing::Fail,
+        &crate::verify::fix::FixOptions {
+            llm: false,
+            ..Default::default()
+        },
+        &crate::verify::ExploitOptions::default(),
+    )
+    .expect("the fixture should be verified");
+    let [there, read] = verdicts.as_slice() else {
+        panic!("{verdicts:?}");
+    };
+    assert!(
+        there.outcome.only_says_a_file_exists(),
+        "{:?}",
+        there.outcome
+    );
+    assert!(there.fix.is_none(), "{:?}", there.fix);
+    assert!(
+        matches!(read.outcome, crate::verify::Outcome::Verified { .. })
+            && !read.outcome.only_says_a_file_exists(),
+        "{:?}",
+        read.outcome
+    );
+    assert!(read.fix.is_some());
+}
+
+/// A folder that a request makes somewhere else is true and little; what the app writes there is more.
+#[test]
+fn a_run_that_stops_at_the_first_proof_goes_past_a_folder_that_stays_empty() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("empty folder: skipped (no Docker daemon)");
+        return;
+    }
+    let source = "const http = require('http');\n\
+        const fs = require('fs');\n\
+        const path = require('path');\n\
+        http.createServer((req, res) => {\n\
+          const url = new URL(req.url, 'http://x');\n\
+          req.query = Object.fromEntries(url.searchParams);\n\
+          const at = path.join(__dirname, 'data', req.query.name || 'a');\n\
+          const done = (err) => { res.statusCode = err ? 500 : 200; res.end('ok'); };\n\
+          if (url.pathname === '/make') {\n\
+            fs.mkdir(at, { recursive: true }, done);\n\
+          } else if (url.pathname === '/save') {\n\
+            fs.writeFile(at, 'text', done);\n\
+          } else { res.statusCode = 404; res.end(); }\n\
+        }).listen(process.env.PORT || 3000);\n";
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.js", source);
+    write(dir.path(), "data/a.txt", "a\n");
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    let found = |api: &str, at: &str, route: &str| {
+        let (mut finding, _) =
+            finding_in(source, jss_core::VulnClass::PathTraversal, api, at, route);
+        finding.fingerprint = route.rsplit('/').next().unwrap().to_owned();
+        finding
+    };
+    let verdicts = until_first(
+        dir.path(),
+        &[
+            found("fs.mkdir", "recursive", "GET /make"),
+            found("fs.writeFile", "'text'", "GET /save"),
+        ],
+        crate::verify::Missing::Fail,
+        &crate::verify::fix::FixOptions {
+            llm: false,
+            ..Default::default()
+        },
+        &crate::verify::ExploitOptions::default(),
+    )
+    .expect("the fixture should be verified");
+    let [made, saved] = verdicts.as_slice() else {
+        panic!("{verdicts:?}");
+    };
+    assert_eq!(
+        made.outcome.small_impact(),
+        Some("empty-folder-only"),
+        "{:?}",
+        made.outcome
+    );
+    assert!(made.fix.is_none(), "{:?}", made.fix);
+    assert!(
+        matches!(saved.outcome, crate::verify::Outcome::Verified { .. })
+            && saved.outcome.small_impact().is_none(),
+        "{:?}",
+        saved.outcome
+    );
+}
+
+#[test]
+fn a_harmless_redirect_is_kept_only_when_it_still_leads_there() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("redirect control: skipped (no Docker daemon)");
+        return;
+    }
+    // One that keeps a path of the app, and the change that sends every request to its first page.
+    for (target, keeps) in [
+        ("url.searchParams.get('name') || '/'", true),
+        ("'/'", false),
+    ] {
+        let source = format!(
+            "const http = require('http');\n\
+             http.createServer((req, res) => {{\n\
+               const url = new URL(req.url, 'http://x');\n\
+               res.writeHead(302, {{ Location: {target} }});\n\
+               res.end();\n\
+             }}).listen(process.env.PORT || 3000);\n"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "server.js", &source);
+        write(
+            dir.path(),
+            "package.json",
+            r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+        );
+        let (finding, probe) = finding_in(
+            &source,
+            jss_core::VulnClass::OpenRedirect,
+            "res.writeHead",
+            "writeHead",
+            "GET /go",
+        );
+        let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+        session
+            .activate_sink(&finding)
+            .expect("the sink should be there");
+        assert_eq!(
+            session.benign_status_and_value(&probe),
+            Some((302, keeps)),
+            "{target}"
+        );
+        session.teardown();
+    }
+}
+
+/// The outcome and the record of one finding in a small app without dependencies: `source` is its
+/// `server.js`, and the sink is the call of `api` in the line that holds `at`.
+fn exercise_app(
+    source: &str,
+    class: jss_core::VulnClass,
+    api: &str,
+    at: &str,
+    entry: &str,
+) -> (Outcome, Option<crate::verify::Reach>) {
+    let manifest = r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js"}}"#;
+    exercise_project(source, &[("package.json", manifest)], class, api, at, entry)
+}
+
+/// [`exercise_app`] for an app with more files than its `server.js`.
+fn exercise_project(
+    source: &str,
+    files: &[(&str, &str)],
+    class: jss_core::VulnClass,
+    api: &str,
+    at: &str,
+    entry: &str,
+) -> (Outcome, Option<crate::verify::Reach>) {
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.js", source);
+    for (name, content) in files {
+        write(dir.path(), name, content);
+    }
+    let (finding, probe) = finding_in(source, class, api, at, entry);
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    crate::verify::reach::track("candidate_started", None);
+    session
+        .activate_sink(&finding)
+        .expect("the sink should be there");
+    let outcome = session.exercise(&probe);
+    let (outcome, _) = session.as_installed(&probe, outcome);
+    let reach = crate::verify::reach::finished(&outcome);
+    session.teardown();
+    (outcome, reach)
+}
+
+/// The finding in a `server.js` whose sink is the call of `api` in the line that holds `at`, and the
+/// plan of its attack.
+fn finding_in(
+    source: &str,
+    class: jss_core::VulnClass,
+    api: &str,
+    at: &str,
+    entry: &str,
+) -> (jss_core::Finding, Probe) {
+    use jss_core::{Auth, Finding, Severity, SinkLoc, SourceLoc};
+    let line = 1 + source.lines().position(|line| line.contains(at)).unwrap();
+    let col = 1 + source.lines().nth(line - 1).unwrap().find(api).unwrap();
+    let finding = Finding {
+        file: "server.js".to_owned(),
+        sink: SinkLoc {
+            file: None,
+            api: api.to_owned(),
+            arg: String::new(),
+            line: u32::try_from(line).unwrap(),
+            col: u32::try_from(col).unwrap(),
+        },
+        class,
+        severity: Severity::High,
+        confidence: "heuristic",
+        auth: Auth::NoneDetected,
+        function: "<anonymous>".to_owned(),
+        entry: Some(entry.to_owned()),
+        entry_at: None,
+        source: SourceLoc {
+            kind: "http",
+            expr: "req.query.name".to_owned(),
+            line: u32::try_from(line).unwrap(),
+            col: 1,
+            inputs: Vec::new(),
+        },
+        stored_by: None,
+        trace: Vec::new(),
+        key: "k".to_owned(),
+        fingerprint: "f".to_owned(),
+    };
+    let planned = crate::verify::plan::plan_with_source(&finding, Some(source)).unwrap();
+    let crate::verify::plan::Plan::Http(probe) = planned else {
+        panic!("{planned:?}");
+    };
+    (finding, *probe)
+}
+
+#[test]
+fn an_address_that_a_loose_check_lets_through_is_proven() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("loose check: skipped (no Docker daemon)");
+        return;
+    }
+    let server = "const express = require('express');\n\
+        const http = require('http');\n\
+        const { isAllowed, isAllowedStart, isAllowedHost, isAllowedEntry } = require('./addresses');\n\
+        const app = express();\n\
+        const load = (to, res) => http.get(to, (got) => { got.resume(); res.send({ status: got.statusCode }); }).on('error', () => res.status(502).end());\n\
+        app.get('/go', (req, res) => { const to = req.query.to; if (!isAllowed(to)) return res.status(406).end(); res.redirect(to); });\n\
+        app.get('/start', (req, res) => { const to = req.query.to; if (!isAllowedStart(to)) return res.status(406).end(); res.redirect(to); });\n\
+        app.get('/host', (req, res) => { const to = req.query.to; if (!isAllowedHost(to)) return res.status(406).end(); res.redirect(to); });\n\
+        app.get('/load', (req, res) => { const to = req.query.to; if (!isAllowed(to)) return res.status(406).end(); load(to, res); });\n\
+        app.get('/load-start', (req, res) => { const to = req.query.to; if (!isAllowedStart(to)) return res.status(406).end(); load(to, res); });\n\
+        app.get('/held', (req, res) => { const to = req.query.to; if (!isAllowedEntry(to)) return res.status(406).end(); res.redirect(to); });\n\
+        app.listen(process.env.PORT || 3000);\n";
+    let addresses = "const LIST = new Set(['http://good.example', 'http://pay.example/shop']);\n\
+        const isAllowed = (url) => { let ok = false; for (const one of LIST) { ok = ok || String(url).includes(one); } return ok; };\n\
+        const isAllowedStart = (url) => [...LIST].some((one) => String(url).startsWith(one));\n\
+        const isAllowedHost = (url) => { try { return new URL(url).hostname.endsWith('good.example'); } catch { return false; } };\n\
+        const isAllowedEntry = (url) => LIST.has(url);\n\
+        module.exports = { isAllowed, isAllowedStart, isAllowedHost, isAllowedEntry };\n";
+    let manifest = r#"{"name":"small","version":"1.0.0","dependencies":{"express":"4.21.2"},"scripts":{"start":"node server.js"}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.js", server);
+    write(dir.path(), "addresses.js", addresses);
+    write(dir.path(), "package.json", manifest);
+
+    // From the scan to the proof: the trace tells the plan which text the address must carry.
+    let options = jss_core::DiscoverOptions::default();
+    let files = jss_core::discover(dir.path(), &options).unwrap().files;
+    let pool = jss_frontend::ParsePool::new(None).unwrap();
+    let mut reports = pool.scan(&files, jss_core::ClassSet::ALL);
+    jss_frontend::attach_entries(dir.path(), &mut reports);
+    let mut found: Vec<jss_core::Finding> = reports.into_iter().flat_map(|r| r.findings).collect();
+    jss_frontend::finalize(&mut found);
+    let mut routes: Vec<_> = found.iter().filter_map(|f| f.entry.as_deref()).collect();
+    routes.sort_unstable();
+    let loose = [
+        "GET /go",
+        "GET /host",
+        "GET /load",
+        "GET /load-start",
+        "GET /start",
+    ];
+    assert_eq!(routes, loose);
+
+    // The same requests where the check holds: an entry of the list, and nothing else.
+    let mut held = found
+        .iter()
+        .find(|f| f.entry.as_deref() == Some("GET /go"))
+        .unwrap()
+        .clone();
+    let line = server.lines().position(|l| l.contains("'/held'")).unwrap();
+    let text = server.lines().nth(line).unwrap();
+    held.entry = Some("GET /held".to_owned());
+    held.entry_at = None;
+    held.sink.line = u32::try_from(line + 1).unwrap();
+    held.sink.col = u32::try_from(1 + text.find("res.redirect").unwrap()).unwrap();
+    held.source.line = held.sink.line;
+    held.fingerprint = "held".to_owned();
+    found.push(held);
+
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    for finding in &found {
+        let planned = crate::verify::plan::plan_with_source(finding, Some(server)).unwrap();
+        let crate::verify::plan::Plan::Http(probe) = planned else {
+            panic!("{planned:?}");
+        };
+        session
+            .activate_sink(finding)
+            .expect("the sink should be there");
+        let outcome = session.exercise(&probe);
+        assert_eq!(
+            matches!(outcome, Outcome::Verified { .. }),
+            finding.fingerprint != "held",
+            "{:?}: {outcome:?}",
+            finding.entry
+        );
+    }
+    session.teardown();
+}
+
+/// Of 575 attacks on code that removes a file, three got through: the code appends an ending to the
+/// name, takes folders only, or moves the file away.
+#[test]
+fn removals_and_moves_outside_the_folder_are_proven() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("removals and moves: skipped (no Docker daemon)");
+        return;
+    }
+    let server = "const express = require('express');\n\
+        const fs = require('fs');\n\
+        const path = require('path');\n\
+        const app = express();\n\
+        app.use(express.json());\n\
+        const DIR = path.join(__dirname, 'data');\n\
+        fs.mkdirSync(DIR, { recursive: true });\n\
+        app.delete('/profiles/:id', (req, res) => { const id = req.params.id; const file = path.join(DIR, `${id}.json`); try { fs.unlinkSync(file); res.json({ ok: true }); } catch { res.status(404).end(); } });\n\
+        app.post('/folders/remove', (req, res) => { const dir = path.join(DIR, req.body.name); if (!fs.existsSync(dir) || !fs.statSync(dir).isDirectory()) return res.status(404).end(); fs.rmSync(dir, { recursive: true, force: true }); res.json({ ok: true }); });\n\
+        app.post('/moves/from', (req, res) => { const from = path.join(DIR, req.body.from); fs.renameSync(from, path.join(DIR, 'kept')); res.json({ ok: true }); });\n\
+        app.post('/moves/to', (req, res) => { const made = path.join(DIR, 'made'); fs.writeFileSync(made, 'x'); fs.renameSync(made, path.join(DIR, req.body.to)); res.json({ ok: true }); });\n\
+        app.post('/held', (req, res) => { const dir = path.join(DIR, path.basename(req.body.name)); fs.rmSync(dir, { recursive: true, force: true }); res.json({ ok: true }); });\n\
+        app.listen(process.env.PORT || 3000);\n";
+    let manifest = r#"{"name":"small","version":"1.0.0","dependencies":{"express":"4.21.2"},"scripts":{"start":"node server.js"}}"#;
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.js", server);
+    write(dir.path(), "package.json", manifest);
+
+    let options = jss_core::DiscoverOptions::default();
+    let files = jss_core::discover(dir.path(), &options).unwrap().files;
+    let pool = jss_frontend::ParsePool::new(None).unwrap();
+    let mut reports = pool.scan(&files, jss_core::ClassSet::ALL);
+    jss_frontend::attach_entries(dir.path(), &mut reports);
+    let mut found: Vec<jss_core::Finding> = reports.into_iter().flat_map(|r| r.findings).collect();
+    jss_frontend::finalize(&mut found);
+    found.retain(|finding| finding.class == jss_core::VulnClass::PathTraversal);
+    // What asks whether the folder is there reads nothing out of it.
+    found.retain(|finding| {
+        !finding.sink.api.contains("exists") && !finding.sink.api.contains("stat")
+    });
+    let mut routes: Vec<_> = found.iter().filter_map(|f| f.entry.as_deref()).collect();
+    routes.sort_unstable();
+    let open = [
+        "DELETE /profiles/{id}",
+        "POST /folders/remove",
+        "POST /moves/from",
+        "POST /moves/to",
+    ];
+    assert_eq!(routes, open);
+    let mut held = found
+        .iter()
+        .find(|f| f.entry.as_deref() == Some("POST /folders/remove"))
+        .unwrap()
+        .clone();
+    let line = server.lines().position(|l| l.contains("'/held'")).unwrap();
+    let text = server.lines().nth(line).unwrap();
+    held.entry = Some("POST /held".to_owned());
+    held.entry_at = None;
+    held.sink.line = u32::try_from(line + 1).unwrap();
+    held.sink.col = u32::try_from(1 + text.find("fs.rmSync").unwrap()).unwrap();
+    held.source.line = held.sink.line;
+    held.fingerprint = "held".to_owned();
+    found.push(held);
+
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    for finding in &found {
+        let planned = crate::verify::plan::plan_with_source(finding, Some(server)).unwrap();
+        let crate::verify::plan::Plan::Http(probe) = planned else {
+            panic!("{planned:?}");
+        };
+        session
+            .activate_sink(finding)
+            .expect("the sink should be there");
+        let outcome = session.exercise(&probe);
+        assert_eq!(
+            matches!(outcome, Outcome::Verified { .. }),
+            finding.fingerprint != "held",
+            "{:?}: {outcome:?}",
+            finding.entry
+        );
+    }
+    session.teardown();
+}
+
+/// What became of findings in one app, each attacked where the app has its route: `(file, line of the
+/// sink, route as the source shows it, line that registers it)`. The sink is a call of `exec`. `between`
+/// runs after each one that was proven, with the probe that proved it.
+fn exercise_routes(
+    files: &[(&str, &str)],
+    found: &[(&str, &str, &str, &str)],
+    between: &dyn Fn(&mut Session, &Probe),
+) -> Vec<(Outcome, crate::verify::Reach)> {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in files {
+        write(dir.path(), name, content);
+    }
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    let mut results = Vec::new();
+    for (file, at, entry, registered) in found {
+        let (_, source) = files.iter().find(|(name, _)| name == file).unwrap();
+        let class = jss_core::VulnClass::CommandInjection;
+        let (mut finding, probe) = finding_in(source, class, "exec", at, entry);
+        let line = source.lines().position(|line| line.contains(registered));
+        finding.file = (*file).to_owned();
+        finding.entry_at = line.map(|line| jss_core::EntryLoc {
+            file: (*file).to_owned(),
+            line: u32::try_from(line + 1).unwrap(),
+        });
+        finding.fingerprint = format!("f{}", results.len());
+        crate::verify::reach::track("candidate_started", None);
+        session
+            .activate_sink(&finding)
+            .expect("the sink should be there");
+        let probe = session.on_its_route(&finding, &probe);
+        let outcome = session.exercise(&probe);
+        let reach = crate::verify::reach::finished(&outcome).unwrap();
+        if matches!(outcome, Outcome::Verified { .. }) {
+            between(&mut session, &probe);
+        }
+        results.push((outcome, reach));
+    }
+    session.teardown();
+    results
+}
+
+/// What the attack on each finding about tokens gives in an app of `files`.
+fn exercise_token_checks(files: &[(&str, &str)]) -> Vec<(String, Outcome)> {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, content) in files {
+        write(dir.path(), name, content);
+    }
+    let found = jss_core::discover(dir.path(), &jss_core::DiscoverOptions::default()).unwrap();
+    let pool = jss_frontend::ParsePool::new(None).unwrap();
+    let mut reports = pool.scan(&found.files, jss_core::ClassSet::default());
+    jss_frontend::attach_entries(&found.root, &mut reports);
+    let mut findings: Vec<_> = reports
+        .into_iter()
+        .flat_map(|report| report.findings)
+        .collect();
+    jss_frontend::finalize(&mut findings);
+    findings.retain(|finding| finding.class == jss_core::VulnClass::JwtForgery);
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    let results = findings
+        .iter()
+        .map(|finding| {
+            let planned = crate::verify::first_plan(dir.path(), finding).unwrap();
+            let crate::verify::plan::Plan::Http(probe) = planned else {
+                panic!("{planned:?}");
+            };
+            session
+                .activate_sink(finding)
+                .expect("the sink should be there");
+            let outcome = session.exercise(&probe);
+            (finding.sink.api.clone(), outcome)
+        })
+        .collect();
+    session.teardown();
+    results
+}
+
+/// Keys made for this test: a pair for `ES256`, and the public half of one for `RS256`.
+const TOKEN_KEY: &str = "MHcCAQEEIAH0iUMoIk5wdZ118AJiw8Fltrb0VhsXH8njwXaOAqvQoAoGCCqGSM49AwEHoUQDQgAETuVzgi4paMofNlPwTqgBERzWO91NeL9DKNfjtq5mpEBN87fZf8pLOptQoiOAE98zEaUJ2dk8gWBTGwu+lT8zxw==";
+const TOKEN_PUBLIC_KEY: &str = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAETuVzgi4paMofNlPwTqgBERzWO91NeL9DKNfjtq5mpEBN87fZf8pLOptQoiOAE98zEaUJ2dk8gWBTGwu+lT8zxw==";
+const TOKEN_RSA_PUBLIC_KEY: &str = "MIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDQPo4viNnvEr6sfkPxGTgWhCPz99fIxlVr7wGyZbj3QweOl+t+FEfRl+jiIx/Qcb0scrjRef2I6GsByTVEwTw0hntODL1sQkGpkzm0iWCFHHDYD3tRvq1VbZyWX1xwbW6Oe+PtTP3Nd/TeGYtnyTlnlKkwu/hQTrwLY3lJICTnpQIDAQAB";
+
+#[test]
+fn a_token_signed_with_the_key_in_the_code_is_taken_for_the_app_s_own() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("private key in the code: skipped (no Docker daemon)");
+        return;
+    }
+    // The payload has a shape of its own, and nobody can sign in: what the app signs shows it.
+    let server = format!(
+        "const express = require('express');\n\
+         const jwt = require('jsonwebtoken');\n\
+         const crypto = require('crypto');\n\
+         const app = express();\n\
+         const pem = (label, body) => '-----BEGIN ' + label + '-----\\n' + body + '\\n-----END ' + label + '-----\\n';\n\
+         const publicKey = PUBLIC;\n\
+         const KEY = '-----BEGIN EC PRIVATE KEY-----\\n{TOKEN_KEY}\\n-----END EC PRIVATE KEY-----\\n';\n\
+         function auth(req, res, next) {{\n\
+           jwt.verify((req.headers.authorization || '').slice(7), publicKey, {{ algorithms: ['ES256'] }}, (e, claims) => {{\n\
+             if (e || !claims.data || !claims.data.email) return res.status(401).json({{ error: 'sign in' }});\n\
+             req.user = claims.data; next();\n\
+           }});\n\
+         }}\n\
+         app.post('/login', (req, res) => res.status(403).json({{ token: 0 && jwt.sign({{ data: {{}} }}, KEY, {{ algorithm: 'ES256' }}) }}));\n\
+         app.get('/me', auth, (req, res) => res.json(1));\n\
+         app.listen(process.env.PORT || 3000);\n"
+    );
+    let its_half = format!("pem('PUBLIC KEY', '{TOKEN_PUBLIC_KEY}')");
+    // Another pair each time that the app starts: the key in the code signs nothing for this one.
+    let another = "crypto.generateKeyPairSync('ec', { namedCurve: 'P-256' }).publicKey.export({ type: 'spki', format: 'pem' })";
+    for (public, is_open) in [(its_half.as_str(), true), (another, false)] {
+        let server = server.replace("PUBLIC;", &format!("{public};"));
+        let manifest = r#"{"name":"notes","version":"1.0.0","scripts":{"start":"node server.js"},"dependencies":{"express":"4.21.2","jsonwebtoken":"9.0.2"}}"#;
+        let results = exercise_token_checks(&[("package.json", manifest), ("server.js", &server)]);
+        let [(api, outcome)] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        assert_eq!(api, "jsonwebtoken.verify");
+        match outcome {
+            Outcome::Verified { poc, .. } => {
+                assert!(is_open, "{poc:?}");
+                assert_eq!(poc.target, "/me");
+                assert!(
+                    poc.evidence.contains("signed with the private key"),
+                    "{}",
+                    poc.evidence
+                );
+                assert!(
+                    poc.evidence.contains("executed the planned sink"),
+                    "{}",
+                    poc.evidence
+                );
+            }
+            other => assert!(!is_open, "{other:?}"),
+        }
+    }
+}
+
+#[test]
+fn an_old_library_takes_a_token_that_names_its_own_algorithm() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("old token library: skipped (no Docker daemon)");
+        return;
+    }
+    // `/me` refuses who has no token. `/whoami` answers everybody, and names who is signed in.
+    let server = "const express = require('express');\n\
+        const expressJwt = require('express-jwt');\n\
+        const jws = require('jws');\n\
+        const publicKey = require('fs').readFileSync('keys/jwt.pub', 'utf8');\n\
+        const app = express();\n\
+        app.get('/me', expressJwt({ secret: publicKey }), (req, res) => res.json({ ok: true }));\n\
+        app.get('/whoami', (req, res) => {\n\
+          const token = (/token=([^;]+)/.exec(req.headers.cookie || '') || [])[1];\n\
+          let user = null;\n\
+          try { if (token && jws.verify(token, publicKey)) user = jws.decode(token).payload.email; } catch (e) {}\n\
+          res.json({ user });\n\
+        });\n\
+        app.listen(process.env.PORT || 3000);\n";
+    let key =
+        format!("-----BEGIN PUBLIC KEY-----\n{TOKEN_RSA_PUBLIC_KEY}\n-----END PUBLIC KEY-----\n");
+    let manifest = |express_jwt: &str, jws: &str| {
+        format!(
+            r#"{{"name":"notes","version":"1.0.0","scripts":{{"start":"node server.js"}},"dependencies":{{"express":"4.21.2","express-jwt":"{express_jwt}","jws":"{jws}"}}}}"#
+        )
+    };
+    let old = manifest("0.1.3", "0.2.6");
+    let results = exercise_token_checks(&[
+        ("package.json", &old),
+        ("server.js", server),
+        ("keys/jwt.pub", &key),
+    ]);
+    let apis: Vec<_> = results.iter().map(|(api, _)| api.as_str()).collect();
+    assert_eq!(apis, ["express-jwt()", "jws.verify"]);
+    for (api, outcome) in &results {
+        let Outcome::Verified { poc, .. } = outcome else {
+            panic!("{api}: {outcome:?}");
+        };
+        assert!(
+            poc.evidence.contains("unsigned (`alg: none`)"),
+            "{}",
+            poc.evidence
+        );
+        assert!(
+            poc.evidence.contains("executed the planned sink"),
+            "{}",
+            poc.evidence
+        );
+        let by_name = poc.evidence.contains("that the run made up in it");
+        assert_eq!(by_name, api == "jws.verify", "{}", poc.evidence);
+    }
+}
+
+#[test]
+fn a_token_signed_with_the_public_key_is_taken_where_none_has_to_be_signed() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("public key as a secret: skipped (no Docker daemon)");
+        return;
+    }
+    // This version wants a signature, and lets the token say of which kind.
+    let server = "const express = require('express');\n\
+        const jwt = require('jsonwebtoken');\n\
+        const publicKey = require('fs').readFileSync('keys/jwt.pub');\n\
+        const app = express();\n\
+        app.get('/me', (req, res) => jwt.verify(req.headers['x-access-token'] || '', publicKey, (e, user) => e ? res.status(401).json({}) : res.json({ ok: true })));\n\
+        app.listen(process.env.PORT || 3000);\n";
+    let key =
+        format!("-----BEGIN PUBLIC KEY-----\n{TOKEN_RSA_PUBLIC_KEY}\n-----END PUBLIC KEY-----\n");
+    let manifest = r#"{"name":"notes","version":"1.0.0","scripts":{"start":"node server.js"},"dependencies":{"express":"4.21.2","jsonwebtoken":"4.0.0"}}"#;
+    let results = exercise_token_checks(&[
+        ("package.json", manifest),
+        ("server.js", server),
+        ("keys/jwt.pub", &key),
+    ]);
+    let [(_, Outcome::Verified { poc, .. })] = results.as_slice() else {
+        panic!("{results:?}");
+    };
+    assert!(
+        poc.evidence.contains("text of the app's public key"),
+        "{}",
+        poc.evidence
+    );
+}
+
+/// The handlers of the apps for [`exercise_routes`]: one runs what it is sent, the other checks it.
+const RUNS: &str = "exec('echo ' + req.query.name, (error, out) => res.send({ out }));";
+const CHECKS: &str = "if (!/^[a-z0-9-]*$/.test(req.query.name || '')) return res.status(400).send({ error: 'letters only' }); exec('echo safe ' + req.query.name, (error, out) => res.send({ out }));";
+
+#[test]
+fn a_router_that_a_loop_mounts_is_found_in_the_running_app() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("mounted router: skipped (no Docker daemon)");
+        return;
+    }
+    let server = "const express = require('express');\n\
+        const app = express();\n\
+        app.locals.sessions = new Set();\n\
+        app.use(express.json());\n\
+        for (const name of ['tools', 'devices', 'people']) app.use('/api/v1/' + name, require('./routes/' + name));\n\
+        app.listen(process.env.PORT || 3000);\n\
+        const admin = express(), jobs = require('./routes/jobs');\n\
+        admin.use('/admin', (req, res, next) => jobs(req, res, next));\n\
+        setTimeout(() => admin.listen(4100), 500);\n";
+    let people = "const router = require('express').Router();\n\
+        const users = new Map();\n\
+        router.post('/register', (req, res) => { users.set(req.body.email, req.body.password); res.status(201).send({ ok: true }); });\n\
+        router.post('/login', (req, res) => {\n\
+          if (!users.has(req.body.email) || users.get(req.body.email) !== req.body.password) return res.status(401).send({ error: 'wrong' });\n\
+          const token = require('crypto').randomBytes(16).toString('hex');\n\
+          req.app.locals.sessions.add(token);\n\
+          res.send({ token });\n\
+        });\n\
+        module.exports = router;\n";
+    let tools = format!(
+        "const router = require('express').Router();\n\
+         const {{ exec }} = require('child_process');\n\
+         router.get('/ping', (req, res) => {{\n{RUNS}\n}});\n\
+         router.get('/pong', (req, res) => {{\n{CHECKS}\n}});\n\
+         module.exports = router;\n"
+    );
+    // The records are kept in memory, so a new start of the app loses them. Only an account makes one.
+    let devices = format!(
+        "const router = require('express').Router();\n\
+         const {{ exec }} = require('child_process');\n\
+         const devices = new Map();\n\
+         router.get('/', (req, res) => res.send([...devices.values()]));\n\
+         router.post('/', (req, res) => {{\n\
+           if (!req.app.locals.sessions.has((req.headers.authorization || '').slice(7))) return res.status(401).send({{ error: 'Please log in' }});\n\
+           const {{ label, room }} = req.body;\n\
+           if (!label || !['attic', 'cellar'].includes(room)) return res.status(400).send({{ error: 'room must be one of [attic, cellar]' }});\n\
+           const id = require('crypto').randomUUID();\n\
+           devices.set(id, {{ id, label, room }});\n\
+           res.status(201).send(devices.get(id));\n\
+         }});\n\
+         router.param('id', (req, res, next, id) => devices.has(id) ? next() : res.status(404).send({{ error: 'no such device' }}));\n\
+         router.put('/:id/label', (req, res) => {{\n{RUNS}\n}});\n\
+         router.put('/:id/room', (req, res) => {{\n{CHECKS}\n}});\n\
+         module.exports = router;\n"
+    );
+    for version in ["4.21.2", "5.1.0"] {
+        let manifest = format!(
+            r#"{{"name":"mounted","version":"1.0.0","scripts":{{"start":"node server.js"}},"dependencies":{{"express":"{version}"}}}}"#
+        );
+        let results = exercise_routes(
+            &[
+                ("package.json", &manifest),
+                ("server.js", server),
+                ("routes/tools.js", &tools),
+                ("routes/devices.js", &devices),
+                ("routes/people.js", people),
+                ("routes/jobs.js", &tools),
+                ("routes/old.js", &tools),
+            ],
+            &[
+                ("routes/tools.js", "'echo '", "GET /ping", "'/ping'"),
+                ("routes/tools.js", "'echo safe '", "GET /pong", "'/pong'"),
+                ("routes/devices.js", "'echo '", "PUT /{id}/label", "/label'"),
+                (
+                    "routes/devices.js",
+                    "'echo safe '",
+                    "PUT /{id}/room",
+                    "/room'",
+                ),
+                ("routes/old.js", "'echo '", "GET /ping", "'/ping'"),
+                ("routes/jobs.js", "'echo '", "GET /ping", "'/ping'"),
+            ],
+            // A fix is tried on the app started again: the attack finds a record there as well.
+            &|session, probe| {
+                session.relaunch_raw(&[]).unwrap();
+                let again = session.replay_verified_attempt(probe);
+                assert!(matches!(again, Outcome::Verified { .. }), "{again:?}");
+                let benign = session.benign_status_and_value(probe);
+                assert_eq!(benign.map(|(status, _)| status), Some(200));
+            },
+        );
+        let [ping, pong, label, room, old, job] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        let Outcome::Verified { poc, .. } = &ping.0 else {
+            panic!("Express {version}: {ping:?}");
+        };
+        assert!(poc.target.starts_with("/api/v1/tools/ping?"), "{poc:?}");
+        assert_eq!(ping.1.remedies, ["routes"]);
+        let Outcome::Verified { poc, .. } = &label.0 else {
+            panic!("Express {version}: {label:?}");
+        };
+        assert!(poc.target.starts_with("/api/v1/devices/"), "{poc:?}");
+        assert!(
+            poc.evidence
+                .contains("made before with `POST /api/v1/devices`"),
+            "{}",
+            poc.evidence
+        );
+        assert_eq!(label.1.remedies, ["routes", "record"]);
+        assert_eq!(label.1.needs, crate::verify::reach::Needs::Nothing);
+        // The same process serves another app at a port of its own, and a closure hands the requests on
+        // there: the app is asked at that port which path is meant.
+        let Outcome::Verified { poc, .. } = &job.0 else {
+            panic!("Express {version}: {job:?}");
+        };
+        assert!(poc.command.contains(":4100/admin/ping?"), "{poc:?}");
+        // Nothing loads this file. The list of attacks is not sent to a route that is not there.
+        let Outcome::Skipped { reason } = &old.0 else {
+            panic!("{old:?}");
+        };
+        assert!(reason.contains("has no such route"), "{reason}");
+        assert_eq!(old.1.outcome, crate::verify::reach::Step::NoRoute);
+        assert_eq!(old.1.requests, 1);
+        // The safe ones are reached as well, and stay what they are.
+        for (outcome, reach) in [pong, room] {
+            assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+            assert!(
+                reach.outcome > crate::verify::reach::Step::NoRoute,
+                "{reach:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn the_routes_of_fastify_and_koa_are_found_in_the_running_app() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("Fastify and Koa: skipped (no Docker daemon)");
+        return;
+    }
+    let fastify = [
+        (
+            "package.json",
+            r#"{"name":"mounted-f","version":"1.0.0","type":"module","scripts":{"start":"node server.js"},"dependencies":{"fastify":"5.4.0"}}"#
+                .to_owned(),
+        ),
+        (
+            "server.js",
+            "import Fastify from 'fastify';\n\
+             const app = Fastify();\n\
+             for (const name of ['tools']) app.register((await import('./routes/' + name + '.js')).default, { prefix: '/api/' + name });\n\
+             app.listen({ port: Number(process.env.PORT) || 3000, host: '0.0.0.0' });\n"
+                .to_owned(),
+        ),
+        (
+            "routes/tools.js",
+            format!(
+                "import {{ exec }} from 'node:child_process';\n\
+                 export default async function routes(app) {{\n\
+                   const jobs = [];\n\
+                   app.get('/', async () => ({{ jobs }}));\n\
+                   app.post('/', {{ schema: {{ body: {{ type: 'object', required: ['title'] }} }} }}, async (req, res) => {{\n\
+                     jobs.push({{ id: jobs.length + 100, title: req.body.title }});\n\
+                     return res.code(201).send(jobs.at(-1));\n\
+                   }});\n\
+                   app.get('/ping', (req, res) => {{\n{CHECKS}\n}});\n\
+                   app.get('/:job/run', (req, res) => {{\n\
+                     if (!jobs.some((job) => String(job.id) === req.params.job)) return res.code(404).send({{ error: 'unknown job' }});\n\
+                     {RUNS}\n}});\n\
+                 }}\n"
+            ),
+        ),
+    ];
+    let koa = [
+        (
+            "package.json",
+            r#"{"name":"mounted-k","version":"1.0.0","scripts":{"start":"node server.js"},"dependencies":{"koa":"2.16.1","@koa/router":"13.1.0"}}"#
+                .to_owned(),
+        ),
+        (
+            "server.js",
+            "const Koa = require('koa');\n\
+             const app = new Koa();\n\
+             const api = new (require('@koa/router'))({ prefix: '/api' });\n\
+             for (const name of ['tools']) api.use('/' + name, require('./routes/' + name).routes());\n\
+             app.use(api.routes());\n\
+             app.listen(process.env.PORT || 3000);\n"
+                .to_owned(),
+        ),
+        (
+            "routes/tools.js",
+            "const { exec } = require('child_process');\n\
+             const router = new (require('@koa/router'))();\n\
+             router.get('/:name/run', (ctx) => new Promise((done) => {\n\
+               exec('echo ' + ctx.query.name, (error, out) => { ctx.body = { out }; done(); });\n\
+             }));\n\
+             router.get('/ping', (ctx) => new Promise((done) => {\n\
+               if (!/^[a-z0-9-]*$/.test(ctx.query.name || '')) { ctx.status = 400; return done(); }\n\
+               exec('echo safe ' + ctx.query.name, (error, out) => { ctx.body = { out }; done(); });\n\
+             }));\n\
+             module.exports = router;\n"
+                .to_owned(),
+        ),
+    ];
+    for (files, slot, remedies) in [
+        (&fastify, "job", &["routes", "record"][..]),
+        (&koa, "name", &["routes"][..]),
+    ] {
+        let files: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(name, content)| (*name, content.as_str()))
+            .collect();
+        let entry = format!("GET /{{{slot}}}/run");
+        let results = exercise_routes(
+            &files,
+            &[
+                ("routes/tools.js", "'echo '", &entry, "/run'"),
+                ("routes/tools.js", "'echo safe '", "GET /ping", "'/ping'"),
+            ],
+            &|_, _| {},
+        );
+        let [run, safe] = results.as_slice() else {
+            panic!("{results:?}");
+        };
+        let Outcome::Verified { poc, .. } = &run.0 else {
+            panic!("{run:?}");
+        };
+        assert!(poc.target.starts_with("/api/tools/"), "{poc:?}");
+        assert_eq!(run.1.remedies, remedies);
+        assert!(!matches!(safe.0, Outcome::Verified { .. }), "{safe:?}");
+        assert!(
+            safe.1.outcome > crate::verify::reach::Step::NoRoute,
+            "{safe:?}"
+        );
+    }
+}
+
+#[test]
+fn an_app_names_its_routes_in_a_document_and_its_methods_in_a_405() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("document and methods: skipped (no Docker daemon)");
+        return;
+    }
+    // No framework that is watched: the app says it itself, or it is not known.
+    let app = |document: &str| {
+        format!(
+            "const http = require('http');\n\
+             const {{ exec }} = require('child_process');\n\
+             const openapi = {document};\n\
+             http.createServer((req, res) => {{\n\
+               const url = new URL(req.url, 'http://x');\n\
+               req.query = Object.fromEntries(url.searchParams);\n\
+               const say = (status, value) => {{ res.statusCode = status; res.end(JSON.stringify(value)); }};\n\
+               if (url.pathname === '/openapi.json') return say(200, openapi);\n\
+               const known = url.pathname === '/shop/tools/ping' || url.pathname === '/tools/pong';\n\
+               if (!known) return say(404, {{}});\n\
+               if (url.pathname === '/tools/pong' && req.method !== 'PUT') {{ res.setHeader('Allow', 'DELETE, PUT'); return say(405, {{}}); }}\n\
+               exec('echo ' + req.query.name, (error, out) => say(200, {{ out }}));\n\
+             }}).listen(process.env.PORT || 3000);\n"
+        )
+    };
+    let manifest = r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js"}}"#;
+    let attack = |document: &str| {
+        exercise_routes(
+            &[("package.json", manifest), ("server.js", &app(document))],
+            &[
+                ("server.js", "'echo '", "GET /tools/ping", "createServer"),
+                ("server.js", "'echo '", "ANY /tools/pong", "createServer"),
+            ],
+            &|_, _| {},
+        )
+    };
+    let results = attack("{ servers: [{ url: '/shop' }], paths: { '/tools/ping': { get: {} } } }");
+    for ((outcome, reach), (target, remedy)) in results
+        .iter()
+        .zip([("/shop/tools/ping?", "routes"), ("/tools/pong?", "method")])
+    {
+        let Outcome::Verified { poc, .. } = outcome else {
+            panic!("{outcome:?} {reach:?}");
+        };
+        assert!(poc.target.starts_with(target), "{poc:?}");
+        assert_eq!(reach.remedies, [remedy]);
+    }
+    assert_eq!(results.last().unwrap().0.label(), "verified");
+    // Nothing says where the first one is, or only a prefix in the source does.
+    let nowhere = attack("{ paths: {} }");
+    let (outcome, reach) = nowhere.first().unwrap();
+    assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert_eq!(reach.outcome, crate::verify::reach::Step::NoRoute);
+    let guessed = attack("{ paths: {}, prefix: '/shop' }");
+    let (outcome, reach) = guessed.first().unwrap();
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert_eq!(reach.remedies, ["routes"]);
+}
+
+#[test]
+fn the_recorder_of_routes_only_watches() {
+    // The parts of Express 5 that the recorder touches, and what an app may notice of them: names,
+    // errors, results, that an app makes its router with the settings of its first use, and the time
+    // that a stack costs where routes are added for ever.
+    let framework = "function Router() { const router = (req, res) => router.handle(req, res); Object.setPrototypeOf(router, Router.prototype); router.stack = []; return router; }\n\
+        Router.prototype = function () {};\n\
+        Router.prototype.handle = function handle() {};\n\
+        Router.prototype.use = function use(handler) { if (arguments[0] === undefined) throw new TypeError('argument handler is required'); this.stack.push({ handle: arguments[arguments.length - 1] }); return this; };\n\
+        Router.prototype.route = function route(path) { const route = { path, stack: [] }; this.stack.push({ route }); return route; };\n\
+        const application = {\n\
+          handle() {}, set(name, value) { this.settings[name] = value; },\n\
+          use(path, handler) { this.router.use(path, handler); return this; },\n\
+          route(path) { return this.router.route(path); },\n\
+          post(path, handler) { this.route(path).stack.push({ method: 'post', handle: handler }); return this; },\n\
+        };\n\
+        module.exports = () => { const app = () => {}; let router; Object.assign(app, application, { settings: {} }); Object.defineProperty(app, 'router', { get() { if (!router) { router = new Router(); console.log('router made', JSON.stringify(app.settings)); } return router; } }); return app; };\n\
+        Object.assign(module.exports, { Router, application });\n";
+    let app = "const express = require('express');\n\
+        const app = express(), later = express(), inner = new express.Router();\n\
+        const limit = Error.stackTraceLimit;\n\
+        inner.route('/:id').stack.push({ method: 'put', handle: function change() {} });\n\
+        app.use('/api', inner);\n\
+        app.post('/make', (req) => req.body.name);\n\
+        app.use('/later', later);\n\
+        console.log(express.Router.prototype.use.name, express.Router.prototype.use.length, inner.use(() => {}) === inner);\n\
+        try { inner.use(); } catch (error) { console.log(error.message, error.stack.split('\\n').length > 1); }\n\
+        console.log(Error.stackTraceLimit === limit, Object.keys(express.Router.prototype).join());\n\
+        let stacks = 0;\n\
+        Error.prepareStackTrace = (error) => { stacks += 1; return String(error); };\n\
+        for (let i = 0; i < 9000; i += 1) inner.route(/more/);\n\
+        delete Error.prepareStackTrace;\n\
+        console.log('few stacks', stacks < 5000);\n\
+        setTimeout(() => { later.set('strict', true); later.use('/x', () => {}); }, 100);\n\
+        process.stdin.resume();\n\
+        process.on('exit', () => console.log('ended by itself'));\n";
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "node_modules/express/index.js", framework);
+    write(dir.path(), "app.js", app);
+    write(dir.path(), "recorder.js", routes::RECORDER_JS);
+    let run = |options: &[&str]| {
+        let mut child = Command::new("node")
+            .args(options)
+            .arg("app.js")
+            .current_dir(dir.path())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run node");
+        let table = format!("/tmp/jsspector-routes-{}-0.json", child.id());
+        // The app goes on until its input ends, and nothing of the recorder keeps it after that.
+        let started = std::time::Instant::now();
+        while !options.is_empty()
+            && started.elapsed() < Duration::from_secs(30)
+            && !std::fs::read_to_string(&table).is_ok_and(|table| table.contains("/later/x"))
+        {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        drop(child.stdin.take());
+        let output = child.wait_with_output().unwrap();
+        let table = std::fs::read_to_string(&table).inspect(|_| {
+            let _ = std::fs::remove_file(&table);
+        });
+        assert!(output.stderr.is_empty(), "{output:?}");
+        (output.stdout, table.unwrap_or_default())
+    };
+    let (alone, nothing) = run(&[]);
+    let (watched, table) = run(&["--require", "./recorder.js"]);
+    assert_eq!(
+        String::from_utf8_lossy(&watched),
+        String::from_utf8_lossy(&alone)
+    );
+    assert!(nothing.is_empty());
+    let rows: Vec<serde_json::Value> = serde_json::from_str(&table).expect("a table");
+    let row = |path: &str| rows.iter().find(|row| row["p"] == path).cloned();
+    let change = row("/api/:id").expect("the inner route");
+    assert_eq!(change["m"], serde_json::json!(["PUT"]));
+    assert_eq!(change["h"], serde_json::json!(["change"]));
+    let place = change["at"][0].as_str().unwrap().to_owned();
+    assert!(place.ends_with("/app.js:4"), "{place}");
+    assert_eq!(row("/make").unwrap()["b"], "(req) => req.body.name");
+    assert!(row("/later/x").is_some(), "{rows:?}");
+}
+
+/// An app with accounts, whose sessions travel in a header. `rules` decides about a signed-in `user`.
+fn app_with_accounts(rules: &str) -> String {
+    format!(
+        "const http = require('http');\n\
+         const {{ exec }} = require('child_process');\n\
+         const users = new Map();\n\
+         const sessions = new Map();\n\
+         const read = (req) => new Promise((done) => {{ let text = ''; req.on('data', (part) => {{ text += part; }}); req.on('end', () => {{ try {{ done(JSON.parse(text)); }} catch {{ done({{}}); }} }}); }});\n\
+         http.createServer(async (req, res) => {{\n\
+           const url = new URL(req.url, 'http://x');\n\
+           const say = (status, value) => {{ res.statusCode = status; res.end(JSON.stringify(value)); }};\n\
+           if (url.pathname === '/register') {{\n\
+             const {{ email, password }} = await read(req);\n\
+             if (!email || users.has(email)) return say(409, {{ error: 'taken' }});\n\
+             users.set(email, {{ password, first: users.size === 0 }});\n\
+             return say(201, {{ ok: true }});\n\
+           }}\n\
+           if (url.pathname === '/login') {{\n\
+             const {{ email, password }} = await read(req);\n\
+             if (!users.has(email) || users.get(email).password !== password) return say(401, {{ error: 'wrong' }});\n\
+             const id = require('crypto').randomBytes(16).toString('hex');\n\
+             sessions.set(id, users.get(email));\n\
+             return say(200, {{ token: id }});\n\
+           }}\n\
+           const user = sessions.get((req.headers.authorization || '').slice(7));\n\
+           if (!user) return say(401, {{ message: 'Please log in' }});\n\
+           {rules}\n\
+           req.query = Object.fromEntries(url.searchParams);\n\
+           const name = req.query.name;\n\
+           exec('echo ' + name, (error, out) => say(200, {{ out }}));\n\
+         }}).listen(process.env.PORT || 3000);\n"
+    )
+}
+
+#[test]
+fn the_session_is_that_of_an_account_which_any_visitor_can_make() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("account of any visitor: skipped (no Docker daemon)");
+        return;
+    }
+    let attack = |rules: &str| {
+        exercise_app(
+            &app_with_accounts(rules),
+            jss_core::VulnClass::CommandInjection,
+            "exec",
+            "exec('echo '",
+            "GET /run",
+        )
+    };
+    let (outcome, reach) = attack("");
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert_eq!(reach.unwrap().needs, crate::verify::reach::Needs::Account);
+    // The first account of a new installation is its administrator, and only that one gets there.
+    let (outcome, reach) = attack("if (!user.first) return say(403, { message: 'Not for you' });");
+    assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert_eq!(reach.unwrap().needs, crate::verify::reach::Needs::Admin);
+}
+
+#[test]
+fn a_foreign_page_reads_an_account_only_where_the_browser_sends_the_session() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("session that a browser sends: skipped (no Docker daemon)");
+        return;
+    }
+    let rules = "res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');\n\
+         res.setHeader('Access-Control-Allow-Credentials', 'true');\n\
+         if (url.pathname === '/me') return say(200, { mine: true });";
+    let attack = |source: &str| {
+        exercise_app(
+            source,
+            jss_core::VulnClass::CrossOriginAccess,
+            "res.setHeader",
+            "'Access-Control-Allow-Origin'",
+            "GET /me",
+        )
+        .0
+    };
+    // The token travels in a header, which no other site can add.
+    let token = app_with_accounts(rules);
+    let outcome = attack(&token);
+    assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    // The login answers with a token as well, but what the app reads is its cookie.
+    let cookie = token
+        .replace(
+            "return say(200, { token: id });",
+            "res.setHeader('Set-Cookie', 'sid=' + id + '; Path=/; SameSite=None; Secure'); return say(200, { token: 'x' + id });",
+        )
+        .replace(
+            "(req.headers.authorization || '').slice(7)",
+            "(req.headers.cookie || '').split('sid=').pop()",
+        );
+    let outcome = attack(&cookie);
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+}
+
+#[test]
+fn an_app_for_one_account_is_entered_with_it_and_the_record_says_so() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("app for one account: skipped (no Docker daemon)");
+        return;
+    }
+    let source = app_with_accounts("").replace("users.has(email)) return", "users.size) return");
+    let (outcome, reach) = exercise_app(
+        &source,
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "GET /run",
+    );
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert_eq!(reach.unwrap().needs, crate::verify::reach::Needs::Admin);
+}
+
+/// An app whose only route runs a command behind `gate`, which returns early or lets the request
+/// through. `check` stands between the two: an app that is safe refuses the value there.
+fn gated_app(helpers: &str, gate: &str, check: &str) -> String {
+    format!(
+        "const http = require('http');\n\
+         const crypto = require('crypto');\n\
+         const {{ exec }} = require('child_process');\n\
+         const read = (req) => new Promise((done) => {{ let text = ''; req.on('data', (part) => {{ text += part; }}); req.on('end', () => {{ try {{ done(JSON.parse(text)); }} catch {{ done({{}}); }} }}); }});\n\
+         {helpers}\n\
+         http.createServer(async (req, res) => {{\n\
+           const url = new URL(req.url, 'http://x');\n\
+           const say = (status, value) => {{ res.statusCode = status; res.end(JSON.stringify(value)); }};\n\
+           {gate}\n\
+           req.query = Object.fromEntries(url.searchParams);\n\
+           const name = req.query.name;\n\
+           {check}\n\
+           exec('echo ' + name, (error, out) => say(200, {{ out }}));\n\
+         }}).listen(process.env.PORT || 3000);\n"
+    )
+}
+
+/// Attacks the app of [`gated_app`] twice: as it is, and with a check that makes it safe. Only the
+/// first may be proven. What the record says about it.
+fn proven_behind(helpers: &str, gate: &str) -> crate::verify::Reach {
+    const CHECK: &str =
+        "if (!/^[a-z0-9-]*$/.test(name || '')) return say(400, { error: 'letters only' });";
+    let attack = |check: &str| {
+        exercise_app(
+            &gated_app(helpers, gate, check),
+            jss_core::VulnClass::CommandInjection,
+            "exec",
+            "exec('echo '",
+            "GET /run",
+        )
+    };
+    let (outcome, _) = attack(CHECK);
+    assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    let (outcome, reach) = attack("");
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    reach.unwrap()
+}
+
+/// The app of [`gated_app`], whose gate must stay shut.
+fn unproven_behind(helpers: &str, gate: &str) -> crate::verify::Reach {
+    let (outcome, reach) = exercise_app(
+        &gated_app(helpers, gate, ""),
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "GET /run",
+    );
+    assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    let reach = reach.unwrap();
+    assert_eq!(reach.outcome, crate::verify::reach::Step::SignIn);
+    // The rest of the payloads is not sent to a route that refuses them all alike.
+    assert!(reach.requests < 12, "{reach:?}");
+    reach
+}
+
+#[test]
+fn an_app_without_a_sign_up_is_set_up_by_its_first_account() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("first account of an installation: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = "let owner = null; const sessions = new Set(); const app = { post() {} };\n\
+        app.post('/api/auth/setup'); app.post('/api/auth/login');";
+    let gate = "if (url.pathname === '/api/auth/setup') {\n\
+          const { username, password } = await read(req);\n\
+          if (owner) return say(409, { error: 'set up already' });\n\
+          if (!username || !password || password.length < 8) return say(400, { error: 'username and password are required' });\n\
+          owner = { username, password }; return say(201, { ok: true });\n\
+        }\n\
+        if (url.pathname === '/api/auth/login') {\n\
+          const { username, password } = await read(req);\n\
+          if (!owner || owner.username !== username || owner.password !== password) return say(401, { error: 'wrong' });\n\
+          const id = crypto.randomBytes(16).toString('hex'); sessions.add(id);\n\
+          res.setHeader('Set-Cookie', 'session=' + id + '; Path=/; HttpOnly'); return say(200, { ok: true });\n\
+        }\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        if (!sessions.has((req.headers.cookie || '').split('session=').pop())) return say(401, { error: 'Unauthorized' });";
+    let reach = proven_behind(helpers, gate);
+    assert_eq!(reach.remedies, ["setup"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Admin);
+}
+
+#[test]
+fn the_value_of_a_setting_is_sent_where_the_app_reads_it() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("value of a setting: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = "const TOKEN = process.env.PANEL_TOKEN || 'panel-token-1';\n\
+        const PASSWORD = process.env.PANEL_PASSWORD || 'panel-password-1';";
+    let refuse = "return say(401, { error: 'not allowed' })";
+    let gates = [
+        format!("if (req.headers['x-panel-token'] !== TOKEN) {refuse};"),
+        format!(
+            "req.query = {{ token: url.searchParams.get('token') }}; if (req.query.token !== TOKEN) {refuse};"
+        ),
+        format!(
+            "const sent = Buffer.from((req.headers.authorization || '').replace('Basic ', ''), 'base64').toString();\n\
+             if (sent !== 'admin:' + PASSWORD) {{ res.setHeader('WWW-Authenticate', 'Basic realm=\"panel\"'); {refuse}; }}"
+        ),
+    ];
+    for gate in &gates {
+        let reach = proven_behind(helpers, gate);
+        assert_eq!(reach.remedies, ["setting"], "{gate}");
+        assert_eq!(reach.needs, crate::verify::reach::Needs::Admin, "{gate}");
+    }
+    // A gate that only looks whether there is a value asks for nothing that anybody has to know.
+    let reach = proven_behind(
+        helpers,
+        &format!("if (!req.headers['x-panel-token']) {refuse};"),
+    );
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Nothing);
+}
+
+/// The two functions of a token library, for apps without packages.
+const TOKENS: &str = "const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');\n\
+    const seal = (text, secret) => crypto.createHmac('sha256', secret).update(text).digest('base64url');\n\
+    const jwt = {\n\
+      sign(claims, secret) { const text = encode({ alg: 'HS256', typ: 'JWT' }) + '.' + encode(claims); return text + '.' + seal(text, secret); },\n\
+      verify(token, secret) { const [head, body, sign] = String(token).split('.'); if (!sign || seal(head + '.' + body, secret) !== sign) throw new Error('invalid signature'); return JSON.parse(Buffer.from(body, 'base64url')); },\n\
+    };\n\
+    const tokenFor = (user) => jwt.sign({ userId: user.id, email: user.email, role: user.role, type: 'access' }, SECRET);\n";
+
+#[test]
+fn a_token_is_signed_with_the_secret_that_the_app_was_given() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("signed token: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = format!("const SECRET = process.env.JWT_SECRET || 'signing-secret-1';\n{TOKENS}");
+    let gate = "let claims; try { claims = jwt.verify((req.headers.authorization || '').slice(7), SECRET); } catch { return say(401, { error: 'invalid token' }); }\n\
+        if (claims.type !== 'access' || !claims.userId) return say(401, { error: 'invalid token' });";
+    let reach = proven_behind(&helpers, gate);
+    assert_eq!(reach.remedies, ["signed-token"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Admin);
+}
+
+#[test]
+fn a_gate_that_nobody_was_given_the_key_of_stays_shut() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("gate without a key: skipped (no Docker daemon)");
+        return;
+    }
+    // The secret is made at the start: a token signed with anything else is refused.
+    let helpers = format!("const SECRET = crypto.randomBytes(32).toString('hex');\n{TOKENS}");
+    let gate = "let claims; try { claims = jwt.verify((req.headers.authorization || '').slice(7), SECRET); } catch { return say(401, { error: 'invalid token' }); }";
+    let reach = unproven_behind(&helpers, gate);
+    assert!(reach.remedies.is_empty(), "{reach:?}");
+    // The route is for administrators, and the app says so to everybody else: no way in makes one.
+    let helpers = format!("const SECRET = process.env.JWT_SECRET || 'signing-secret-1';\n{TOKENS}");
+    let gate = format!(
+        "{gate}\nif (claims.role !== 'admin') return say(403, {{ error: 'administrators only' }});"
+    );
+    let reach = unproven_behind(&helpers, &gate);
+    assert!(reach.remedies.is_empty(), "{reach:?}");
+}
+
+#[test]
+fn a_visitors_account_opens_a_route_for_users_and_none_for_administrators() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("route for administrators: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = "const users = new Map(); const sessions = new Map(); const app = { post() {} };\n\
+        app.post('/api/auth/register'); app.post('/api/auth/login');";
+    let gate = "if (url.pathname === '/api/auth/register') {\n\
+          const { email, password } = await read(req);\n\
+          if (!email || !password) return say(400, { error: 'email and password are required' });\n\
+          users.set(email, { password, role: 'user' }); return say(201, { ok: true });\n\
+        }\n\
+        if (url.pathname === '/api/auth/login') {\n\
+          const { email, password } = await read(req); const user = users.get(email);\n\
+          if (!user || user.password !== password) return say(401, { error: 'wrong' });\n\
+          const id = crypto.randomBytes(16).toString('hex'); sessions.set(id, user); return say(200, { token: id });\n\
+        }\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        const user = sessions.get((req.headers.authorization || '').slice(7));\n\
+        if (!user) return say(401, { error: 'Unauthorized' });";
+    let reach = proven_behind(helpers, gate);
+    assert_eq!(reach.remedies, ["sign-up"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Account);
+    let gate = format!(
+        "{gate}\nif (user.role !== 'admin') return say(403, {{ error: 'administrators only' }});"
+    );
+    let reach = unproven_behind(helpers, &gate);
+    assert!(reach.remedies.is_empty(), "{reach:?}");
+}
+
+/// An app where accounts have notes: the list gives a caller its own ones. `rules` stand before the
+/// routes of one note.
+fn app_with_notes(rules: &str) -> tempfile::TempDir {
+    let helpers = "const users = new Map(); const sessions = new Map(); const notes = new Map(); const app = { post() {} };\n\
+        app.post('/api/auth/register'); app.post('/api/auth/login');";
+    let gate = "if (url.pathname === '/api/auth/register') {\n\
+          const { email, password } = await read(req);\n\
+          if (!email || !password) return say(400, { error: 'email and password are required' });\n\
+          users.set(email, { email, password }); return say(201, { ok: true });\n\
+        }\n\
+        if (url.pathname === '/api/auth/login') {\n\
+          const { email, password } = await read(req); const user = users.get(email);\n\
+          if (!user || user.password !== password) return say(401, { error: 'wrong' });\n\
+          const id = crypto.randomBytes(16).toString('hex'); sessions.set(id, user); return say(200, { token: id });\n\
+        }\n\
+        if (!url.pathname.startsWith('/api/notes')) return say(404, { error: 'no such route' });\n\
+        const user = sessions.get((req.headers.authorization || '').slice(7));\n\
+        if (!user) return say(401, { error: 'Unauthorized' });";
+    let routes = format!(
+        "const id = url.pathname.split('/')[3];\n\
+         if (!id && req.method === 'GET') return say(200, [...notes.values()].filter((note) => SHARED || note.of === user.email));\n\
+         if (!id && req.method === 'POST') {{\n\
+           const {{ title }} = await read(req); if (!title) return say(400, {{ error: 'title is required' }});\n\
+           const note = {{ id: crypto.randomUUID(), title, of: user.email }}; notes.set(note.id, note); return say(201, note);\n\
+         }}\n\
+         const note = notes.get(id); if (!note) return say(404, {{ error: 'no such note' }});\n\
+         {rules}\n\
+         if (req.method === 'DELETE') {{ notes.delete(id); return say(200, {{ ok: true }}); }}\n\
+         if (req.method === 'PUT') {{ Object.assign(note, await read(req)); return say(200, note); }}\n\
+         return say(200, note);"
+    );
+    let shared = rules.contains("everybody's");
+    let server = gated_app(
+        &format!("{helpers}\nconst SHARED = {shared};"),
+        gate,
+        &routes,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.js", &server);
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"notes","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    dir
+}
+
+fn take_a_note(rules: &str, method: Method) -> Outcome {
+    let dir = app_with_notes(rules);
+    let mut session = Session::start(dir.path()).expect("the app with notes should start");
+    let mut probe = Probe::call(
+        method,
+        "/api/notes/{id}".to_owned(),
+        Entry::PathParam("id".to_owned()),
+        jss_core::VulnClass::BrokenAccessControl,
+    );
+    probe.auth = Some(session.usual_sign_in());
+    let outcome = session.exercise(&probe);
+    session.teardown();
+    outcome
+}
+
+#[test]
+fn the_record_of_another_account_is_taken_by_its_id() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("records of others: skipped (no Docker daemon)");
+        return;
+    }
+    for (method, seen) in [
+        (Method::Get, "the answer has the text `jssn"),
+        (Method::Delete, "the record is gone for its owner"),
+    ] {
+        let outcome = take_a_note("", method);
+        let Outcome::Verified { poc, .. } = &outcome else {
+            panic!("{method:?} takes the note of another account, got {outcome:?}");
+        };
+        assert!(poc.evidence.contains(seen), "{}", poc.evidence);
+        assert!(
+            poc.evidence
+                .contains("its list `GET /api/notes` shows it to its owner")
+        );
+        assert!(
+            poc.evidence
+                .contains("Without a session the route refuses (HTTP 401)")
+        );
+        assert_eq!(poc.command.matches("curl ").count(), 2, "{}", poc.command);
+    }
+}
+
+#[test]
+fn a_record_that_is_asked_for_or_shared_is_nobodys_secret() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("records of nobody: skipped (no Docker daemon)");
+        return;
+    }
+    let asks = "if (note.of !== user.email) return say(404, { error: 'no such note' });";
+    let outcome = take_a_note(asks, Method::Get);
+    assert!(
+        matches!(outcome, Outcome::NotReproduced { .. }),
+        "{outcome:?}"
+    );
+    let outcome = take_a_note(asks, Method::Delete);
+    assert!(
+        matches!(outcome, Outcome::NotReproduced { .. }),
+        "{outcome:?}"
+    );
+    // The list shows every note to every account: that is what the app is for.
+    let outcome = take_a_note("/* everybody's */", Method::Get);
+    let Outcome::Skipped { reason } = &outcome else {
+        panic!("a shared note proves nothing, got {outcome:?}");
+    };
+    assert!(
+        reason.contains("its list shows it to every account"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn a_fixed_text_behind_a_gate_that_was_opened_is_no_proof() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("fixed text behind a gate: skipped (no Docker daemon)");
+        return;
+    }
+    // Every answer behind the gate looks like the output of `id`, and the command has no input.
+    let gate = "if (req.headers['x-panel-client'] !== '1') return say(403, { error: 'clients must send X-Panel-Client: 1' });";
+    let fixed = "if (url.pathname === '/run') return exec('echo ' + Number(name), () => say(200, { out: 'uid=0(root) gid=0(root)' }));";
+    let (outcome, reach) = exercise_app(
+        &gated_app("", gate, fixed),
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "GET /run",
+    );
+    assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    let reach = reach.unwrap();
+    assert_eq!(reach.outcome, crate::verify::reach::Step::Reached);
+    assert_eq!(reach.remedies, ["header"]);
+}
+
+#[test]
+fn a_known_administrator_is_not_used_where_a_visitors_account_is_refused_for_its_role() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("known administrator: skipped (no Docker daemon)");
+        return;
+    }
+    // One status for nobody and for the wrong role: only the words tell them apart.
+    let helpers = "const first = {\n  email: 'boss@example.com',\n  password: 'Start-1234',\n};\n\
+        const users = new Map([[first.email, { password: first.password, role: 'admin' }]]);\n\
+        const sessions = new Map(); const app = { post() {} };\n\
+        app.post('/api/auth/register'); app.post('/api/auth/login');";
+    let gate = |check: &str| {
+        format!(
+            "if (url.pathname === '/api/auth/register') {{\n\
+               const {{ email, password }} = await read(req);\n\
+               if (!email || !password || users.has(email)) return say(400, {{ error: 'email and password are required' }});\n\
+               users.set(email, {{ password, role: 'user' }}); return say(201, {{ ok: true }});\n\
+             }}\n\
+             if (url.pathname === '/api/auth/login') {{\n\
+               const {{ email, password }} = await read(req); const user = users.get(email);\n\
+               if (!user || user.password !== password) return say(401, {{ error: 'wrong' }});\n\
+               const id = crypto.randomBytes(16).toString('hex'); sessions.set(id, user); return say(200, {{ token: id }});\n\
+             }}\n\
+             if (url.pathname !== '/run') return say(404, {{ error: 'no such route' }});\n\
+             const user = sessions.get((req.headers.authorization || '').slice(7));\n\
+             if (!user) return say(401, {{ error: 'Unauthorized' }});\n\
+             {check}"
+        )
+    };
+    let check = "if (user.role !== 'admin') return say(401, { error: 'Administrators only' });";
+    let reach = unproven_behind(helpers, &gate(check));
+    assert!(reach.remedies.is_empty(), "{reach:?}");
+}
+
+#[test]
+fn a_form_token_that_is_good_for_one_session_is_got_again_after_the_login() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("form token of a session: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = "const key = crypto.randomBytes(16); const users = new Map(); const sessions = new Set();\n\
+        const tokenOf = (sid) => crypto.createHmac('sha256', key).update(sid).digest('hex');";
+    let gate = "const sid = (/sid=([0-9a-f]+)/.exec(req.headers.cookie || '') || ['', ''])[1];\n\
+        if (url.pathname === '/csrf-token') return say(200, { csrfToken: tokenOf(sid) });\n\
+        if (req.method === 'POST' && req.headers['x-csrf-token'] !== tokenOf(sid)) return say(403, { error: 'invalid csrf token' });\n\
+        if (url.pathname === '/register') {\n\
+          const { email, password } = await read(req);\n\
+          if (!email || !password) return say(400, { error: 'email and password are required' });\n\
+          users.set(email, password); return say(201, { ok: true });\n\
+        }\n\
+        if (url.pathname === '/login') {\n\
+          const { email, password } = await read(req);\n\
+          if (!email || users.get(email) !== password) return say(401, { error: 'wrong' });\n\
+          const id = crypto.randomBytes(16).toString('hex'); sessions.add(id);\n\
+          res.setHeader('Set-Cookie', 'sid=' + id + '; HttpOnly; Path=/'); return say(200, { ok: true });\n\
+        }\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        if (!sessions.has(sid)) return say(401, { error: 'Unauthorized' });";
+    let (outcome, reach) = exercise_app(
+        &gated_app(helpers, gate, ""),
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "POST /run",
+    );
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    let reach = reach.unwrap();
+    assert!(reach.remedies.contains(&"sign-up"), "{reach:?}");
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Account);
+}
+
+/// Accounts whose session is a cookie behind the one of a CSRF check, as many apps set them.
+const ACCOUNTS_WITH_TWO_COOKIES: &str = "if (url.pathname === '/register') {\n\
+      const { email, password } = await read(req);\n\
+      if (!email || users.has(email)) return say(409, { error: 'taken' });\n\
+      users.set(email, password); return say(201, { ok: true });\n\
+    }\n\
+    const cookie = (name) => (new RegExp(name + '=([^;]+)').exec(req.headers.cookie || '') || ['', ''])[1];\n\
+    if (url.pathname === '/login') {\n\
+      const { email, password } = await read(req);\n\
+      if (!email || users.get(email) !== password) return say(401, { error: 'wrong' });\n\
+      const id = crypto.randomBytes(16).toString('hex'), token = crypto.randomBytes(16).toString('hex') + '|x'; sessions.set(id, token);\n\
+      res.setHeader('Set-Cookie', ['XSRF-TOKEN=' + encodeURIComponent(token) + '; Path=/', 'sid=' + id + '; HttpOnly; Path=/']); return say(200, { ok: true });\n\
+    }\n\
+    if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+    if (!sessions.has(cookie('sid'))) return say(401, { error: 'Unauthorized' });";
+
+#[test]
+fn every_cookie_of_a_login_goes_along_and_the_app_gets_its_token_back() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("cookies of a login: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = "const users = new Map(); const sessions = new Map();";
+    let reach = proven_behind(helpers, ACCOUNTS_WITH_TWO_COOKIES);
+    assert_eq!(reach.remedies, ["sign-up"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Account);
+    // The token stands nowhere but in the cookie that the login set.
+    let gate = format!(
+        "{ACCOUNTS_WITH_TWO_COOKIES}\n\
+         const token = decodeURIComponent(cookie('XSRF-TOKEN'));\n\
+         if (!token || req.headers['x-csrf-token'] !== token) return say(403, {{ message: 'Forbidden: invalid CSRF token' }});"
+    );
+    let (outcome, reach) = exercise_app(
+        &gated_app(helpers, &gate, ""),
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "POST /run",
+    );
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert_eq!(reach.unwrap().needs, crate::verify::reach::Needs::Account);
+}
+
+#[test]
+fn an_app_that_answers_its_own_page_only_gets_what_that_page_sends() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("requests of the own page: skipped (no Docker daemon)");
+        return;
+    }
+    for (check, remedy) in [
+        (
+            "if (req.headers.origin !== 'http://' + req.headers.host) return say(403, { message: 'Cross-site request rejected' });",
+            "origin",
+        ),
+        (
+            "if (!['http://localhost:5173'].includes(req.headers.origin)) return say(403, { error: 'Requests must come from an approved application origin.' });",
+            "origin",
+        ),
+        (
+            "if (req.headers['x-shop-client'] !== 'web-ui') return say(403, { error: 'Request rejected: missing security header.' });",
+            "header",
+        ),
+        (
+            "if (!/Mozilla/.test(req.headers['user-agent'] || '')) return say(403, { detail: 'Bot access denied' });",
+            "header",
+        ),
+    ] {
+        let reach = proven_behind("", check);
+        assert_eq!(reach.remedies, [remedy], "{check}");
+        assert_eq!(reach.needs, crate::verify::reach::Needs::Nothing);
+    }
+    // What helps with nothing is taken back, and the gate stays what it is.
+    let reach = unproven_behind(
+        "",
+        "return say(403, { message: 'Cross-site request rejected' });",
+    );
+    assert!(reach.remedies.is_empty(), "{reach:?}");
+}
+
+#[test]
+fn a_gate_that_nobody_configured_is_and_then_opens() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("settings of a gate: skipped (no Docker daemon)");
+        return;
+    }
+    // Without the setting nobody gets in, not even who knows it.
+    let helpers = "const adminKey = process.env.SHOP_ADMIN_KEY || '';";
+    let gate = "if (!adminKey || req.headers['x-admin-key'] !== adminKey) return say(401, { error: 'Admin API key required' });";
+    let reach = proven_behind(helpers, gate);
+    assert_eq!(reach.remedies, ["setting"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Admin);
+    // A login that is off until there is a password for it, with the name that goes with it.
+    let helpers = "const sessions = new Set(); const { SHOP_USER, SHOP_PASSWORD } = { SHOP_USER: process.env.SHOP_ADMIN_USER, SHOP_PASSWORD: process.env.SHOP_ADMIN_PASSWORD };";
+    let gate = "if (url.pathname === '/login') {\n\
+          if (!SHOP_USER || !SHOP_PASSWORD) return say(503, { error: 'Sign-in is not configured.' });\n\
+          const { username, password } = await read(req);\n\
+          if (username !== SHOP_USER || password !== SHOP_PASSWORD) return say(401, { error: 'wrong' });\n\
+          const id = crypto.randomBytes(16).toString('hex'); sessions.add(id); return say(200, { token: id });\n\
+        }\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        if (!sessions.has((req.headers.authorization || '').slice(7))) return say(401, { error: 'Unauthorized' });";
+    let reach = proven_behind(helpers, gate);
+    assert_eq!(reach.remedies, ["known-account"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Admin);
+}
+
+#[test]
+fn what_the_app_prints_for_its_operator_opens_it_and_the_record_says_so() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("printed ways: skipped (no Docker daemon)");
+        return;
+    }
+    // A link whose token is changed for a cookie.
+    let helpers = "const token = crypto.randomBytes(12).toString('hex'), sid = crypto.randomBytes(12).toString('hex');\n\
+        console.log('Open http://localhost:3000/enter?token=' + token);";
+    let gate = "if (url.pathname === '/enter' && url.searchParams.get('token') === token) { res.setHeader('Set-Cookie', 'sid=' + sid + '; HttpOnly'); return say(200, { ok: true }); }\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        if (!(req.headers.cookie || '').includes(sid)) return say(401, { error: 'Open the link printed in the terminal' });";
+    let reach = proven_behind(helpers, gate);
+    assert_eq!(reach.remedies, ["printed"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Admin);
+    // A code that the page sends in a header.
+    let helpers =
+        "const code = crypto.randomBytes(6).toString('hex');\nconsole.log('Access code: ' + code);";
+    let gate = "if (req.headers['x-access-code'] !== code) return say(401, { error: 'wrong or missing access code' });";
+    let reach = proven_behind(helpers, gate);
+    assert_eq!(reach.remedies, ["printed"]);
+}
+
+#[test]
+fn a_sign_up_that_wants_all_fields_gets_those_that_its_handler_reads() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("all fields of a sign-up: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = "const users = new Map(); const sessions = new Set();";
+    let gate = r#"
+  if (url.pathname === '/register') {
+    req.body = await read(req);
+    const { shopName, ownerName, phone, password, email } = req.body;
+    if (!shopName || !ownerName || !phone || !password) {
+      return say(400, { error: 'Please fill in all the fields' });
+    }
+    users.set(email, password);
+    return say(201, { ok: true });
+  }
+  if (url.pathname === '/login') {
+    const { email, password } = await read(req);
+    if (!email || users.get(email) !== password) return say(401, { error: 'wrong' });
+    const id = crypto.randomBytes(16).toString('hex');
+    sessions.add(id);
+    return say(200, { token: id });
+  }
+  if (url.pathname !== '/run') return say(404, { error: 'no such route' });
+  if (!sessions.has((req.headers.authorization || '').slice(7))) return say(401, { error: 'Unauthorized' });
+"#;
+    let reach = proven_behind(helpers, gate);
+    assert_eq!(reach.remedies, ["sign-up"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Account);
+}
+
+#[test]
+fn a_sign_up_that_takes_no_other_field_gets_none() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("strict sign-up: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = "const users = new Map(); const sessions = new Set();\n\
+        const other = (body, known) => Object.keys(body).find((name) => !known.includes(name));";
+    let gate = "if (url.pathname === '/register') {\n\
+          const body = await read(req), more = other(body, ['email', 'password', 'team']);\n\
+          if (more) return say(400, { message: ['property ' + more + ' should not exist'], error: 'Bad Request' });\n\
+          if (!body.email) return say(400, { message: ['email must be an email'] });\n\
+          if (!Array.isArray(body.team) || !body.team.length) return say(400, { message: '\"team\" must contain at least 1 items' });\n\
+          users.set(body.email, body.password); return say(201, { ok: true });\n\
+        }\n\
+        if (url.pathname === '/login') {\n\
+          const body = await read(req), more = other(body, ['email', 'password']);\n\
+          if (more) return say(422, { message: '\"' + more + '\" is not allowed' });\n\
+          if (!body.email || users.get(body.email) !== body.password) return say(401, { error: 'wrong' });\n\
+          const id = crypto.randomBytes(16).toString('hex'); sessions.add(id); return say(200, { token: id });\n\
+        }\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        if (!sessions.has((req.headers.authorization || '').slice(7))) return say(401, { error: 'Unauthorized' });";
+    let reach = proven_behind(helpers, gate);
+    assert_eq!(reach.remedies, ["sign-up"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Account);
+}
+
+#[test]
+fn the_accounts_of_a_sign_in_library_are_made_at_its_own_routes() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("sign-in libraries: skipped (no Docker daemon)");
+        return;
+    }
+    let session = "const sid = (/session[-_]token=([0-9a-f]+)/.exec(req.headers.cookie || '') || ['', ''])[1];\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        if (!sessions.has(sid)) return say(401, { error: 'Unauthorized' });";
+    // `betterAuth({ emailAndPassword: { enabled: true } })`: a name is asked for, and the origin once
+    // there are cookies.
+    let helpers = "/* betterAuth({ emailAndPassword: { enabled: true } }) */ const users = new Map(); const sessions = new Set();\n\
+        const enter = (res) => { const id = crypto.randomBytes(16).toString('hex'); sessions.add(id); res.setHeader('Set-Cookie', 'better-auth.session_token=' + id + '; HttpOnly; Path=/'); };";
+    let gate = format!(
+        "if (url.pathname === '/api/auth/sign-up/email') {{\n\
+           const {{ email, password, name }} = await read(req);\n\
+           if (!name) return say(400, {{ code: 'VALIDATION_ERROR', message: '[body.name] Invalid input: expected string, received undefined' }});\n\
+           users.set(email, password); enter(res); return say(200, {{ user: {{ email }} }});\n\
+         }}\n\
+         if (url.pathname === '/api/auth/sign-in/email') {{\n\
+           const {{ email, password }} = await read(req);\n\
+           if (!email || users.get(email) !== password) return say(401, {{ code: 'INVALID_EMAIL_OR_PASSWORD' }});\n\
+           enter(res); return say(200, {{ redirect: false }});\n\
+         }}\n\
+         {session}"
+    );
+    let reach = proven_behind(helpers, &gate);
+    assert_eq!(reach.remedies, ["sign-up"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Account);
+    // NextAuth: the sign-up is the app's own, the login takes a form with the token of its cookie.
+    let helpers = "/* import from 'next-auth'; CredentialsProvider({ async authorize() {} }) */ const users = new Map(); const sessions = new Set();\n\
+        const form = (req) => new Promise((done) => { let text = ''; req.on('data', (part) => { text += part; }); req.on('end', () => done(new URLSearchParams(text))); });";
+    let gate = format!(
+        "if (url.pathname === '/api/auth/csrf') {{\n\
+           const token = crypto.randomBytes(16).toString('hex');\n\
+           res.setHeader('Set-Cookie', 'next-auth.csrf-token=' + token + '%7Chash; HttpOnly; Path=/'); return say(200, {{ csrfToken: token }});\n\
+         }}\n\
+         if (url.pathname === '/register') {{\n\
+           const {{ email, password }} = await read(req);\n\
+           if (!email || !password) return say(400, {{ error: 'email and password are required' }});\n\
+           users.set(email, password); return say(201, {{ ok: true }});\n\
+         }}\n\
+         if (url.pathname === '/api/auth/callback/credentials') {{\n\
+           const sent = await form(req), token = sent.get('csrfToken');\n\
+           if (!token || !(req.headers.cookie || '').includes(token)) return say(200, {{ url: '/api/auth/signin?csrf=true' }});\n\
+           if (users.get(sent.get('email')) !== sent.get('password')) return say(401, {{ url: '/api/auth/error?error=CredentialsSignin' }});\n\
+           const id = crypto.randomBytes(16).toString('hex'); sessions.add(id);\n\
+           res.setHeader('Set-Cookie', 'next-auth.session-token=' + id + '; HttpOnly; Path=/'); return say(200, {{ url: '/' }});\n\
+         }}\n\
+         {session}"
+    );
+    let reach = proven_behind(helpers, &gate);
+    assert_eq!(reach.remedies, ["sign-up"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Account);
+}
+
+#[test]
+fn a_handler_that_checks_the_session_itself_is_attacked_with_the_one_of_a_visitor() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("session that the handler checks: skipped (no Docker daemon)");
+        return;
+    }
+    let attack = |rules: &str| {
+        let source = app_with_accounts(rules);
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "server.js", &source);
+        write(
+            dir.path(),
+            "package.json",
+            r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+        );
+        let (finding, mut probe) = finding_in(
+            &source,
+            jss_core::VulnClass::CommandInjection,
+            "exec",
+            "exec('echo '",
+            "GET /run",
+        );
+        probe.auth = Some(crate::verify::plan::AuthBootstrap {
+            cookie: "token".to_owned(),
+            register_paths: vec!["/register".to_owned()],
+            login_paths: vec!["/login".to_owned()],
+            default_credentials: false,
+            route_gate: false,
+        });
+        let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+        session
+            .activate_sink(&finding)
+            .expect("the sink should be there");
+        let outcome = session.exercise(&probe);
+        session.teardown();
+        outcome
+    };
+    // It refuses the harmless request as well, for what that one asks for.
+    let outcome = attack(
+        "if (/^[a-z0-9_-]*$/i.test(url.searchParams.get('name') || '')) return say(403, { message: 'Nothing to do' });",
+    );
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    // A refusal that names the role is the same for every payload.
+    let outcome = attack("if (!user.boss) return say(403, { message: 'Administrators only' });");
+    let stopped = |reason: &str| reason.contains("the remaining payloads were not sent");
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if stopped(reason)),
+        "{outcome:?}"
+    );
+}
+
+#[test]
+fn a_header_that_the_refusal_names_opens_the_route_for_everybody() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("header that a refusal names: skipped (no Docker daemon)");
+        return;
+    }
+    let gate = "if (req.headers['x-panel-client'] !== '1') return say(403, { error: 'clients must send X-Panel-Client: 1' });";
+    let reach = proven_behind("", gate);
+    assert_eq!(reach.remedies, ["header"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Nothing);
+    // A page of another site cannot send it: what it would read stays closed.
+    let rules = "res.setHeader('Access-Control-Allow-Origin', req.headers.origin || '*');\n\
+         res.setHeader('Access-Control-Allow-Credentials', 'true');\n\
+         if (url.pathname === '/me') return say(200, { mine: true });";
+    let source = gated_app("", &format!("{gate}\n{rules}"), "");
+    let (outcome, _) = exercise_app(
+        &source,
+        jss_core::VulnClass::CrossOriginAccess,
+        "res.setHeader",
+        "'Access-Control-Allow-Origin'",
+        "GET /me",
+    );
+    assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+}
+
+#[test]
+fn an_account_that_comes_with_the_app_signs_in() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("account that comes with the app: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = "const first = {\n  username: 'boss',\n  password: 'Start-1234',\n};\n\
+        const sessions = new Set(); const app = { post() {} }; app.post('/api/login');";
+    let gate = "if (url.pathname === '/api/login') {\n\
+          const { username, password } = await read(req);\n\
+          if (username !== first.username || password !== first.password) return say(401, { error: 'wrong' });\n\
+          const id = crypto.randomBytes(16).toString('hex'); sessions.add(id); return say(200, { token: id });\n\
+        }\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        if (!sessions.has((req.headers.authorization || '').slice(7))) return say(401, { error: 'Unauthorized' });";
+    let reach = proven_behind(helpers, gate);
+    assert_eq!(reach.remedies, ["known-account"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Admin);
+}
+
+#[test]
+fn the_only_account_of_an_app_signs_in_again_after_a_new_start() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("account after a new start: skipped (no Docker daemon)");
+        return;
+    }
+    // The account outlives the app's new start, its session does not.
+    let helpers =
+        "const fs = require('fs'); const FILE = '/tmp/owner.json'; const sessions = new Set();";
+    let gate = "const owner = fs.existsSync(FILE) ? JSON.parse(fs.readFileSync(FILE, 'utf8')) : null;\n\
+        if (url.pathname === '/register') {\n\
+          const { email, password } = await read(req);\n\
+          if (owner) return say(400, { error: 'Registration closed' });\n\
+          if (!email || !password) return say(400, { error: 'email and password are required' });\n\
+          fs.writeFileSync(FILE, JSON.stringify({ email, password })); return say(201, { ok: true });\n\
+        }\n\
+        if (url.pathname === '/login') {\n\
+          const { email, password } = await read(req);\n\
+          if (!owner || owner.email !== email || owner.password !== password) return say(401, { error: 'wrong' });\n\
+          const id = crypto.randomBytes(16).toString('hex'); sessions.add(id); return say(200, { token: id });\n\
+        }\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        if (!sessions.has((req.headers.authorization || '').slice(7))) return say(401, { error: 'Unauthorized' });";
+    let source = gated_app(helpers, gate, "");
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "server.js", &source);
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    let (_, probe) = finding_in(
+        &source,
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "GET /run",
+    );
+    let harmless = payload::benign(&probe);
+    let boot = crate::verify::plan::AuthBootstrap {
+        cookie: "token".to_owned(),
+        register_paths: vec!["/register".to_owned()],
+        login_paths: vec!["/login".to_owned()],
+        default_credentials: false,
+        route_gate: true,
+    };
+    let opens = |session: &Session| {
+        matches!(
+            session.pass_gate(&probe, &boot, &harmless),
+            super::ways_in::Gate::Open(_)
+        )
+    };
+    let before = opens(&session);
+    session
+        .relaunch_raw(&[])
+        .expect("the app should start again");
+    let after = opens(&session);
+    session.teardown();
+    assert!(before && after, "before {before}, after {after}");
+}
+
+#[test]
+fn a_script_of_the_project_gets_its_time_and_keeps_no_memory_of_this_computer() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("script without an end: skipped (no Docker daemon)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "server.js",
+        "require('http').createServer((req, res) => res.end('ok')).listen(process.env.PORT || 3000);\n",
+    );
+    write(
+        dir.path(),
+        "loud.js",
+        "console.log('x'.repeat(1000)); console.error('y');\n",
+    );
+    write(
+        dir.path(),
+        "stubborn.js",
+        "process.on('SIGTERM', () => {}); setInterval(() => console.log('still here'), 100);\n",
+    );
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js","seed":"node loud.js","loud":"node loud.js","stubborn":"node stubborn.js"}}"#,
+    );
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    let began = std::time::Instant::now();
+    let seeded = session.run_seed_script();
+    let loud = session.run_project_script("loud").unwrap();
+    let stubborn = session.run_project_script("stubborn").unwrap();
+    let took = began.elapsed();
+    session.teardown();
+    assert!(seeded);
+    assert!(loud.status.success(), "{loud:?}");
+    assert!(loud.stdout.is_empty() && loud.stderr.is_empty(), "{loud:?}");
+    assert!(!stubborn.status.success());
+    assert!(took.as_secs() < 80, "{took:?}");
+}
+
+/// The routes of an app whose users are in its memory. `sign_up` and `login` decide first; what an
+/// account's session is looked for in is a header.
+fn app_with_users(sign_up: &str, login: &str) -> (String, String) {
+    let helpers =
+        "const users = new Map(); const sessions = new Map(); const app = { post() {} };\n\
+        app.post('/api/auth/login');"
+            .to_owned();
+    let gate = format!(
+        "if (url.pathname === '/register') {{\n\
+           const {{ email, password }} = await read(req);\n\
+           if (!email || !password) return say(400, {{ error: 'email and password are required' }});\n\
+           {sign_up}\n\
+           users.set(email, {{ password, first: !users.size }}); return say(201, {{ ok: true }});\n\
+         }}\n\
+         if (url.pathname === '/api/auth/login') {{\n\
+           const {{ email, password }} = await read(req);\n\
+           {login}\n\
+           const user = users.get(email);\n\
+           if (!user || user.password !== password) return say(401, {{ error: 'wrong' }});\n\
+           const id = crypto.randomBytes(16).toString('hex'); sessions.set(id, user); return say(200, {{ token: id }});\n\
+         }}\n\
+         if (url.pathname !== '/run') return say(404, {{ error: 'no such route' }});\n\
+         if (!sessions.has((req.headers.authorization || '').slice(7))) return say(401, {{ error: 'Unauthorized' }});"
+    );
+    (helpers, gate)
+}
+
+#[test]
+fn an_account_that_the_operator_has_to_let_in_is_no_visitors() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("account of the operator: skipped (no Docker daemon)");
+        return;
+    }
+    let operator_only = [
+        // Every sign-up is taken, and all but the first wait for the operator.
+        (
+            "",
+            "if (users.has(email) && !users.get(email).first) return say(403, { error: 'Your account waits for approval' });",
+        ),
+        // The app says yes, and there is no account.
+        (
+            "if (users.size) return say(200, { ok: false, message: 'Registration is closed' });",
+            "",
+        ),
+        // A sign-up is taken from the computer that the app runs on only.
+        (
+            "if (!/127\\.0\\.0\\.1$|^::1$/.test(req.socket.remoteAddress)) return say(403, { error: 'Only from this computer' });",
+            "",
+        ),
+        // Only the people of the company sign up. The setting has the domain of the example file.
+        (
+            "if (!email.endsWith('@example.com')) return say(403, { error: 'Not one of us' });",
+            "",
+        ),
+        // No sign-up at all: the first name that signs in is made the administrator.
+        (
+            "return say(404, { error: 'no such route' });",
+            "if (!users.size && email) users.set(email, { password });",
+        ),
+    ];
+    for (sign_up, login) in operator_only {
+        let (helpers, gate) = app_with_users(sign_up, login);
+        let reach = proven_behind(&helpers, &gate);
+        assert_eq!(
+            reach.needs,
+            crate::verify::reach::Needs::Admin,
+            "{sign_up}{login}"
+        );
+    }
+    let anybody = [
+        ("", ""),
+        // An app that lets in whoever gives a name.
+        (
+            "return say(404, { error: 'no such route' });",
+            "if (email && !users.has(email)) users.set(email, { password });",
+        ),
+    ];
+    for (sign_up, login) in anybody {
+        let (helpers, gate) = app_with_users(sign_up, login);
+        let reach = proven_behind(&helpers, &gate);
+        assert_eq!(
+            reach.needs,
+            crate::verify::reach::Needs::Account,
+            "{sign_up}{login}"
+        );
+    }
+}
+
+#[test]
+fn a_route_for_the_apps_own_computer_proves_nothing() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("route for the own computer: skipped (no Docker daemon)");
+        return;
+    }
+    let attack = |gate: &str| {
+        exercise_app(
+            &gated_app("", gate, ""),
+            jss_core::VulnClass::CommandInjection,
+            "exec",
+            "exec('echo '",
+            "GET /run",
+        )
+    };
+    let from_here = "/127\\.0\\.0\\.1$|^::1$/.test(req.socket.remoteAddress)";
+    let (outcome, reach) = attack(&format!(
+        "if (!{from_here}) return say(403, {{ error: 'Only from this computer' }});"
+    ));
+    assert!(
+        matches!(&outcome, Outcome::Skipped { reason } if reason.contains("another one is refused")),
+        "{outcome:?}"
+    );
+    assert_eq!(reach.unwrap().outcome, crate::verify::reach::Step::SignIn);
+    // One that asks everybody else for a sign-in takes an account.
+    let (helpers, gate) = app_with_users("", "");
+    let others = gate.replace(
+        "if (!sessions.has(",
+        &format!("if (!{from_here} && !sessions.has("),
+    );
+    assert_ne!(gate, others);
+    let (outcome, reach) = exercise_app(
+        &gated_app(&helpers, &others, ""),
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "GET /run",
+    );
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert_eq!(reach.unwrap().needs, crate::verify::reach::Needs::Account);
+    // One that only writes the address down is open to all.
+    let (outcome, reach) = attack(&format!("console.log({from_here});"));
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert_eq!(reach.unwrap().needs, crate::verify::reach::Needs::Nothing);
+}
+
+#[test]
+fn a_second_process_of_the_app_is_ended_and_not_waited_for_when_it_ends_itself() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("second process of an app: skipped (no Docker daemon)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "server.js",
+        "const fs = require('fs');\n\
+         if (process.env.NODE_ENV === 'production' && fs.existsSync('/tmp/no-more')) process.exit(1);\n\
+         require('http').createServer((req, res) => res.end(process.env.NODE_ENV)).listen(process.env.PORT || 3000);\n",
+    );
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    // Twice: the first one must not have the port any more.
+    let started = [(); 2].map(|()| {
+        let started = session.start_in_production();
+        session.stop_production();
+        started
+    });
+    let told = session.exec(&session.app, &["touch", "/tmp/no-more"]);
+    let began = std::time::Instant::now();
+    let ended = session.start_in_production();
+    let took = began.elapsed();
+    session.teardown();
+    assert_eq!(started, [true, true]);
+    assert!(told.is_ok_and(|output| output.status.success()));
+    assert!(!ended);
+    assert!(took.as_secs() < 30, "{took:?}");
+}
+
+#[test]
+fn a_gate_that_is_open_in_development_mode_only_proves_nothing() {
+    use crate::verify::reach::{Needs, Step};
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("gate of the development mode: skipped (no Docker daemon)");
+        return;
+    }
+    const IN_USE: &str = "process.env.NODE_ENV === 'production'";
+    let attack = |(helpers, gate): (String, String)| {
+        exercise_app(
+            &gated_app(&helpers, &gate, ""),
+            jss_core::VulnClass::CommandInjection,
+            "exec",
+            "exec('echo '",
+            "GET /run",
+        )
+    };
+    let closed = format!("if ({IN_USE}) return say(403, {{ error: 'Registration is closed' }});");
+    let open_until_in_use = [
+        // The route asks nobody in development.
+        (
+            String::new(),
+            format!("if ({IN_USE}) return say(401, {{ error: 'Unauthorized' }});"),
+        ),
+        // Anybody signs up in development.
+        app_with_users(&closed, ""),
+    ];
+    for app in open_until_in_use {
+        let (outcome, reach) = attack(app);
+        assert!(
+            matches!(&outcome, Outcome::Skipped { reason } if reason.contains("development mode")),
+            "{outcome:?}"
+        );
+        assert_eq!(reach.unwrap().outcome, Step::SignIn);
+    }
+
+    // An app that does not start like that says nothing against its proof.
+    let ends = format!("if ({IN_USE}) process.exit(1);");
+    let (outcome, reach) = attack((ends, String::new()));
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert_eq!(reach.unwrap().needs, Needs::Nothing);
+
+    // The same sign-up in both modes; and one whose session needs HTTPS where the app is in use, which
+    // says nothing about its gate.
+    let (helpers, gate) = app_with_users("", "");
+    let https_only = gate.replace(
+        "return say(200, { token: id });",
+        &format!("return say(200, {IN_USE} ? {{ ok: true }} : {{ token: id }});"),
+    );
+    assert_ne!(gate, https_only);
+    let same = format!("if ({IN_USE}) console.log('in use');\n{gate}");
+    for gate in [same, https_only] {
+        let (outcome, reach) = attack((helpers.clone(), gate));
+        assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+        assert_eq!(reach.unwrap().needs, Needs::Account);
+    }
+
+    // Nobody is asked in development, and everybody can sign up where the app is in use.
+    let asked = gate.replace(
+        "if (!sessions.has(",
+        &format!("if ({IN_USE} && !sessions.has("),
+    );
+    assert_ne!(gate, asked);
+    let (outcome, reach) = attack((helpers, asked));
+    let Outcome::Verified { poc, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(reach.unwrap().needs, Needs::Account);
+    assert_eq!(poc.controls.len(), 1, "{poc:?}");
+    assert!(poc.command.contains(":3000/run"), "{poc:?}");
+    let session = |header: &String| header.starts_with("Authorization: Bearer ");
+    assert!(poc.headers.iter().any(session), "{poc:?}");
+    assert!(
+        poc.headers
+            .iter()
+            .all(|header| !header.starts_with("Cookie: ="))
+    );
+}
+
+#[test]
+fn a_gate_that_leads_to_the_login_page_is_one() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("gate that leads to the login page: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = "const users = new Map(); const sessions = new Set();\n\
+        const form = (req) => new Promise((done) => { let text = ''; req.on('data', (part) => { text += part; }); req.on('end', () => done(Object.fromEntries(new URLSearchParams(text)))); });";
+    let pages = |sign_up: &str| {
+        format!(
+            "const go = (where, id) => {{ if (id) res.setHeader('Set-Cookie', 'sid=' + id + '; Path=/; HttpOnly'); res.statusCode = 302; res.setHeader('Location', where); res.end('Found. Redirecting to ' + where); }};\n\
+             if (url.pathname === '/login' && req.method === 'GET') return res.end('<form method=\"post\"><input name=\"username\"><input type=\"password\" name=\"password\"></form>');\n\
+             if (url.pathname === '/register') {{\n\
+               const {{ username, password }} = await form(req); {sign_up}\n\
+               if (!username || !password) return say(400, {{ error: 'username and password are required' }});\n\
+               users.set(username, password); const id = crypto.randomBytes(16).toString('hex'); sessions.add(id); return go('/', id);\n\
+             }}\n\
+             if (url.pathname === '/login') {{\n\
+               const {{ username, password }} = await form(req);\n\
+               if (!username || users.get(username) !== password) return go('/login');\n\
+               const id = crypto.randomBytes(16).toString('hex'); sessions.add(id); return go('/', id);\n\
+             }}\n\
+             if (url.pathname !== '/run') return say(404, {{ error: 'no such route' }});\n\
+             if (!sessions.has((/sid=([0-9a-f]+)/.exec(req.headers.cookie || '') || ['', ''])[1])) return go('/login');"
+        )
+    };
+    let reach = proven_behind(helpers, &pages(""));
+    assert_eq!(reach.remedies, ["sign-up"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Account);
+    // The same gate without a sign-up: the rest of the payloads is not sent to a login page.
+    let reach = unproven_behind(helpers, &pages("return say(404, { error: 'closed' });"));
+    assert!(reach.remedies.is_empty(), "{reach:?}");
+}
+
+#[test]
+fn a_sign_up_that_breaks_works_once_the_projects_seed_script_was_run() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("sign-up after the seed script: skipped (no Docker daemon)");
+        return;
+    }
+    // A new account gets a role, and the roles come with the seed data.
+    let helpers = "const fs = require('fs'); const users = new Map(); const sessions = new Set();";
+    let gate = "if (url.pathname === '/register') {\n\
+          const { email, password } = await read(req);\n\
+          if (!email || !password) return say(400, { error: 'email and password are required' });\n\
+          if (!fs.existsSync('/tmp/roles.json')) return say(500, { error: 'Something went wrong' });\n\
+          users.set(email, password); return say(201, { ok: true });\n\
+        }\n\
+        if (url.pathname === '/login') {\n\
+          const { email, password } = await read(req);\n\
+          if (!users.has(email) || users.get(email) !== password) return say(401, { error: 'wrong' });\n\
+          const id = crypto.randomBytes(16).toString('hex'); sessions.add(id); return say(200, { token: id });\n\
+        }\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        if (!sessions.has((req.headers.authorization || '').slice(7))) return say(401, { error: 'Unauthorized' });";
+    let (outcome, reach) = exercise_project(
+        &gated_app(helpers, gate, ""),
+        &[
+            (
+                "package.json",
+                r#"{"name":"small","version":"1.0.0","scripts":{"start":"node server.js","db:seed":"node seed.js"}}"#,
+            ),
+            (
+                "seed.js",
+                "require('fs').writeFileSync('/tmp/roles.json', JSON.stringify(['user']));\n",
+            ),
+        ],
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "GET /run",
+    );
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    let reach = reach.unwrap();
+    assert_eq!(reach.remedies, ["seed"]);
+    // Anybody can sign up on an installation whose operator followed the instructions.
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Account);
+}
+
+#[test]
+fn a_sign_up_gets_the_consent_the_phone_and_the_repeated_password_it_asks_for() {
+    let _serial = app_with_a_gate();
+    if !available() {
+        eprintln!("sign-up with more fields: skipped (no Docker daemon)");
+        return;
+    }
+    let helpers = "const users = new Map(); const sessions = new Set();";
+    let gate = "if (url.pathname === '/register') {\n\
+          const { email, password, repeated, phone, acceptTerms } = await read(req);\n\
+          if (!/^\\+?[0-9]{10,15}$/.test(phone || '')) return say(400, { fieldErrors: { phone: 'Enter a valid phone number', confirmPassword: 'Please confirm your password' } });\n\
+          if (acceptTerms !== true) return say(400, { message: 'Please accept the terms of use first' });\n\
+          users.set(email, password); return say(201, { ok: true });\n\
+        }\n\
+        if (url.pathname === '/login') {\n\
+          const { identifier, password } = await read(req);\n\
+          if (!identifier) return say(400, { fieldErrors: { identifier: 'Enter your username or email.' } });\n\
+          if (!users.has(identifier) || users.get(identifier) !== password) return say(401, { error: 'wrong' });\n\
+          const id = crypto.randomBytes(16).toString('hex'); sessions.add(id); return say(200, { token: id });\n\
+        }\n\
+        if (url.pathname !== '/run') return say(404, { error: 'no such route' });\n\
+        if (!sessions.has((req.headers.authorization || '').slice(7))) return say(401, { error: 'Unauthorized' });";
+    let reach = proven_behind(helpers, gate);
+    assert_eq!(reach.remedies, ["sign-up"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Account);
+}
+
+#[test]
+fn a_file_of_the_apps_own_temporary_folder_shows_no_traversal() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("own temporary folder: skipped (no Docker daemon)");
+        return;
+    }
+    // `last` keeps every name inside the folder; the marker file lies in that very folder.
+    let source = |last: &str, ending: &str| {
+        format!(
+            "const http = require('http');\n\
+             const fs = require('fs');\n\
+             const path = require('path');\n\
+             http.createServer((req, res) => {{\n\
+               const url = new URL(req.url, 'http://x');\n\
+               req.query = Object.fromEntries(url.searchParams);\n\
+               const name = req.query.name;\n\
+               {last}\n\
+               fs.readFile(path.join('/tmp', name + '{ending}'), (err) => {{\n\
+                 res.statusCode = err ? 404 : 200;\n\
+                 res.end(err ? 'missing' : 'found');\n\
+               }});\n\
+             }}).listen(process.env.PORT || 3000);\n"
+        )
+    };
+    let read = |source: &str| {
+        exercise_app(
+            source,
+            jss_core::VulnClass::PathTraversal,
+            "fs.readFile",
+            "fs.readFile(",
+            "GET /log",
+        )
+        .0
+    };
+    let kept = "if (name.includes('/')) url.last = name.split('/').pop();";
+    for ending in [".log", ".json"] {
+        let safe = source(kept, ending).replace("name + '", "(url.last || name) + '");
+        let outcome = read(&safe);
+        assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    }
+    // The same app in a folder of its own that does let a name climb is proven as before.
+    let open = source("", ".log").replace("path.join('/tmp',", "path.join(__dirname, 'logs',");
+    let outcome = read(&open);
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+}
+
+#[test]
+fn a_difference_that_another_line_makes_is_no_proof_for_this_one() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("difference of another line: skipped (no Docker daemon)");
+        return;
+    }
+    // The answers differ for a file that is there and one that is not, before the sink is reached.
+    let source = "const http = require('http');\n\
+        const fs = require('fs');\n\
+        const path = require('path');\n\
+        http.createServer((req, res) => {\n\
+          const url = new URL(req.url, 'http://x');\n\
+          req.query = Object.fromEntries(url.searchParams);\n\
+          const name = req.query.name;\n\
+          const file = path.join(__dirname, 'logs', name + '.log');\n\
+          const there = fs.existsSync(file);\n\
+          res.statusCode = there ? 200 : 404;\n\
+          if (process.uptime() < 1e6) return res.end(there ? 'found' : 'missing');\n\
+          fs.readFile(file, (err, text) => res.end(text));\n\
+        }).listen(process.env.PORT || 3000);\n";
+    let (outcome, reach) = exercise_app(
+        source,
+        jss_core::VulnClass::PathTraversal,
+        "fs.readFile",
+        "fs.readFile(",
+        "GET /log",
+    );
+    assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    assert!(!reach.unwrap().marker);
+}
+
+#[test]
+fn an_open_route_is_attacked_without_an_account_and_the_record_says_so() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("open route of an app with accounts: skipped (no Docker daemon)");
+        return;
+    }
+    let gate = "if (!user) return say(401, { message: 'Please log in' });";
+    let source = app_with_accounts("");
+    assert!(source.contains(gate));
+    let (outcome, reach) = exercise_app(
+        &source.replace(gate, ""),
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "GET /run",
+    );
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    let reach = reach.unwrap();
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Nothing);
+    assert!(reach.remedies.is_empty(), "{reach:?}");
+}
+
+#[test]
+fn an_app_that_always_asks_for_one_more_field_is_soon_left_alone() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("always one more field: skipped (no Docker daemon)");
+        return;
+    }
+    let source = "const http = require('http');\n\
+        const { exec } = require('child_process');\n\
+        let asked = 0;\n\
+        http.createServer((req, res) => {\n\
+          const url = new URL(req.url, 'http://x');\n\
+          req.query = Object.fromEntries(url.searchParams);\n\
+          if (asked < 1e6) {\n\
+            res.statusCode = 400;\n\
+            return res.end(JSON.stringify({ errors: [{ msg: 'Invalid value', path: 'field' + asked++, location: 'query' }] }));\n\
+          }\n\
+          exec('echo ' + req.query.name, (error, out) => res.end(out));\n\
+        }).listen(process.env.PORT || 3000);\n";
+    let (outcome, reach) = exercise_app(
+        source,
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "GET /run",
+    );
+    assert!(!matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    let reach = reach.unwrap();
+    assert_eq!(reach.outcome, crate::verify::reach::Step::RefusedInput);
+    assert!(reach.requests < 100, "{reach:?}");
+}
+
+#[test]
+fn a_csrf_token_alone_is_no_account() {
+    let _serial = local_listeners();
+    if !available() {
+        eprintln!("CSRF token alone: skipped (no Docker daemon)");
+        return;
+    }
+    let source = "const http = require('http');\n\
+        const { exec } = require('child_process');\n\
+        const token = require('crypto').randomBytes(16).toString('hex');\n\
+        http.createServer((req, res) => {\n\
+          const url = new URL(req.url, 'http://x');\n\
+          res.setHeader('Set-Cookie', 'csrf_token=' + token + '; Path=/');\n\
+          if (req.method === 'GET') return res.end('home');\n\
+          const sent = req.headers['x-csrf-token'] === token && (req.headers.cookie || '').includes(token);\n\
+          if (!sent) { res.statusCode = 403; return res.end('CSRF token missing'); }\n\
+          if (url.pathname !== '/run') { res.statusCode = 404; return res.end('no such page'); }\n\
+          req.query = Object.fromEntries(url.searchParams);\n\
+          exec('echo ' + req.query.name, (error, out) => res.end(out));\n\
+        }).listen(process.env.PORT || 3000);\n";
+    let (outcome, reach) = exercise_app(
+        source,
+        jss_core::VulnClass::CommandInjection,
+        "exec",
+        "exec('echo '",
+        "POST /run",
+    );
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    let reach = reach.unwrap();
+    assert_eq!(reach.remedies, ["csrf"]);
+    assert_eq!(reach.needs, crate::verify::reach::Needs::Nothing);
+}
+
+/// Runs the package store's script in `project`, with a home of its own.
+fn package_store(project: &std::path::Path, home: &std::path::Path, args: &[&str]) -> String {
+    let script = home.join("jss-store.js");
+    std::fs::write(&script, PACKAGE_STORE_JS).unwrap();
+    let output = Command::new("node")
+        .arg(&script)
+        .args(args)
+        .current_dir(project)
+        .env("HOME", home)
+        .env_remove("npm_config_cache")
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn a_package_of_the_store_is_used_only_when_its_contents_have_the_hash_of_its_name() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    use sha2::{Digest, Sha512};
+    let [project, store, home] = [(); 3].map(|()| tempfile::tempdir().unwrap());
+    let locked = |contents: &[u8]| {
+        let hash = Sha512::digest(contents);
+        let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+        let below = format!("sha512/{}/{}/{}", &hex[..2], &hex[2..4], &hex[4..]);
+        (format!("sha512-{}", base64(&hash)), below)
+    };
+    let (good, good_path) = locked(b"the real package");
+    let (changed, changed_path) = locked(b"what the other project was promised");
+    let content = "_cacache/content-v2";
+    write(
+        store.path(),
+        &format!("{content}/{good_path}"),
+        "the real package",
+    );
+    // What a hostile project would like to leave for the next one.
+    write(
+        store.path(),
+        &format!("{content}/{changed_path}"),
+        "something else",
+    );
+    let entry = |name: &str, integrity: &str| {
+        serde_json::json!({
+            "version": "1.0.0",
+            "resolved": format!("https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz"),
+            "integrity": integrity,
+        })
+    };
+    let lock = serde_json::json!({"lockfileVersion": 3, "packages": {
+        "": {"name": "app"},
+        "node_modules/good": entry("good", &good),
+        "node_modules/changed": entry("changed", &changed),
+        "node_modules/odd": entry("odd", "sha512-Li4vLi4vLi4vZXRjL3Bhc3N3ZA=="),
+    }});
+    write(project.path(), "package-lock.json", &lock.to_string());
+    let store_path = store.path().to_string_lossy().into_owned();
+    let said = package_store(project.path(), home.path(), &["use", &store_path]);
+    assert!(said.contains(r#"{"used":1,"missing":1}"#), "{said}");
+    let cache = home.path().join(".npm").join(content);
+    assert_eq!(
+        std::fs::read_to_string(cache.join(&good_path)).unwrap(),
+        "the real package"
+    );
+    assert!(!cache.join(&changed_path).exists());
+}
+
+/// The program started in `folder` with a script that talks to it; its lines, without its own counts.
+fn package_store_script(folder: &std::path::Path, script: &str) -> Vec<String> {
+    write(folder, "store.js", PACKAGE_STORE_JS);
+    write(folder, "ask.js", script);
+    let output = Command::new("node")
+        .arg("ask.js")
+        .current_dir(folder)
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success() && errors.is_empty(), "{errors}");
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter(|line| !line.starts_with("jss-store"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// A lock file that names a package without its hash makes npm ask for all versions of it, on every
+/// install. The package is fetched by its name and version, and the project's lock file gets the hash.
+#[test]
+fn a_package_without_a_hash_is_fetched_once_and_its_hash_goes_into_the_lock_file() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let said = package_store_script(
+        dir.path(),
+        r#"const { fetchAll } = require('./store.js');
+const crypto = require('crypto'), fs = require('fs'), { execFileSync } = require('child_process');
+const integrity = (text) => 'sha512-' + crypto.createHash('sha512').update(text).digest('base64');
+const asked = [];
+const get = (url, hash) => { asked.push(url + (hash ? ' known' : '')); return Promise.resolve(Buffer.from('of ' + url)); };
+const bare = { version: '1.0.0' };
+const lock = { lockfileVersion: 2, packages: { '': { name: 'app' }, 'web': { version: '1.0.0' },
+  'node_modules/web': { resolved: 'web', link: true }, 'node_modules/@s/bare': bare, 'node_modules/alias': { name: 'real', version: '2.0.0' },
+  'node_modules/a/node_modules/half': { version: '3.0.0', resolved: 'https://registry.npmjs.org/half/-/half-3.0.0.tgz' },
+  'node_modules/full': { version: '4.0.0', resolved: 'https://registry.npmjs.org/full/-/full-4.0.0.tgz', integrity: integrity('of /full/-/full-4.0.0.tgz') },
+  'node_modules/git': { version: '1.0.0', resolved: 'git+ssh://git@host/a.git#1' },
+  'node_modules/odd': { version: '5.0.0', integrity: 'sha512-AA==' } },
+  dependencies: { '@s/bare': bare } };
+fs.writeFileSync('package-lock.json', JSON.stringify(lock));
+(async () => {
+  for (const folder of ['one', 'two']) {
+    await fetchAll('store', folder, '', get);
+    console.log(asked.splice(0).join(' | '));
+  }
+  execFileSync(process.execPath, ['store.js', 'use', 'two'], { env: { HOME: process.cwd(), PATH: process.env.PATH } });
+  const now = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+  for (const [key, url] of [['@s/bare', '/@s/bare/-/bare-1.0.0.tgz'], ['alias', '/real/-/real-2.0.0.tgz'], ['a/node_modules/half', '/half/-/half-3.0.0.tgz'], ['full', '/full/-/full-4.0.0.tgz']]) {
+    const entry = now.packages['node_modules/' + key];
+    const hex = Buffer.from(integrity('of ' + url).slice(7), 'base64').toString('hex');
+    const cached = '.npm/_cacache/content-v2/sha512/' + hex.slice(0, 2) + '/' + hex.slice(2, 4) + '/' + hex.slice(4);
+    console.log(key, entry.resolved === 'https://registry.npmjs.org' + url, entry.integrity === integrity('of ' + url), fs.readFileSync(cached, 'utf8') === 'of ' + url);
+  }
+  console.log(JSON.stringify([now.packages['node_modules/web'], now.packages.web, now.packages['node_modules/git'].integrity, !!now.dependencies['@s/bare'].integrity]));
+  // Another package cannot be put in its place: the note says which hash the registry's one had.
+  fs.rmSync('store/_cacache', { recursive: true });
+  await fetchAll('store', 'three', '', get);
+  console.log(asked.join(' | '));
+})();
+"#,
+    );
+    let [first, second, entries @ .., links, last] = said.as_slice() else {
+        panic!("{said:?}");
+    };
+    assert_eq!(
+        first,
+        "/@s/bare/-/bare-1.0.0.tgz | /real/-/real-2.0.0.tgz | /half/-/half-3.0.0.tgz | \
+         /full/-/full-4.0.0.tgz known"
+    );
+    assert_eq!(second, "", "the store has them now");
+    assert_eq!(entries.len(), 4);
+    for entry in entries {
+        assert!(entry.ends_with(" true true true"), "{entry}");
+    }
+    assert_eq!(
+        links,
+        r#"[{"resolved":"web","link":true},{"version":"1.0.0"},null,true]"#
+    );
+    assert_eq!(last.matches(" known").count(), 4, "{last}");
+}
+
+/// A project without a lock file gets one from npm in the stage without the project, which sees names and
+/// versions only. What npm could run or fetch from elsewhere stays out.
+#[test]
+fn a_project_without_a_lock_file_gets_one_from_the_documents_of_the_store() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let said = package_store_script(
+        dir.path(),
+        r#"const { fetchAll } = require('./store.js');
+const crypto = require('crypto'), fs = require('fs'), path = require('path'), { spawnSync } = require('child_process');
+const script = path.resolve('store.js'), out = path.resolve('lock');
+fs.mkdirSync('project');
+const run = (...words) => {
+  const env = { ...process.env, HOME: path.resolve('home') };
+  delete env.npm_config_cache;
+  return spawnSync(process.execPath, [script, ...words], { cwd: 'project', env }).status;
+};
+const need = (manifest) => {
+  fs.rmSync(out, { recursive: true, force: true });
+  fs.writeFileSync('project/package.json', typeof manifest === 'string' ? manifest : JSON.stringify(manifest));
+  const status = run('need', out);
+  return status + ' ' + (fs.existsSync(out) ? fs.readFileSync(out + '/need.json', 'utf8') : '-');
+};
+for (const manifest of ['{', { name: 'x' }, { workspaces: ['a'], dependencies: { a: '1' } }, { dependencies: { a: 'github:b/c' } },
+  { dependencies: { a: 'file:../b' } }, { dependencies: { a: 'https://host/a.tgz' } }, { dependencies: { a: 'git+ssh://host/a.git' } },
+  { dependencies: { a: 'workspace:*' } }, { dependencies: { '--x': '1' } }, { dependencies: { a: '1' }, overrides: { b: { c: 'file:x' } } }])
+  console.log(need(manifest));
+console.log(need({ name: 'secret', scripts: { preinstall: 'x' }, dependencies: { a: '^1.0.0 || 2.x', '@s/b': 'latest', c: 'npm:real@~3.1' }, overrides: { 'd@^2': { '.': '2.1.0' } } }));
+// npm itself is a stand-in here: it writes a lock file for what it is asked, and says how it was called.
+fs.mkdirSync('bin');
+const integrity = (text) => 'sha512-' + crypto.createHash('sha512').update(text).digest('base64');
+fs.writeFileSync('bin/npm', '#!' + process.execPath + `
+const fs = require('fs');
+fs.appendFileSync('${path.resolve('called')}', process.argv.slice(2).join(' ') + '\\n');
+if (process.argv.includes('--no-legacy-peer-deps')) { console.error('npm error code ERESOLVE'); process.exit(1); }
+const wanted = JSON.parse(fs.readFileSync('package.json')).dependencies, packages = { '': { name: 'app', dependencies: wanted } };
+packages['node_modules/a'] = { version: '2.0.0', resolved: 'https://registry.npmjs.org/a/-/a-2.0.0.tgz', integrity: '${integrity('a')}' };
+fs.writeFileSync('package-lock.json', JSON.stringify({ lockfileVersion: 3, packages }));
+`, { mode: 0o755 });
+process.env.PATH = path.resolve('bin') + path.delimiter + process.env.PATH;
+const store = path.resolve('store'), folder = path.resolve('packages');
+process.chdir(out);
+fetchAll(store, folder, '', () => Promise.resolve(Buffer.from('a'))).then(() => {
+  process.chdir('..');
+  console.log(fs.readFileSync('called', 'utf8').split(store).join('STORE'));
+  console.log(run('use', folder), JSON.parse(fs.readFileSync('project/package-lock.json')).packages['node_modules/a'].version);
+  const has = (at) => fs.readdirSync(at, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).length;
+  console.log(has('home/.npm/_cacache/content-v2'));
+});
+"#,
+    );
+    let (refused, taken) = said.split_at(10);
+    assert!(refused.iter().all(|line| line == "1 -"), "{refused:?}");
+    assert_eq!(
+        taken,
+        [
+            r#"0 {"name":"app","version":"0.0.0","dependencies":{"a":"^1.0.0 || 2.x","@s/b":"latest","c":"npm:real@~3.1"},"overrides":{"d@^2":{".":"2.1.0"}}}"#,
+            // What `a` wants of others does not fit together, and npm is asked again without that.
+            "install --package-lock-only --ignore-scripts --no-audit --no-fund --prefer-offline --no-legacy-peer-deps --cache STORE/documents",
+            "install --package-lock-only --ignore-scripts --no-audit --no-fund --prefer-offline --legacy-peer-deps --cache STORE/documents",
+            "",
+            "0 2.0.0",
+            "1",
+        ]
+    );
+}
+
+/// yarn 1 downloads the parts of a program for all platforms and then leaves out those that are not for
+/// this one. It gets an empty package for each of them, and the lock file without their hashes.
+#[test]
+fn yarn_gets_an_empty_package_for_every_other_platform() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let own = "const own = '@p/w-' + process.platform + '-' + process.arch;\n";
+    let said = package_store_script(
+        dir.path(),
+        &(own.to_owned()
+            + r#"const { standIns, emptyPackage } = require('./store.js');
+const fs = require('fs'), { spawnSync } = require('child_process');
+const block = (name, more) => `"${name}@^1":\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/${name}/-/${name.split('/').pop()}-1.0.0.tgz#${'a'.repeat(40)}"\n  integrity sha512-AA==\n` + (more || '');
+const others = ['@p/w-sunos-x64', '@p/w-freebsd-arm64', 'w-aix-ppc64', '@p/w-linux-' + process.arch + '-android'];
+const lock = ['# yarn lockfile v1\n\n', block('is-windows'), ...others.map((name) => block(name)), block(own), block('both-sunos-x64'),
+  block('w', '  dependencies:\n    is-windows "^1"\n    both-sunos-x64 "^1"\n  optionalDependencies:\n' +
+    [...others, own, 'both-sunos-x64'].map((name) => `    "${name}" "^1"\n`).join(''))].join('\n');
+const { lock: changed, found } = standIns(lock);
+console.log(found.map((one) => one.name.replace(process.arch + '-android', 'this-android') + ' ' + one.version).join(', '));
+for (const name of ['is-windows', '@p/w-sunos-x64', own, 'both-sunos-x64']) {
+  const at = changed.split(/\n(?=\S)/).find((text) => text.startsWith(`"${name}@`));
+  console.log(/integrity/.test(at), /#a+"/.test(at), /resolved "https:[^"]*-1\.0\.0\.tgz/.test(at));
+}
+fs.writeFileSync('empty.tgz', emptyPackage('@p/w-sunos-x64', '1.0.0'));
+console.log(spawnSync('tar', ['-xzOf', 'empty.tgz', 'package/package.json']).stdout.toString());
+"#),
+    );
+    assert_eq!(
+        said,
+        [
+            "@p/w-sunos-x64 1.0.0, @p/w-freebsd-arm64 1.0.0, w-aix-ppc64 1.0.0, @p/w-linux-this-android 1.0.0",
+            "true true true",
+            "false false true",
+            "true true true",
+            // Somebody needs it: it is no part that may be left out.
+            "true true true",
+            r#"{"name":"@p/w-sunos-x64","version":"1.0.0","os":["none"],"cpu":["none"]}"#,
+        ]
+    );
+}
+
+/// The command lines of coding agents, 170 MB each, and tools that only check code are no part of what a
+/// verification runs. In a lock file they are for no system afterwards: every package manager then leaves
+/// them out by itself. What a project needs stays, and so does the program that they belong to.
+#[test]
+fn a_lock_file_names_no_system_for_parts_that_no_verification_runs() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let said = package_store_script(
+        dir.path(),
+        r#"const { lighter, documentOf, forNobody, pnpmStandIns, emptyPackage, npmPackages, pnpmPackages, bunPackages, berryPackages } = require('./store.js');
+const system = process.platform, processor = process.arch;
+const part = '@biomejs/cli-' + system + '-' + processor, needed = '@oxlint/' + system + '-' + processor, native = '@p/w-' + system + '-' + processor;
+const show = (reader, text, unknown) => console.log(reader(text).map((one) => one.url.split('/-/')[0].slice(1).replace(system + '-' + processor, 'here')).join(' ') + (unknown || ''));
+const about = (more) => Object.assign({ version: '1.0.0', integrity: 'sha512-AA==', os: [system], cpu: [processor] }, more);
+const npm = JSON.stringify({ lockfileVersion: 3, packages: { '': {}, 'node_modules/@biomejs/biome': { version: '1.0.0', integrity: 'sha512-AA==' },
+  ['node_modules/' + part]: about({ optional: true }), ['node_modules/' + native]: about({ optional: true }), ['node_modules/' + needed]: about({}) } });
+show(npmPackages, npm);
+show(npmPackages, lighter('/app/package-lock.json', npm));
+console.log(lighter('/app/package-lock.json', '{"lockfileVersion":3,"packages":{}}'));
+
+// Without a lock file, the registry's document says it.
+console.log(['/kite', '/@s%2fkite', '/@s/kite', '/kite/1.0.0', '/@s/kite/-/kite-1.0.0.tgz', '/-/ping'].map(documentOf).join(' '));
+console.log(forNobody('{"name":"kite","versions":{"1.0.0":{"os":["linux"]},"2.0.0":{}}}'));
+
+const entry = (name, more) => `  '${name}@1.0.0':\n    resolution: {integrity: sha512-AA==}\n    cpu: [${processor}]\n    os: [${system}]\n${more || ''}\n`;
+const nine = `lockfileVersion: '9.0'\n\npackages:\n\n${entry(part)}${entry(native)}${entry(needed)}snapshots:\n\n  '${part}@1.0.0':\n    optional: true\n\n  '${native}@1.0.0':\n    optional: true\n\n  '${needed}@1.0.0': {}\n`;
+show(pnpmPackages, nine);
+show(pnpmPackages, lighter('/app/pnpm-lock.yaml', nine));
+const six = `lockfileVersion: '6.0'\n\npackages:\n\n${entry(part, '    optional: true\n').replace(`'${part}`, `/${part}`).replace("0':", '0:')}${entry(needed).replace(`'${needed}`, `/${needed}`).replace("0':", '0:')}`;
+show(pnpmPackages, lighter('/app/pnpm-lock.yaml', six));
+
+// What is not for this system is an empty package, with the hash of one, in case pnpm asks for it all the same.
+const once = pnpmStandIns(lighter('/app/pnpm-lock.yaml', nine)), twice = pnpmStandIns(once.lock);
+console.log(once.found.map((one) => one.url.replace(system + '-' + processor, 'here').replace(system + '-' + processor, 'here') + ' ' + one.version).join(' '), twice.lock === once.lock, twice.found.length);
+const hash = require('crypto').createHash('sha512').update(emptyPackage(part, '1.0.0')).digest('base64');
+console.log(once.lock.split('sha512-' + hash).length - 1, once.lock.split('sha512-AA==').length - 1);
+
+const line = (name) => `    "${name}": ["${name}@1.0.0", "", { "os": "${system}", "cpu": "${processor}" }, "sha512-AA=="],\n`;
+const bun = `{\n  "lockfileVersion": 1,\n  "workspaces": {\n    "": { "name": "a", "dependencies": { "${needed}": "1.0.0", }, },\n  },\n  "packages": {\n${line(part)}${line(native)}${line(needed)}  }\n}\n`;
+show(bunPackages, bun);
+show(bunPackages, lighter('/app/bun.lock', bun));
+const alias = `{ "workspaces": { "": { "dependencies": { "@openai/codex": "1.0.0" } } }, "packages": {\n"a/@openai/codex-here": ["@openai/codex@1.0.0-${system}-${processor}", "", { "os": "${system}" }, "sha512-AA=="],\n} }`;
+console.log(/"os": "\w+"/.exec(lighter('/app/bun.lock', alias))[0]);
+
+const berry = [part, native].map((name) => `"${name}@npm:1.0.0":\n  version: 1.0.0\n  resolution: "${name}@npm:1.0.0"\n  conditions: os=${system} & cpu=${processor}\n  languageName: node\n  linkType: hard\n`);
+show(berryPackages, '__metadata:\n  version: 8\n\n' + berry.join('\n'));
+const changed = lighter('/app/yarn.lock', '__metadata:\n  version: 8\n\n' + berry.join('\n'));
+show(berryPackages, changed);
+console.log(changed.split('\n').filter((text) => /conditions/.test(text)).map((text) => text.trim().replace(system, 'here').replace(processor, 'this')).join('; '));
+"#,
+    );
+    assert_eq!(
+        said,
+        [
+            "@biomejs/biome @biomejs/cli-here @p/w-here @oxlint/here",
+            "@biomejs/biome @p/w-here @oxlint/here",
+            r#"{"lockfileVersion":3,"packages":{}}"#,
+            "kite @s/kite @s/kite   ",
+            r#"{"name":"kite","versions":{"1.0.0":{"os":["none"]},"2.0.0":{"os":["none"]}}}"#,
+            "@biomejs/cli-here @p/w-here @oxlint/here",
+            "@p/w-here @oxlint/here",
+            "@oxlint/here",
+            "/@biomejs/cli-here/-/cli-here-1.0.0.tgz 1.0.0 true 1",
+            "1 2",
+            "@biomejs/cli-here @p/w-here @oxlint/here",
+            "@p/w-here @oxlint/here",
+            r#""os": "none""#,
+            "@biomejs/cli-here @p/w-here",
+            "@p/w-here",
+            "conditions: os=none & cpu=this; conditions: os=here & cpu=this",
+        ]
+    );
+}
+
+/// Many lock files of npm do not say for which C library a package is, and npm then installs both. In an
+/// image with glibc the lock file says it afterwards, for what may be left out and for nothing else.
+#[test]
+fn npm_leaves_out_the_parts_for_the_other_c_library() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let said = package_store_script(
+        dir.path(),
+        r#"// Whatever this computer is: the containers have Linux and glibc.
+Object.defineProperty(process, 'platform', { value: 'linux' });
+process.report.getReport = () => ({ header: { glibcVersionRuntime: '2.36' } });
+const { npmPackages, completed } = require('./store.js');
+const lock = { lockfileVersion: 3, packages: { '': {} } };
+const add = (name, more) => { lock.packages['node_modules/' + name] = Object.assign({ version: '1.0.0', integrity: 'sha512-' + Buffer.alloc(64).toString('base64') }, more); };
+add('@p/w-linux-arm64-gnu', { optional: true }); add('@p/w-linux-arm64-musl', { optional: true }); add('@p/w-linuxmusl-arm64', { optional: true });
+add('musl-tools'); add('@p/known-musl', { optional: true, libc: ['musl'] });
+console.log(npmPackages(JSON.stringify(lock)).map((x) => x.url.split('/-/')[0]).join(' '));
+const after = JSON.parse(completed(JSON.stringify(lock), {})).packages;
+console.log(Object.keys(after).filter((name) => after[name].libc).map((name) => name.split('node_modules/')[1] + ':' + after[name].libc).join(' '));
+delete lock.packages['node_modules/@p/w-linux-arm64-musl']; delete lock.packages['node_modules/@p/w-linuxmusl-arm64'];
+console.log(completed(JSON.stringify(lock), {}));
+"#,
+    );
+    assert_eq!(
+        said,
+        [
+            "/@p/w-linux-arm64-gnu /musl-tools",
+            "@p/w-linux-arm64-musl:musl @p/w-linuxmusl-arm64:musl @p/known-musl:musl",
+            "null",
+        ]
+    );
+}
+
+/// Bun's lock file names its packages by the registry's rules, with commas that JSON does not have.
+#[test]
+fn the_lock_file_of_bun_names_its_packages() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let said = package_store_script(
+        dir.path(),
+        r#"const { bunPackages } = require('./store.js');
+const lock = `{
+  "lockfileVersion": 1,
+  "workspaces": { "": { "name": "app", "dependencies": { "a": "^1.0.0", }, }, },
+  "packages": {
+    "a": ["a@1.2.3", "", { "bin": { "a": "cli.js" } }, "sha512-AA=="],
+
+    "@s/b": ["@s/b@2.0.0-rc.1", "", {}, "sha512-BB=="],
+    "a/c": ["c@3.0.0", "https://registry.npmjs.org/c/-/c-3.0.0.tgz", {}, "sha512-CC=="],
+    "ours": ["ours@1.0.0", "", { "os": "SYSTEM", "cpu": ["none", "PROCESSOR"] }, "sha512-DD=="],
+    "theirs": ["theirs@1.0.0", "", { "os": "no-such-system" }, "sha512-EE=="],
+    "private": ["private@1.0.0", "https://npm.corp.example/private.tgz", {}, "sha512-FF=="],
+    "member": ["member@workspace:packages/member"],
+    "git": ["git@github:a/b#0123", {}, "a-b-0123"],
+  },
+}`.replace('SYSTEM', process.platform).replace('PROCESSOR', process.arch);
+console.log(bunPackages(lock).map((one) => one.url + ' ' + one.integrity).join('\n'));
+"#,
+    );
+    assert_eq!(
+        said,
+        [
+            "/a/-/a-1.2.3.tgz sha512-AA==",
+            "/@s/b/-/b-2.0.0-rc.1.tgz sha512-BB==",
+            "/c/-/c-3.0.0.tgz sha512-CC==",
+            "/ours/-/ours-1.0.0.tgz sha512-DD==",
+        ]
+    );
+}
+
+/// In a workspace the lock file lies in the root, and the package manager that is started in a member
+/// reads it there.
+#[test]
+fn a_member_of_a_workspace_has_the_lock_file_of_its_root() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let said = package_store_script(
+        dir.path(),
+        r#"const fs = require('fs'), path = require('path'), { spawnSync } = require('child_process');
+const script = path.resolve('store.js');
+let number = 0;
+const ask = (files, folder, ...names) => {
+  const root = 'case' + number++;
+  for (const [name, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, name)), { recursive: true });
+    fs.writeFileSync(path.join(root, name), typeof text === 'string' ? text : JSON.stringify(text));
+  }
+  fs.mkdirSync(path.join(root, folder), { recursive: true });
+  const done = spawnSync(process.execPath, [script, 'lock', path.resolve(root, 'out'), ...names], { cwd: path.join(root, folder) });
+  const out = path.join(root, 'out');
+  console.log(done.status, fs.existsSync(out) ? fs.readdirSync(out).map((name) => fs.readFileSync(path.join(out, name), 'utf8').slice(0, 9)).join(',') : '-');
+};
+const npm = ['package-lock.json', 'npm-shrinkwrap.json', 'yarn.lock'];
+const root = (workspaces) => ({ 'package.json': { workspaces }, 'package-lock.json': 'root lock' });
+ask(root(['packages/*']), 'packages/api', ...npm);
+ask(root({ packages: ['./apps/**'] }), 'apps/a/b', ...npm);
+ask(root(['server', 'web']), 'server', ...npm);
+ask(root(['{apps,libs}/*']), 'libs/x', ...npm);
+ask(root(['packages/*', '!examples']), 'examples', ...npm);
+ask(root(['packages/*']), 'packages/api/deep', ...npm);
+ask({ ...root(['packages/*']), 'packages/api/package-lock.json': 'own lock' }, 'packages/api', ...npm);
+ask({ 'package.json': { name: 'no workspace' }, 'package-lock.json': 'root lock' }, 'server', ...npm);
+ask({ 'pnpm-workspace.yaml': '# ours\npackages:\n  # apps\n  - \'apps/*\' # all\n  - "libs/one"\ncatalog:\n  x: 1\n', 'pnpm-lock.yaml': 'pnpm lock', 'package.json': '{"name":1}' }, 'libs/one', 'pnpm-lock.yaml', 'package.json');
+"#,
+    );
+    assert_eq!(
+        said,
+        [
+            "0 root lock",
+            "0 root lock",
+            "0 root lock",
+            "0 root lock",
+            "1 -",
+            "1 -",
+            "0 own lock",
+            "1 -",
+            "0 {\"name\":1,pnpm lock",
+        ]
+    );
+}
+
+/// pnpm names a package in three ways, and in its newest files itself in a document of its own.
+#[test]
+fn the_lock_files_of_pnpm_name_their_packages() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "store.js", PACKAGE_STORE_JS);
+    write(
+        dir.path(),
+        "new.yaml",
+        "---\nlockfileVersion: '9.0'\n\nimporters:\n\n  .:\n    packageManagerDependencies: {}\n\npackages:\n\n  \
+         '@pnpm/exe@11.11.0':\n    resolution: {integrity: sha512-AA==}\n    hasBin: true\n\nsnapshots:\n\n  \
+         '@pnpm/exe@11.11.0': {}\n\n---\nlockfileVersion: '9.0'\n\npackages:\n\n  '@scope/name@1.0.0-rc.1':\n    \
+         resolution: {integrity: sha512-BB==}\n\n  other@2.0.0:\n    resolution:\n      {\n        \
+         integrity: sha512-CC==,\n      }\n\n  elsewhere@1.0.0:\n    resolution: {integrity: sha512-DD==, \
+         tarball: https://codeload.example/elsewhere/tar.gz/abc}\n\n  for-windows@1.0.0:\n    resolution: \
+         {integrity: sha512-EE==}\n    os: [win32]\n\n  from-git@https://codeload.example/a/b:\n    resolution: \
+         {tarball: https://codeload.example/a/b}\n    version: 1.0.0\n\nsnapshots:\n\n  never@9.9.9: {}\n",
+    );
+    write(
+        dir.path(),
+        "old.yaml",
+        "lockfileVersion: 5.4\n\npackages:\n\n  /@scope/name/1.0.0_peer@2.0.0:\n    resolution: {integrity: \
+         sha512-AA==}\n\n  /plain/3.2.1:\n    resolution: {integrity: sha512-BB==}\n\n  \
+         /six@6.0.0(peer@1.0.0):\n    resolution: {integrity: sha512-CC==}\n",
+    );
+    write(
+        dir.path(),
+        "ask.js",
+        "const { pnpmPackages } = require('./store.js');\nfor (const file of ['new.yaml', 'old.yaml'])\n  \
+         console.log(pnpmPackages(require('fs').readFileSync(file, 'utf8')).map((x) => x.url + ' ' + x.integrity.slice(7)).join('\\n'));\n",
+    );
+    let output = Command::new("node")
+        .arg("ask.js")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        said.lines().collect::<Vec<_>>(),
+        [
+            "/@pnpm/exe/-/exe-11.11.0.tgz AA==",
+            "/@scope/name/-/name-1.0.0-rc.1.tgz BB==",
+            "/other/-/other-2.0.0.tgz CC==",
+            // Not on the registry: no address there, so nobody asks for it.
+            "null DD==",
+            "/@scope/name/-/name-1.0.0.tgz AA==",
+            "/plain/-/plain-3.2.1.tgz BB==",
+            "/six/-/six-6.0.0.tgz CC==",
+        ],
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// pnpm itself is a download of every project of pnpm: its version stands in the manifest and its
+/// hash on the registry, so it comes from the store too, and the server gives it by its address.
+#[test]
+fn pnpm_itself_is_fetched_once() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "store.js", PACKAGE_STORE_JS);
+    write(
+        dir.path(),
+        "ask.js",
+        r#"const { fetchAll, serveAll } = require('./store.js');
+const crypto = require('crypto'), fs = require('fs'), http = require('http');
+const asked = [];
+const get = (url) => { asked.push(url); return Promise.resolve(Buffer.from('pnpm')); };
+const ask = (url) => { asked.push(url); return Promise.resolve(JSON.stringify({ dist: { tarball: 'https://registry.npmjs.org/pnpm/-/pnpm-9.1.0.tgz', integrity: 'sha512-' + crypto.createHash('sha512').update('pnpm').digest('base64') } })); };
+const read = (url) => new Promise((ok) => http.get(url, (r) => { let t = ''; r.on('data', (c) => { t += c; }); r.on('end', () => ok(t)); }));
+fs.writeFileSync('package.json', JSON.stringify({ packageManager: 'pnpm@9.1.0+sha512.0123' }));
+(async () => {
+  await fetchAll('store', 'none', '', get, ask);
+  console.log(asked.splice(0).join(' '), fs.existsSync('none/more.json'));
+  fs.writeFileSync('pnpm-lock.yaml', 'packages: {}\n');
+  for (const folder of ['a', 'b']) { await fetchAll('store', folder, '', get, ask); console.log(asked.splice(0).join(' ')); }
+  await serveAll('b', 'address', 'http://127.0.0.1:9');
+  console.log(await read(fs.readFileSync('address', 'utf8') + '/pnpm/-/pnpm-9.1.0.tgz'));
+  process.exit(0);
+})();
+"#,
+    );
+    let output = Command::new("node")
+        .arg("ask.js")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        said.lines()
+            .filter(|line| !line.starts_with("jss-store"))
+            .collect::<Vec<_>>(),
+        [
+            // No project of pnpm, no question.
+            " false",
+            "/pnpm/9.1.0 /pnpm/-/pnpm-9.1.0.tgz",
+            "/pnpm/9.1.0",
+            "pnpm",
+        ],
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A program that the build installs by name comes with its parts for this computer and no others.
+#[test]
+fn a_program_is_fetched_with_its_parts_for_this_computer() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "store.js", PACKAGE_STORE_JS);
+    write(
+        dir.path(),
+        "ask.js",
+        r#"const { fetchAll } = require('./store.js');
+const crypto = require('crypto'), fs = require('fs');
+const arm = process.arch === 'arm64';
+const part = (system, processor) => '@oven/bun-' + system + '-' + processor;
+const ours = part(process.platform, arm ? 'aarch64' : process.arch);
+const parts = {};
+for (const name of [ours, part('windows', process.arch), part(process.platform, arm ? 'x64' : 'arm64')]) parts[name] = '1.4.4';
+const asked = [], fetched = [];
+const get = (url) => { fetched.push(url); return Promise.resolve(Buffer.from(url)); };
+const ask = (url) => {
+  asked.push(url);
+  const name = decodeURIComponent(url).split('/').slice(1, -1).join('/');
+  const file = '/' + name + '/-/' + name.split('/').pop() + '-1.4.4.tgz';
+  const integrity = 'sha512-' + crypto.createHash('sha512').update(file).digest('base64');
+  return Promise.resolve(JSON.stringify({ dist: { tarball: 'https://registry.npmjs.org' + file, integrity }, optionalDependencies: name === 'bun' ? parts : {} }));
+};
+fetchAll('store', 'folder', 'bun@1.4.4', get, ask).then(() => {
+  console.log(asked.join(' ').replace(ours.replace('/', '%2f'), 'OURS'));
+  console.log(fetched.length, JSON.parse(fs.readFileSync('folder/more.json', 'utf8')).length);
+  asked.length = 0;
+  // A range is a word of the project: the registry is asked for the newest version instead.
+  return fetchAll('store', 'other', 'bun@^1.0 || x', get, ask);
+}).then(() => console.log(asked[0]));
+"#,
+    );
+    let output = Command::new("node")
+        .arg("ask.js")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        said.lines()
+            .filter(|line| !line.starts_with("jss-store"))
+            .collect::<Vec<_>>(),
+        ["/bun/1.4.4 /OURS/1.4.4", "2 2", "/bun/latest"],
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The server that stands in for the registry gives what the folder has under the hash of the lock
+/// file, and asks the registry for everything else.
+#[test]
+fn a_registry_of_ours_gives_only_what_the_lock_file_names() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "store.js", PACKAGE_STORE_JS);
+    write(
+        dir.path(),
+        "ask.js",
+        r#"const { serveAll } = require('./store.js');
+const crypto = require('crypto'), fs = require('fs'), http = require('http'), path = require('path');
+const hash = (text) => crypto.createHash('sha512').update(text);
+const put = (name, text) => {
+  const hex = hash(name).digest('hex');
+  const file = path.join('folder/_cacache/content-v2/sha512', hex.slice(0, 2), hex.slice(2, 4), hex.slice(4));
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, text);
+};
+put('good', 'good'); put('changed', 'something else');
+fs.writeFileSync('pnpm-lock.yaml', 'packages:\n\n' + ['good', 'changed', 'absent'].map((name) =>
+  "  '@s/" + name + "@1.0.0':\n    resolution: {integrity: sha512-" + hash(name).digest('base64') + '}\n').join('\n'));
+fs.writeFileSync('package-lock.json', '{"packages":{}}');
+const get = (url) => new Promise((ok) => http.get(url, (r) => { let t = ''; r.on('data', (c) => { t += c; }); r.on('end', () => ok(r.statusCode + ' ' + t)); }));
+const real = http.createServer((q, r) => r.end('registry ' + q.url)).listen(0, '127.0.0.1', async () => {
+  const server = await serveAll('folder', 'address', 'http://127.0.0.1:' + real.address().port);
+  const at = fs.readFileSync('address', 'utf8');
+  for (const url of ['@s/good/-/good-1.0.0.tgz', '@s%2fgood/-/good-1.0.0.tgz', '@s/changed/-/changed-1.0.0.tgz', '@s/absent/-/absent-1.0.0.tgz', '@s%2fgood'])
+    console.log(await get(at + url));
+  server.close(); real.close(); process.exit(0);
+});
+"#,
+    );
+    let output = Command::new("node")
+        .arg("ask.js")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        said.lines().collect::<Vec<_>>(),
+        [
+            "200 good",
+            "200 good",
+            "200 registry /@s/changed/-/changed-1.0.0.tgz",
+            "200 registry /@s/absent/-/absent-1.0.0.tgz",
+            "200 registry /@s%2fgood",
+        ],
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// For an install of a part of what the lock file names, only the program is downloaded: the rest is
+/// taken where the store has it, and left to the package manager.
+#[test]
+fn an_install_of_a_part_takes_what_the_store_has_and_downloads_the_program_only() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "store.js", PACKAGE_STORE_JS);
+    write(
+        dir.path(),
+        "ask.js",
+        r#"const { fetchAll } = require('./store.js');
+const crypto = require('crypto'), fs = require('fs');
+const integrity = (text) => 'sha512-' + crypto.createHash('sha512').update(text).digest('base64');
+const lock = (names) => {
+  const packages = {};
+  for (const name of names) packages['node_modules/' + name] = { version: '1.0.0', integrity: integrity(name) };
+  fs.writeFileSync('package-lock.json', JSON.stringify({ packages }));
+};
+const files = (dir) => fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).length;
+const asked = [];
+const get = (url) => { asked.push(url.split('/')[1]); return Promise.resolve(Buffer.from(url.split('/')[1])); };
+const ask = () => Promise.resolve(JSON.stringify({ dist: { tarball: 'https://registry.npmjs.org/bun/-/bun-1.4.4.tgz', integrity: integrity('bun') } }));
+lock(['one']);
+fetchAll('store', 'first', '', get, ask).then(() => {
+  asked.length = 0; lock(['one', 'two']);
+  return fetchAll('store', 'part', 'bun@1.4.4', get, ask, true);
+}).then(() => console.log(asked.join(' '), files('part/_cacache')));
+"#,
+    );
+    let output = Command::new("node")
+        .arg("ask.js")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        said.lines().last(),
+        Some("bun 2"),
+        "{said}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// What is downloaded once is installed, also when the store cannot be written; and what the store
+/// has is not downloaded.
+#[test]
+fn a_store_that_cannot_be_written_costs_no_second_download() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "store.js", PACKAGE_STORE_JS);
+    write(
+        dir.path(),
+        "ask.js",
+        r#"const { fetchAll } = require('./store.js');
+const crypto = require('crypto'), fs = require('fs');
+const lock = { packages: {} };
+const integrity = (text) => 'sha512-' + crypto.createHash('sha512').update(text).digest('base64');
+for (const name of ['one', 'two']) lock.packages['node_modules/' + name] = { version: '1.0.0', integrity: integrity(name) };
+fs.writeFileSync('package-lock.json', JSON.stringify(lock));
+const files = (dir) => fs.existsSync(dir) ? fs.readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile()).length : 0;
+const asked = [];
+const get = (url) => { asked.push(url); return Promise.resolve(Buffer.from(url.split('/')[1])); };
+const run = (store, folder) => fetchAll(store, folder, '', get).then(() => console.log(asked.splice(0).length, files(store + '/_cacache'), files(folder + '/_cacache')));
+fs.mkdirSync('closed'); fs.writeFileSync('closed/tmp', 'no folder');
+run('open', 'a').then(() => run('open', 'b')).then(() => run('closed', 'c'));
+"#,
+    );
+    let output = Command::new("node")
+        .arg("ask.js")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    let counts: Vec<&str> = said
+        .lines()
+        .filter(|l| !l.starts_with("jss-store"))
+        .collect();
+    // Downloads, files in the store, files for the install.
+    assert_eq!(
+        counts,
+        ["2 2 2", "0 2 2", "2 0 2"],
+        "{said}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(said.contains(r#""unkept":2"#), "{said}");
+}
+
+#[test]
+fn a_lock_file_only_names_packages_of_the_registry() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "store.js", PACKAGE_STORE_JS);
+    write(
+        dir.path(),
+        "ask.js",
+        r#"const { npmPackages, yarnPackages } = require('./store.js');
+const lock = { packages: {} };
+[
+  'https://registry.npmjs.org/@scope/name/-/name-1.0.0.tgz',
+  'https://mirror.example/npm/@scope/name/-/name-1.0.0.tgz',
+  'https://registry.yarnpkg.com/plain/-/plain-2.0.0.tgz#0123',
+  'git+ssh://git@github.com/a/b.git#abc',
+  'file:../../etc/passwd',
+  'https://evil.example/x.tgz',
+].forEach((resolved, i) => { lock.packages['node_modules/p' + i] = { version: '1.0.0', resolved }; });
+lock.packages['node_modules/win'] = { version: '1.0.0', os: ['no-such-system'] };
+console.log(npmPackages(JSON.stringify(lock)).map((x) => x.url).join('\n'));
+console.log(yarnPackages('"@s/n@^1":\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/@s/n/-/n-1.0.0.tgz#' + 'a'.repeat(40) + '"\n').map((x) => x.url + ' ' + x.integrity.slice(0, 5)).join('\n'));
+"#,
+    );
+    let output = Command::new("node")
+        .arg("ask.js")
+        .current_dir(dir.path())
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "/@scope/name/-/name-1.0.0.tgz",
+            "/@scope/name/-/name-1.0.0.tgz",
+            "/plain/-/plain-2.0.0.tgz",
+            "",
+            "",
+            "",
+            "/@s/n/-/n-1.0.0.tgz sha1-",
+        ],
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// A project may say that only pnpm runs its scripts. npm runs them all the same, but pnpm must not read
+/// that setting while it installs: it would fetch the parts for every platform.
+#[test]
+fn npm_runs_the_scripts_of_a_project_that_wants_another_manager() {
+    for (pm, install) in [
+        (PackageManager::Pnpm, "pnpm install"),
+        (PackageManager::Npm, "npm ci"),
+    ] {
+        let text = dockerfile_from(
+            None,
+            "node:22-slim",
+            "/app",
+            "/app",
+            r#"["npm","run","start"]"#,
+            3000,
+            pm,
+            Some("build"),
+            false,
+            None,
+            &[
+                ("MONGO_URL".to_owned(), "mongodb://mongo/x".to_owned()),
+                ("npm_config_force".to_owned(), "true".to_owned()),
+            ],
+            PackageStore::Shared,
+            &[],
+        );
+        let app = text.rsplit("FROM ").next().unwrap();
+        let before = text.split("FROM ").nth(2).unwrap();
+        let force = "ENV npm_config_force=\"true\"\n";
+        let (install, build) = (app.find(install).unwrap(), app.find("run build").unwrap());
+        assert_eq!(before.contains(force), pm == PackageManager::Npm, "{text}");
+        let late = app.find(force);
+        assert_eq!(late.is_some(), pm == PackageManager::Pnpm, "{text}");
+        assert!(late.is_none_or(|at| install < at && at < build), "{text}");
+        assert!(before.contains("ENV MONGO_URL="), "{text}");
+    }
+}
+
+/// An app of a workspace: installed at its root, by the manager of the lock file, and the packages that
+/// it needs are built before the app.
+#[test]
+fn an_app_of_a_workspace_is_installed_from_the_root() {
+    let install = "corepack enable && pnpm install --filter 'api...'".to_owned();
+    let below = "(cd './libs/one' && pnpm run build); true".to_owned();
+    let text = dockerfile_from(
+        Some((install, Some(below))),
+        "node:22-slim",
+        "/app",
+        "/app/apps/api",
+        r#"["node","server.js"]"#,
+        3000,
+        PackageManager::Pnpm,
+        Some("build"),
+        false,
+        None,
+        &[],
+        PackageStore::Shared,
+        &[],
+    );
+    let app = text.rsplit("FROM ").next().unwrap();
+    let order = [
+        "WORKDIR /app\nRUN --mount=type=bind,from=jss-packages",
+        "node /jss-store.js serve",
+        "pnpm install --filter 'api...'",
+        "WORKDIR /app/apps/api\n",
+        "RUN cd /app && (cd './libs/one' && pnpm run build); true\n",
+        "RUN pnpm run build",
+        "CMD [\"node\",\"server.js\"]",
+    ];
+    let places: Vec<usize> = (order.iter())
+        .map(|line| app.find(line).unwrap_or_else(|| panic!("{line} in {app}")))
+        .collect();
+    assert!(places.is_sorted(), "{places:?}");
+    assert!(!text.contains("npm ci"));
+}
+
+#[test]
+fn only_a_stage_without_the_project_can_write_to_the_package_store() {
+    let text = |packages, pm| {
+        dockerfile(
+            "node:22-slim",
+            "/app/web",
+            "/app/web",
+            &Canary::new("tok".to_owned()),
+            r#"["node","server.js"]"#,
+            3000,
+            pm,
+            None,
+            true,
+            Some("1.4.4"),
+            &[("NODE_OPTIONS".to_owned(), "--require /app/x.js".to_owned())],
+            packages,
+        )
+    };
+    let shared = text(PackageStore::Shared, PackageManager::Npm);
+    let stages: Vec<&str> = shared.split("FROM ").collect();
+    let [_, tools, project, packages, app] = stages.as_slice() else {
+        panic!("{shared}");
+    };
+    assert!(tools.starts_with("node:22-slim AS jss-tools\n"));
+    assert!(!tools.contains("COPY") && !tools.contains("NODE_OPTIONS"));
+    assert!(project.contains("COPY . /app") && project.contains("NODE_OPTIONS"));
+    assert!(!project.contains("--mount"), "{project}");
+    // Nothing large that no verification uses, and the headers of the image for native addons. These
+    // lines come after the tools, or every layer below would be new, and before the project's files.
+    for line in ["ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1", "/node-gyp/"] {
+        assert!(!tools.contains(line), "{line}");
+        assert!(project.find(line).unwrap() < project.find("COPY . /app").unwrap());
+    }
+    // The project says which Bun it wants: not a word for the stage that the writer starts from. It is
+    // fetched with the packages and installed from there, before anything that may need it.
+    assert!(!tools.contains("bun@") && !project.contains("bun@"));
+    assert!(packages.contains("/jss-packages 'bun@1.4.4'\n"));
+    assert!(
+        app.find("use /jss-packages program; npm install --global 'bun@1.4.4'")
+            .unwrap()
+            < app.find("npm ci").unwrap()
+    );
+    // An addon in C++ is compiled on all processors. A lock file is only made where there is none.
+    assert!(app.find("export JOBS=max").unwrap() < app.find("npm ci").unwrap());
+    assert!(
+        project.contains(
+            "yarn.lock || node /jss-store.js need /jss-lock || { npm install --package-lock-only"
+        ) && project.contains("yarn.lock; }; true\n")
+    );
+    // The writer: from the stage without the project, with nothing but the lock file.
+    assert!(packages.starts_with("jss-tools AS jss-packages\n"));
+    assert_eq!(packages.matches("COPY").count(), 1);
+    assert!(packages.contains("COPY --from=jss-project /jss-lock /jss-lock"));
+    assert!(
+        packages.contains("type=cache,id=spector-npm,target=/spector-packages,sharing=shared ")
+    );
+    assert!(packages.contains("node /jss-store.js fetch /spector-packages /jss-packages"));
+    assert!(!packages.contains("npm "));
+    // The install, with the scripts of strangers, reads what the writer left for it. It does not
+    // mount the store: a build that has it read-only makes it so for every other build.
+    assert!(app.starts_with("jss-project\n") && app.contains("npm ci"));
+    // What npm copies for itself stays in memory: nobody needs it in the image.
+    assert_eq!(app.matches("--mount").count(), 2);
+    assert!(app.contains(
+        "--mount=type=bind,from=jss-packages,source=/jss-packages,target=/jss-packages \
+         --mount=type=tmpfs,target=/root/.npm "
+    ));
+    let yarn = text(PackageStore::Shared, PackageManager::Yarn);
+    for folder in ["/usr/local/share/.cache", "/tmp/jss-yarn-mirror"] {
+        assert!(
+            yarn.contains(&format!("--mount=type=tmpfs,target={folder} ")),
+            "{yarn}"
+        );
+    }
+    assert!(
+        app.find("node /jss-store.js use /jss-packages").unwrap() < app.find("npm ci").unwrap()
+    );
+    assert!(!app.contains("type=cache") && !app.contains("spector-npm"));
+    // pnpm gets the same packages, from a server that stands in for the registry while it installs.
+    let shared = text(PackageStore::Shared, PackageManager::Pnpm);
+    let app = shared.rsplit("FROM ").next().unwrap();
+    assert!(
+        shared.contains(
+            "RUN mkdir -p /jss-lock; node /jss-store.js lock /jss-lock pnpm-lock.yaml package.json; true\n"
+        )
+    );
+    assert!(app.contains("node /jss-store.js serve /jss-packages ") && !app.contains("type=cache"));
+    assert!(app.find("npm_config_registry").unwrap() < app.find("pnpm install").unwrap());
+    // Bun too, after it was installed itself; npm stays for a project that Bun cannot install.
+    let shared = text(PackageStore::Shared, PackageManager::Bun);
+    let app = shared.rsplit("FROM ").next().unwrap();
+    assert!(shared.contains("node /jss-store.js lock /jss-lock bun.lock; true\n"));
+    let order = [
+        "use /jss-packages program; npm install --global 'bun@1.4.4'",
+        "node /jss-store.js serve /jss-packages ",
+        "BUN_CONFIG_REGISTRY=$address",
+        "bun install --frozen-lockfile || bun install || {",
+        "npm ci",
+    ];
+    let places: Vec<usize> = order.iter().map(|line| app.find(line).unwrap()).collect();
+    assert!(places.is_sorted(), "{places:?}");
+    assert!(
+        !shared[..shared.find("FROM jss-tools AS jss-packages").unwrap()].contains("workspace:")
+    );
+    for pm in [PackageManager::Npm, PackageManager::Pnpm] {
+        let plain = text(PackageStore::Off, pm);
+        assert!(!plain.contains("--mount") && plain.matches("FROM ").count() == 1);
+        // The layers that all projects share come before the first line that differs.
+        let copy = plain.find("COPY . /app").unwrap();
+        for shared in ["/jss-driver.js", "/jss-store.js", "python3 make g++"] {
+            assert!(plain.find(shared).unwrap() < copy, "{shared}");
+        }
+        assert!(plain.rfind("base64 -d").unwrap() < copy);
+        // Nothing that changes with a version of the verifier stands before the large download.
+        assert!(plain.find("python3 make g++").unwrap() < plain.find("base64 -d").unwrap());
+        assert!(plain.find("NODE_EXTRA_CA_CERTS").unwrap() > plain.find(" install").unwrap());
+    }
+}
+
+/// With the stock of the computer there is one stage. What fetches does it beside the stock, and what
+/// does not has no network.
+#[test]
+fn every_step_that_fetches_asks_the_stock() {
+    let text = |pm| {
+        dockerfile(
+            "node:22-slim",
+            "/app",
+            "/app/web",
+            &Canary::new("tok".to_owned()),
+            r#"["node","server.js"]"#,
+            3000,
+            pm,
+            Some("build"),
+            true,
+            Some("1.4.4"),
+            &[],
+            PackageStore::Stock,
+        )
+    };
+    let npm = text(PackageManager::Npm);
+    assert_eq!(npm.matches("FROM ").count(), 1);
+    let beside = "RUN --mount=type=ssh,id=jss-stock ";
+    let order = [
+        "> /jss-store.js\n".to_owned(),
+        format!("{beside}node /jss-store.js with sh -c '(command -v curl"),
+        format!("{beside}node /jss-store.js with sh -c 'apt-get update && apt-get install -y"),
+        "> /jss-driver.js && \\\necho ".to_owned(),
+        "ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1".to_owned(),
+        format!("{beside}node /jss-store.js with sh -c 'npm install --global '"),
+        "COPY . /app".to_owned(),
+        format!(
+            "{beside}--mount=type=tmpfs,target=/root/.npm node /jss-store.js with sh -c 'export JOBS=max; npm ci"
+        ),
+        "RUN --network=none for example in .env.example".to_owned(),
+        format!("{beside}node /jss-store.js with sh -c 'npm run build"),
+        "ENV NODE_EXTRA_CA_CERTS=/jss-marker.crt".to_owned(),
+    ];
+    let places: Vec<usize> = order
+        .iter()
+        .map(|line| npm.find(line).unwrap_or_else(|| panic!("{line} in {npm}")))
+        .collect();
+    assert!(places.is_sorted(), "{places:?}");
+    for line in npm.lines().filter(|line| line.starts_with("RUN")) {
+        assert!(
+            line.starts_with(beside) || line.starts_with("RUN --network=none "),
+            "{line}"
+        );
+    }
+    assert!(!npm.contains("spector-npm") && !npm.contains("/jss-packages"));
+    // The files of the verifier are a few layers, each a word that a shell takes, in lines that Docker
+    // reads.
+    let steps = npm.replace("\\\n", "");
+    let files: Vec<_> = steps
+        .lines()
+        .filter(|line| line.contains("base64 -d"))
+        .collect();
+    assert!(files.len() < 6 && files.iter().all(|line| line.len() < 128 * 1024));
+    assert!(npm.lines().all(|line| line.len() < 65_535));
+    let yarn = text(PackageManager::Yarn);
+    assert!(yarn.contains("target=/usr/local/share/.cache node /jss-store.js with sh -c '"));
+    for pm in [PackageManager::Pnpm, PackageManager::Bun] {
+        assert!(!text(pm).contains("jss-store.js serve"));
+    }
+    let tool = PackageStore::Stock.program_line("tsx", "/jss-programs");
+    assert_eq!(
+        tool,
+        format!(
+            "{beside}node /jss-store.js with sh -c 'npm install --global --prefix /jss-programs --no-audit --no-fund tsx'"
+        )
+    );
+}
+
+/// The door in an image, with a stock in its own words behind it: a request gets the file in as many
+/// parts as the stock gives it, what the stock does not give is fetched as without it, and lock files
+/// lead to the door.
+#[test]
+fn a_command_beside_the_stock_gets_everything_at_the_door() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let said = package_store_script(
+        dir.path(),
+        r#"
+const http = require('http'), net = require('net'), fs = require('fs'), path = require('path');
+const { spawn } = require('child_process');
+const string = (b) => { const h = Buffer.alloc(4); h.writeUInt32BE(b.length); return Buffer.concat([h, b]); };
+const asked = [];
+const files = {
+  'https://registry.npmjs.org/kite/-/kite-1.0.0.tgz': Buffer.from('x'.repeat(2500)),
+  'https://registry.npmjs.org/kite': Buffer.from('{"name":"kite"}'),
+  'https://deb.debian.org/debian/pool/a.deb': Buffer.from('deb'),
+  'https://binaries.prisma.sh/all_commits/a/b': Buffer.from('engine'),
+};
+let late = 1;
+const stock = net.createServer((line) => {
+  let all = Buffer.alloc(0);
+  line.on('error', () => {});
+  line.on('data', (part) => {
+    all = Buffer.concat([all, part]);
+    while (all.length >= 4 && all.length >= 4 + all.readUInt32BE(0)) {
+      const message = all.subarray(4, 4 + all.readUInt32BE(0));
+      all = all.subarray(4 + message.length);
+      if (message[0] !== 13) throw new Error('kind ' + message[0]);
+      const key = message.readUInt32BE(1);
+      if (message.subarray(9, 9 + message.readUInt32BE(5)).toString() !== 'jss') throw new Error('key');
+      const question = JSON.parse(message.subarray(9 + key, 9 + key + message.readUInt32BE(5 + key)).toString());
+      let told = { status: 200 }, contents = Buffer.alloc(0);
+      if (question.url !== 'status') {
+        asked.push(question.url.replace(/^https?:\/\//, '') + ' ' + question.from);
+        const file = files[question.url.replace(/^http:/, 'https:')];
+        if (/slow/.test(question.url) && late-- > 0) told = { status: 0 };
+        else if (/slow/.test(question.url)) { told = { status: 200, type: 'text/plain', total: null, end: true, of: 0 }; contents = Buffer.from('slow'); }
+        else if (/gone/.test(question.url)) told = { status: 404 };
+        else if (!file) told = { status: 403 };
+        else {
+          contents = file.subarray(question.from, question.from + 1000);
+          told = { status: 200, type: 'a/b', total: file.length, end: question.from + contents.length === file.length, of: 0 };
+        }
+      }
+      const body = string(Buffer.concat([Buffer.from(JSON.stringify(told) + '\n'), contents]));
+      line.write(string(Buffer.concat([Buffer.from([14]), string(Buffer.concat([string(Buffer.from('jss')), body]))])));
+    }
+  });
+});
+const child = `
+const http = require('http');
+const get = (options) => new Promise((ok) => { const r = http.request(options, (a) => { let n = 0, t = ''; a.on('data', (d) => { n += d.length; t += d; }); a.on('end', () => ok([a.statusCode, n, t.slice(0, 20)].join(' '))); }); r.on('error', (e) => ok(e.code)); r.end(); });
+const door = new URL(process.env.npm_config_registry);
+const at = (path, method) => get({ host: door.hostname, port: door.port, path: path, method: method });
+(async () => {
+  console.log('empty', (await at('/w-sunos-x64/-/w-sunos-x64-1.0.0.tgz')).slice(0, 5));
+  for (const path of ['//////kite', '/kite', '/slow', '/gone', '/kite/-/kite-1.0.0.tgz'].concat(
+    'http://deb.debian.org/debian/pool/a.deb', new URL(process.env.PRISMA_ENGINES_MIRROR).pathname + '/all_commits/a/b', 'http://127.0.0.1:' + process.env.OTHER + '/own')) console.log(path.slice(0, 45).replace(process.env.OTHER, 'N'), await at(path));
+  console.log('head', (await at('/kite', 'HEAD')).trim(), process.env.COREPACK_NPM_REGISTRY === process.env.npm_config_registry.slice(0, -1));
+  process.exit(3);
+})();`;
+fs.mkdirSync('app/web/node_modules', { recursive: true });
+fs.writeFileSync('app/yarn.lock', '# yarn lockfile v1\n\nkite@^1:\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/kite/-/kite-1.0.0.tgz#' + 'a'.repeat(40) + '"\n  optionalDependencies:\n    w-sunos-x64 "^1"\n\nw-sunos-x64@^1:\n  version "1.0.0"\n  resolved "https://registry.yarnpkg.com/w-sunos-x64/-/w-sunos-x64-1.0.0.tgz#' + 'b'.repeat(40) + '"\n');
+fs.writeFileSync('app/web/package-lock.json', JSON.stringify({ lockfileVersion: 3, packages: { 'node_modules/kite': { version: '1.0.0', resolved: 'https://registry.npm.taobao.org/kite/-/kite-1.0.0.tgz' } } }));
+fs.writeFileSync('app/web/node_modules/.modules.yaml', 'registries: http://127.0.0.1:4873/');
+const other = http.createServer((q, a) => a.end('own')).listen(0, '127.0.0.1', () => {
+  const socket = path.join(process.cwd(), 's');
+  stock.listen(socket, () => {
+    const run = spawn(process.execPath, ['-e', "require('./store.js').withDoor([process.execPath, '-e', process.env.CHILD], 'app')"],
+      { env: Object.assign({}, process.env, { SSH_AUTH_SOCK: socket, CHILD: child, OTHER: String(other.address().port) }) });
+    let out = '';
+    run.stdout.on('data', (d) => { out += d; });
+    run.stderr.on('data', (d) => { out += d; });
+    run.on('close', (code) => {
+      console.log(out.trim());
+      console.log('code ' + code);
+      console.log(asked.filter((one) => /kite-|slow/.test(one)).join(', '));
+      console.log(/127\.0\.0\.1:4873\/kite\/-\/kite-1/.test(fs.readFileSync('app/yarn.lock', 'utf8')), !/bbbb/.test(fs.readFileSync('app/yarn.lock', 'utf8')));
+      console.log(fs.readFileSync('app/web/package-lock.json', 'utf8').includes('https://registry.npmjs.org/kite/-/'), fs.readFileSync('app/web/node_modules/.modules.yaml', 'utf8'));
+      const without = spawn(process.execPath, ['-e', "require('./store.js').withDoor([process.execPath, '-e', 'console.log(!process.env.npm_config_registry)'], null)"],
+        { env: Object.assign({}, process.env, { SSH_AUTH_SOCK: socket + 'x', npm_config_registry: '' }), stdio: ['ignore', 'inherit', 'ignore'] });
+      without.on('close', (code) => { console.log('without ' + code); process.exit(0); });
+    });
+  });
+});
+"#,
+    );
+    assert_eq!(
+        said,
+        [
+            // A part for another platform, which yarn 1 would look into.
+            "empty 200 1",
+            r#"//////kite 200 15 {"name":"kite"}"#,
+            r#"/kite 200 15 {"name":"kite"}"#,
+            "/slow 200 4 slow",
+            r#"/gone 404 21 {"error":"Not found""#,
+            "/kite/-/kite-1.0.0.tgz 200 2500 xxxxxxxxxxxxxxxxxxxx",
+            // apt asks it as a proxy, and a proxy also has what the stock refuses.
+            "http://deb.debian.org/debian/pool/a.deb 200 3 deb",
+            "/_/binaries.prisma.sh/all_commits/a/b 200 6 engine",
+            "http://127.0.0.1:N/own 200 3 own",
+            "head 200 0 true",
+            "code 3",
+            "registry.npmjs.org/slow 0, registry.npmjs.org/slow 0, \
+             registry.npmjs.org/kite/-/kite-1.0.0.tgz 0, \
+             registry.npmjs.org/kite/-/kite-1.0.0.tgz 1000, \
+             registry.npmjs.org/kite/-/kite-1.0.0.tgz 2000",
+            "true true",
+            "true registries: https://registry.npmjs.org/",
+            // Without anybody there the command runs as if nothing had been asked for.
+            "true",
+            "without 0",
+        ],
+        "{said:?}"
+    );
+}
+
+/// The settings of a project count more for its package manager than the environment that leads to the
+/// stock. They lead there as well while the command runs, and are the project's own again afterwards.
+#[test]
+fn settings_of_a_project_that_name_the_registry_lead_to_the_door_for_a_while() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let said = package_store_script(
+        dir.path(),
+        r#"
+const fs = require('fs');
+fs.mkdirSync('app/web/node_modules/kite', { recursive: true });
+const files = {
+  'app/pnpm-workspace.yaml': 'packages: [web]\nregistries:\n  default: https://registry.npmjs.org/\n  "@kite": https://npm.kite.example/\n',
+  'app/.npmrc': '@kite:registry=https://registry.npmjs.org\n//registry.npmjs.org/:_authToken=x\nregistry=https://registry.npmjs.org.kite.example/\n',
+  'app/web/.yarnrc.yml': 'npmScopes:\n  kite:\n    npmRegistryServer: "https://registry.yarnpkg.com"\n',
+  'app/web/bunfig.toml': '[install]\nregistry = "https://npm.kite.example/"\n',
+  'app/web/node_modules/kite/.npmrc': 'registry=https://registry.npmjs.org/\n',
+};
+for (const [file, text] of Object.entries(files)) fs.writeFileSync(file, text);
+const now = () => { for (const file of Object.keys(files)) console.log(JSON.stringify(fs.readFileSync(file, 'utf8')).slice(1, -1)); };
+const back = require('./store.js').leadSettings('app');
+now();
+fs.appendFileSync('app/.npmrc', 'lockfile=true\n');
+back();
+console.log(Object.entries(files).map(([file, text]) => fs.readFileSync(file, 'utf8') === text).join(' '));
+console.log(fs.readFileSync('app/.npmrc', 'utf8') === files['app/.npmrc'] + 'lockfile=true\n');
+require('./store.js').leadSettings(null)();
+"#,
+    );
+    assert_eq!(
+        said,
+        [
+            r#"packages: [web]\nregistries:\n  default: http://127.0.0.1:4873/\n  \"@kite\": https://npm.kite.example/\n"#,
+            r"@kite:registry=http://127.0.0.1:4873\n//registry.npmjs.org/:_authToken=x\nregistry=https://registry.npmjs.org.kite.example/\n",
+            r#"npmScopes:\n  kite:\n    npmRegistryServer: \"http://127.0.0.1:4873\"\n"#,
+            r#"[install]\nregistry = \"https://npm.kite.example/\"\n"#,
+            r"registry=https://registry.npmjs.org/\n",
+            "true false true true true",
+            "true",
+        ],
+        "{said:?}"
+    );
+}
+
+/// Cloudflare's runtime is 40 MB for each version and starts no app here. A small package stands in for
+/// it, whose hash the lock file gets; the parts for other platforms stay as they are.
+#[test]
+fn a_small_package_stands_in_for_a_runtime_that_starts_no_app() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let said = package_store_script(
+        dir.path(),
+        r#"
+const store = require('./store.js'), fs = require('fs'), zlib = require('zlib');
+const cpu = process.arch === 'arm64' ? 'arm64' : '64', here = process.platform === 'darwin' ? 'darwin' : 'linux';
+const part = '@cloudflare/workerd-' + here + '-' + cpu, other = '@cloudflare/workerd-windows-64';
+const small = store.emptyPackage(part, '1.2.3'), hash = 'sha512-' + require('crypto').createHash('sha512').update(small).digest('base64');
+fs.mkdirSync('npm'); fs.mkdirSync('pnpm'); fs.mkdirSync('bun'); fs.mkdirSync('yarn');
+const entry = (name, os) => ({ version: '1.2.3', resolved: 'https://registry.npmjs.org/' + name + '/-/' + name.split('/')[1] + '-1.2.3.tgz', integrity: 'sha512-old', optional: true, os: [os] });
+const packages = { ['node_modules/' + part]: entry(part, here), ['node_modules/' + other]: entry(other, 'win32') };
+fs.writeFileSync('npm/package-lock.json', JSON.stringify({ lockfileVersion: 2, packages: packages, dependencies: { [part]: entry(part, here) } }));
+fs.writeFileSync('pnpm/pnpm-lock.yaml', "packages:\n\n  '" + part + "@1.2.3':\n    resolution: {integrity: sha512-old}\n    os: [" + here + "]\n\nsnapshots:\n\n  '" + part + "@1.2.3':\n    optional: true\n");
+fs.writeFileSync('bun/bun.lock', '{ "packages": {\n    "' + part + '": ["' + part + '@1.2.3", "", { "os": "' + here + '" }, "sha512-old"],\n    "' + other + '": ["' + other + '@1.2.3", "", { "os": "win32" }, "sha512-old"],\n} }\n');
+fs.writeFileSync('yarn/yarn.lock', 'workerd@^1:\n  version "1.2.3"\n  optionalDependencies:\n    "' + part + '" "1.2.3"\n\n"' + part + '@1.2.3":\n  version "1.2.3"\n  resolved "https://registry.yarnpkg.com/' + part + '/-/' + part.split('/')[1] + '-1.2.3.tgz#' + 'a'.repeat(40) + '"\n  integrity sha512-old\n');
+for (const [folder, file] of [['npm', 'package-lock.json'], ['pnpm', 'pnpm-lock.yaml'], ['bun', 'bun.lock'], ['yarn', 'yarn.lock']]) {
+  const answered = Array.from(store.leadLocks(folder).keys()).filter((url) => url.includes(part)).length;
+  const text = fs.readFileSync(folder + '/' + file, 'utf8');
+  console.log(folder, answered, text.split(hash).length - 1, text.split('sha512-old').length - 1, text.includes('a'.repeat(40)));
+}
+const tar = zlib.gunzipSync(small).toString('latin1');
+console.log(tar.includes('package/bin/workerd'), tar.includes('exit 1'), store.standsIn('/' + part + '/-/x.tgz'), store.standsIn('/workerd/-/workerd-1.2.3.tgz'));
+"#,
+    );
+    assert_eq!(
+        said,
+        [
+            "npm 1 2 1 false",
+            "pnpm 1 1 0 false",
+            "bun 1 1 1 false",
+            // yarn 1 looks at no hash where the lock file has none.
+            "yarn 1 0 0 false",
+            "true true true false",
+        ],
+        "{said:?}"
+    );
+}
+
+/// Bun's lock file before 1.2 is no text. Its addresses lead to the door in place, byte for byte, and tell
+/// the packages.
+#[test]
+fn the_binary_lock_file_of_bun_leads_to_the_door_in_place() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let said = package_store_script(
+        dir.path(),
+        r#"
+const store = require('./store.js'), fs = require('fs');
+const address = (name, file) => 'https://registry.npmjs.org/' + name + '/-/' + file + '.tgz';
+const bytes = Buffer.concat([Buffer.from([1, 255, 0]), Buffer.from(address('kite', 'kite-1.0.0') + address('@kite/wind', 'wind-2.0.0-rc.1+a')
+  + address('kite-darwin-arm64', 'kite-darwin-arm64-1.0.0') + 'https://npm.kite.example/own/-/own-1.0.0.tgz' + address('kite', 'kite-1.0.0')), Buffer.from([0, 200])]);
+console.log(store.bunBinaryPackages(bytes).map((one) => one.url + '|' + one.integrity).join(' '));
+fs.mkdirSync('app');
+fs.writeFileSync('app/bun.lockb', bytes);
+store.leadLocks('app');
+const led = fs.readFileSync('app/bun.lockb');
+const text = led.toString('latin1');
+console.log(led.length === bytes.length, led[1], led[led.length - 1], text.indexOf('registry.npmjs.org'), text.includes('https://npm.kite.example/own'));
+console.log(text.match(/http:[^:]+:\d+\/+kite\/-\/kite-1\.0\.0\.tgz/g).join(' '));
+"#,
+    );
+    assert_eq!(
+        said,
+        [
+            "/kite/-/kite-1.0.0.tgz| /@kite/wind/-/wind-2.0.0-rc.1+a.tgz|",
+            "true 255 200 -1 true",
+            "http://127.0.0.1:4873//////kite/-/kite-1.0.0.tgz http://127.0.0.1:4873//////kite/-/kite-1.0.0.tgz",
+        ],
+        "{said:?}"
+    );
+}
+
+/// The whole way: the package is on no registry, and the image has it.
+#[test]
+fn an_image_has_a_package_that_only_the_stock_has() {
+    let has = |program: &str, word: &str| Command::new(program).arg(word).output().is_ok();
+    if !has("node", "--version") || !available() {
+        eprintln!("an image beside the stock: skipped (no Node or no Docker daemon)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("s");
+    write(
+        dir.path(),
+        "stock.js",
+        r#"
+const net = require('net'), zlib = require('zlib');
+const string = (b) => { const h = Buffer.alloc(4); h.writeUInt32BE(b.length); return Buffer.concat([h, b]); };
+const entry = (name, text) => {
+  const body = Buffer.from(text), head = Buffer.alloc(512);
+  head.write(name); head.write('0000644\0' + '0000000\0' + '0000000\0' + ('00000000000' + body.length.toString(8)).slice(-11) + '\0' + '00000000000\0' + '        ' + '0', 100);
+  head.write('ustar\0' + '00', 257);
+  head.write(('000000' + head.reduce((sum, byte) => sum + byte, 0).toString(8)).slice(-6) + '\0 ', 148);
+  return Buffer.concat([head, body, Buffer.alloc((512 - body.length % 512) % 512)]);
+};
+const name = 'jsspector-only-the-stock-has-this', base = 'http://127.0.0.1:4873/' + name;
+const about = { name: name, version: '1.0.0', main: 'index.js', dist: { tarball: base + '/-/' + name + '-1.0.0.tgz' } };
+const files = {
+  ['https://registry.npmjs.org/' + name]: Buffer.from(JSON.stringify({ name: name, 'dist-tags': { latest: '1.0.0' }, versions: { '1.0.0': about } })),
+  ['https://registry.npmjs.org/' + name + '/-/' + name + '-1.0.0.tgz']: zlib.gzipSync(Buffer.concat([
+    entry('package/package.json', JSON.stringify({ name: name, version: '1.0.0', main: 'index.js' })), entry('package/index.js', "module.exports = 'from the stock';"), Buffer.alloc(1024)])),
+};
+net.createServer((line) => {
+  let all = Buffer.alloc(0);
+  line.on('error', () => {});
+  line.on('data', (part) => {
+    all = Buffer.concat([all, part]);
+    while (all.length >= 4 && all.length >= 4 + all.readUInt32BE(0)) {
+      const message = all.subarray(4, 4 + all.readUInt32BE(0));
+      all = all.subarray(4 + message.length);
+      const at = 5 + message.readUInt32BE(1), question = JSON.parse(message.subarray(at + 4, at + 4 + message.readUInt32BE(at)).toString());
+      const file = files[question.url];
+      const told = question.url === 'status' ? { status: 200 } : file ? { status: 200, type: 'a/b', total: file.length, end: true, of: 0 } : { status: 403 };
+      const body = string(Buffer.concat([Buffer.from(JSON.stringify(told) + '\n'), (file || Buffer.alloc(0)).subarray(question.from || 0)]));
+      line.write(string(Buffer.concat([Buffer.from([14]), string(Buffer.concat([string(Buffer.from('jss')), body]))])));
+    }
+  });
+}).listen(process.argv[2]);
+"#,
+    );
+    let mut stock = Command::new("node")
+        .arg(dir.path().join("stock.js"))
+        .arg(&socket)
+        .spawn()
+        .unwrap();
+    let project = tempfile::tempdir().unwrap();
+    write(
+        project.path(),
+        "package.json",
+        r#"{"name":"kite","version":"1.0.0","dependencies":{"jsspector-only-the-stock-has-this":"^1.0.0"}}"#,
+    );
+    let text = dockerfile(
+        "node:22-slim",
+        "/app",
+        "/app",
+        &Canary::new("tok".to_owned()),
+        r#"["node","-p","require('jsspector-only-the-stock-has-this')"]"#,
+        3000,
+        PackageManager::Npm,
+        None,
+        false,
+        None,
+        &[],
+        PackageStore::Stock,
+    );
+    let tag = format!("jsspector-verify:test-stock-{}", std::process::id());
+    let built = build_in(
+        &dockerfile_folder().unwrap(),
+        &text,
+        &tag,
+        project.path().to_str().unwrap(),
+        Some(&socket),
+    );
+    let said = docker(&["run", "--rm", "--network", "none", &tag]);
+    let _ = docker(&["rmi", "-f", &tag]);
+    let _ = stock.kill();
+    let _ = stock.wait();
+    built.unwrap();
+    assert_eq!(said.unwrap().trim(), "from the stock");
+}
+
+#[test]
+fn the_package_store_is_on_only_where_engines_share_a_folder_or_someone_asks() {
+    use PackageStore::{Off, Shared};
+    for (wanted, shared, expected) in [
+        (None, false, Off),
+        (None, true, Shared),
+        (Some("1"), false, Shared),
+        (Some("0"), true, Off),
+        (Some(""), true, Shared),
+    ] {
+        assert_eq!(PackageStore::from_settings(wanted, shared), expected);
+    }
+}
+
+#[test]
+fn build_slots_of_the_shared_folder_are_as_many_as_it_says() {
+    let folder = tempfile::tempdir().unwrap();
+    assert_eq!(BuildSlots::shared(folder.path()), None);
+    write(folder.path(), "slots/builds/count", "2\n");
+    let slots = BuildSlots::shared(folder.path()).unwrap();
+    assert_eq!(slots.count, 2);
+    assert_eq!(
+        slots.lock_file(1),
+        folder.path().join("slots/builds/1.lock")
+    );
+    write(folder.path(), "slots/builds/count", "0");
+    assert_eq!(BuildSlots::shared(folder.path()), None);
+}
+
+#[test]
+fn a_dockerfile_has_a_folder_of_its_own_for_every_build() {
+    let (one, two) = (dockerfile_folder().unwrap(), dockerfile_folder().unwrap());
+    assert_ne!(one.path(), two.path());
+    assert_eq!(std::fs::read_dir(one.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn a_missing_module_gets_a_stand_in_only_when_the_app_cannot_run_without_it() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "disable-register.js",
+        "require('module').register = undefined;",
+    );
+    write(dir.path(), "launch-shim.js", LAUNCH_SHIM_JS);
+    // A database driver that would use a native module if there was one (the MongoDB driver's
+    // `bson-ext`), directly and through a helper that is handed the name.
+    write(
+        dir.path(),
+        "node_modules/driver/index.js",
+        "let how = 'own code';\ntry { how = require('native-ext'); } catch {}\n\
+         function optional(name) { try { return require(name); } catch (e) { return 'none'; } }\n\
+         module.exports = [how, optional('other-ext')];",
+    );
+    write(
+        dir.path(),
+        "app.js",
+        "console.log(require('driver').map((x) => typeof x === 'string' ? x : 'stand-in').join(','));\n\
+         try { console.log(typeof require('device')); } catch (e) { console.log(e.code); }\n\
+         {\n  const bridge = require('bridge');\n  console.log(typeof bridge);\n}",
+    );
+    let run = |stub: bool| {
+        let mut command = Command::new("node");
+        command.arg("app.js").current_dir(dir.path()).env(
+            "NODE_OPTIONS",
+            format!(
+                "--require={} --require={}",
+                dir.path().join("disable-register.js").display(),
+                dir.path().join("launch-shim.js").display()
+            ),
+        );
+        if stub {
+            command.env("JSS_STUB_MISSING_MODULES", "1");
+        }
+        let output = command.output().unwrap();
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+        )
+    };
+    // Loaded for its port forwarding only: every module is missing, as it is without the shim.
+    assert_eq!(
+        run(false),
+        (false, "own code,none\nMODULE_NOT_FOUND\n".to_owned())
+    );
+    // An app that cannot start without `bridge` gets a stand-in for that one, not for the modules
+    // that their users are written to run without.
+    assert_eq!(
+        run(true),
+        (
+            true,
+            "own code,none\nMODULE_NOT_FOUND\nfunction\n".to_owned()
+        )
+    );
 }
 
 #[test]
@@ -606,17 +5293,14 @@ fn electron_shim_lets_an_electron_main_process_launch_under_node() {
     );
 }
 
-#[test]
-fn worker_host_serves_a_vercel_node_req_res_function() {
-    // The worker-host shim must run a Vercel *Node* serverless function — `(req, res)` reading
-    // `req.query` and writing an Express-like `res` — not only a Web/edge `fetch` handler. Boot the
-    // real shim against such a function and confirm it parses the query and returns the handler's
-    // own JSON response through `res.status().json()`.
-    if Command::new("node").arg("--version").output().is_err() {
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+/// What the worker host answers to a `GET` of `path` when it serves `module` of the project in `root`,
+/// as soon as the answer holds one of `known`.
+fn served_by_worker_host(
+    root: &std::path::Path,
+    module: &str,
+    path: &str,
+    known: &[&str],
+) -> String {
     write(
         root,
         "jss-worker-host.mjs",
@@ -627,26 +5311,17 @@ fn worker_host_serves_a_vercel_node_req_res_function() {
         "jss-driver.js",
         &String::from_utf8(local_helper_source(DRIVER_JS)).unwrap(),
     );
-    write(
-        root,
-        "api/proxy.js",
-        "export default async function handler(req, res) {\n\
-               if (!req.query.url) return res.status(400).json({ error: 'missing' });\n\
-               return res.status(200).json({ echoed: req.query.url });\n\
-             }\n",
-    );
     let port = available_local_port().unwrap();
     let mut server = Command::new("node")
         .arg("jss-worker-host.mjs")
-        .arg("api/proxy.js")
+        .arg(module)
         .current_dir(root)
         .env("PORT", port.to_string())
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let spec = format!(
-        "{{\"method\":\"GET\",\"path\":\"/api/proxy?url=http%3A%2F%2Fexample.test%2Fx\",\"port\":{port},\"headers\":{{}}}}"
-    );
+    let spec =
+        format!("{{\"method\":\"GET\",\"path\":\"{path}\",\"port\":{port},\"headers\":{{}}}}");
     let mut body = String::new();
     for _ in 0..100 {
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -659,16 +5334,62 @@ fn worker_host_serves_a_vercel_node_req_res_function() {
             continue;
         };
         body = String::from_utf8_lossy(&output.stdout).into_owned();
-        if body.contains("echoed") || body.contains("missing") {
+        if known.iter().any(|known| body.contains(known)) {
             break;
         }
     }
     let _ = server.kill();
     let _ = server.wait();
+    body
+}
+
+#[test]
+fn worker_host_serves_a_vercel_node_req_res_function() {
+    // The worker-host shim must run a Vercel *Node* serverless function — `(req, res)` reading
+    // `req.query` and writing an Express-like `res` — not only a Web/edge `fetch` handler. Boot the
+    // real shim against such a function and confirm it parses the query and returns the handler's
+    // own JSON response through `res.status().json()`.
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "api/proxy.js",
+        "export default async function handler(req, res) {\n\
+               if (!req.query.url) return res.status(400).json({ error: 'missing' });\n\
+               return res.status(200).json({ echoed: req.query.url });\n\
+             }\n",
+    );
+    let path = "/api/proxy?url=http%3A%2F%2Fexample.test%2Fx";
+    let body = served_by_worker_host(dir.path(), "api/proxy.js", path, &["echoed", "missing"]);
     assert!(
         body.contains("\"echoed\":\"http://example.test/x\""),
         "the Node (req, res) function's query-driven JSON response was not served: {body:?}"
     );
+}
+
+#[test]
+fn worker_host_finds_a_typescript_module_by_the_name_that_a_compiler_gives_it() {
+    let strips = "process.exit(process.features.typescript ? 0 : 1)";
+    let node = Command::new("node").args(["-e", strips]).status();
+    if !node.is_ok_and(|status| status.success()) {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "lib/price.ts",
+        "export const price: string = 'ten';\n",
+    );
+    write(
+        dir.path(),
+        "api/shop.ts",
+        "import { price } from '../lib/price.js';\n\
+         export default (req: unknown, res: any) => res.status(200).json({ price });\n",
+    );
+    let body = served_by_worker_host(dir.path(), "api/shop.ts", "/api/shop", &["price"]);
+    assert!(body.contains("\"price\":\"ten\""), "{body:?}");
 }
 
 #[test]
@@ -732,6 +5453,152 @@ fn request_driver_outlives_mongoose_default_buffer_timeout() {
         driver.contains("timeout:15000"),
         "the driver must not race Mongoose's 10-second buffered-operation timeout"
     );
+}
+
+#[test]
+fn a_stream_without_an_end_answers_with_what_it_sent() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let driver = String::from_utf8(local_helper_source(DRIVER_JS)).unwrap();
+    let driver = driver.replace("15000", "300");
+    write(dir.path(), "jss-driver.js", &driver);
+    let port = available_local_port().unwrap();
+    let app = format!(
+        "require('http').createServer((req, res) => {{\
+           res.write('first'); setInterval(() => res.write('.'), 50);\
+           setTimeout(() => res.end('late'), 5000);\
+         }}).listen({port}, '127.0.0.1')"
+    );
+    let mut server = Command::new("node").args(["-e", &app]).spawn().unwrap();
+    let spec = format!(r#"{{"method":"GET","path":"/","port":{port},"headers":{{}}}}"#);
+    let mut body = String::new();
+    for _ in 0..100 {
+        let mut request = Command::new("node");
+        let request = request.arg("jss-driver.js").arg(&spec);
+        let output = request.current_dir(dir.path()).output().unwrap();
+        body = String::from_utf8_lossy(&output.stdout).into_owned();
+        if !body.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(
+        body.starts_with("first.") && !body.ends_with("late"),
+        "{body}"
+    );
+}
+
+/// What `driver` prints for `spec` once the app that `code` starts at `PORT` answers, `times` times.
+fn driven(driver: &str, code: &str, mut spec: serde_json::Value, times: usize) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let driver = String::from_utf8(local_helper_source(driver)).unwrap();
+    write(dir.path(), "driver.js", &driver);
+    let port = available_local_port().unwrap();
+    let mut server = Command::new("node");
+    let server = server.args(["-e", code]).env("PORT", port.to_string());
+    let mut server = server.spawn().unwrap();
+    spec["port"] = port.into();
+    let mut printed = Vec::new();
+    for _ in 0..100 {
+        let mut request = Command::new("node");
+        let request = request.arg("driver.js").arg(spec.to_string());
+        let output = request.current_dir(dir.path()).output().unwrap();
+        if !output.stdout.is_empty() {
+            printed.push(String::from_utf8_lossy(&output.stdout).into_owned());
+        }
+        if printed.len() == times {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let _ = server.kill();
+    let _ = server.wait();
+    printed
+}
+
+#[test]
+fn an_answer_is_the_same_text_however_its_pieces_come() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    // Each time in pieces of another size, which end inside a letter.
+    let pieces = "let asked = 0;
+        const send = (res, text) => {
+          const all = Buffer.from(text), size = 5001 + 998 * asked++;
+          const next = (at) => at < all.length
+            ? res.write(all.subarray(at, at + size), () => setImmediate(next, at + size))
+            : res.end();
+          next(0);
+        };";
+    let page = format!(
+        "{pieces}
+        require('http').createServer((req, res) => send(res, '\u{fc}\u{20ac}'.repeat(90000)))
+          .listen(process.env.PORT, '127.0.0.1');"
+    );
+    let spec = serde_json::json!({ "method": "GET", "path": "/", "headers": {} });
+    let answers = driven(DRIVER_JS, &page, spec, 4);
+    assert_eq!(answers.len(), 4);
+    for answer in answers {
+        assert_eq!(answer.chars().count(), 128 * 1024);
+        assert!(answer == "\u{fc}\u{20ac}".repeat(64 * 1024));
+    }
+
+    let events = format!(
+        "{pieces}
+        let id;
+        require('http').createServer((req, res) => {{
+          if (!req.url.includes('sid=')) return res.end('0{{\"sid\":\"a\"}}');
+          if (req.method === 'GET') return send(res, id ? `43${{id}}[\"${{'\u{fc}\u{20ac}'.repeat(9000)}}\"]` : '40');
+          req.on('data', (text) => {{ id = (/^42(\\d+)/.exec(text) || [])[1]; }});
+          req.on('end', () => res.end('ok'));
+        }}).listen(process.env.PORT, '127.0.0.1');"
+    );
+    let spec = serde_json::json!({ "event": "read", "payload": "a" });
+    let answers = driven(SOCKET_DRIVER_JS, &events, spec, 1);
+    let expected = format!("[\"{}\"]", "\u{fc}\u{20ac}".repeat(9000));
+    assert!(answers == [expected], "{answers:.200?}");
+}
+
+/// A server without socket.io takes one text message, and may say more than one thing before and
+/// after it. Its frames come in pieces, also a long one.
+#[test]
+fn a_plain_websocket_gets_the_message_as_a_text() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let server = "const crypto = require('crypto');
+        const send = (socket, text) => {
+          const data = Buffer.from(text), head = data.length < 126
+            ? Buffer.from([0x81, data.length]) : Buffer.from([0x81, 126, data.length >> 8, data.length & 255]);
+          const all = Buffer.concat([head, data]);
+          socket.write(all.subarray(0, 3)); setImmediate(() => socket.write(all.subarray(3)));
+        };
+        const server = require('http').createServer((req, res) => res.writeHead(426).end());
+        server.on('upgrade', (req, socket) => {
+          if (req.url !== '/live') return socket.end('HTTP/1.1 400 Bad Request\\r\\n\\r\\n');
+          const key = req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
+          socket.write('HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n'
+            + 'Sec-WebSocket-Accept: ' + crypto.createHash('sha1').update(key).digest('base64') + '\\r\\n\\r\\n');
+          send(socket, 'hello');
+          socket.on('data', (data) => {
+            const long = (data[1] & 127) === 126, size = long ? data.readUInt16BE(2) : data[1] & 127;
+            const at = long ? 4 : 2, mask = data.subarray(at, at + 4);
+            const text = Buffer.from(data.subarray(at + 4, at + 4 + size).map((b, i) => b ^ mask[i & 3])).toString();
+            setTimeout(send, 50, socket, 'got ' + JSON.parse(text).dir); setTimeout(send, 100, socket, 'end');
+          });
+        });
+        server.listen(process.env.PORT, '127.0.0.1');";
+    for dir in ["a".to_owned(), "\u{20ac}".repeat(300)] {
+        let spec = serde_json::json!({
+            "event": "message", "payload": { "type": "read", "dir": dir }, "plain": ["/", "/live"],
+        });
+        let answers = driven(SOCKET_DRIVER_JS, server, spec, 1);
+        assert_eq!(answers, [format!("hello\ngot {dir}\nend")]);
+    }
 }
 
 #[test]
@@ -937,6 +5804,27 @@ fn credential_env_sets_only_credential_named_variables() {
     );
 }
 
+#[test]
+fn required_env_reads_what_was_not_found_and_no_name_of_a_bundler() {
+    let names = |log: &str| -> Vec<String> {
+        required_env(log)
+            .into_iter()
+            .map(|setting| setting.name)
+            .collect()
+    };
+    assert_eq!(
+        names("Error: 'SHOP_CDN_USERS not found"),
+        ["SHOP_CDN_USERS"]
+    );
+    assert_eq!(
+        names("Error: [SECURITY] PASSJWT is not defined. Please set it in your environment."),
+        ["PASSJWT"]
+    );
+    assert!(names("ReferenceError: __APP_VERSION__ is not defined").is_empty());
+    assert!(names("ReferenceError: APP_VERSION is not defined").is_empty());
+    assert!(names("MODULE not found").is_empty());
+}
+
 /// The variables a startup failure demands, read from the app's own error; each with a value
 /// of the kind its name asks for. Source echoes, error codes, Node's own and the sandbox's
 /// variables are not taken.
@@ -1018,6 +5906,49 @@ fn startup_stack_config_fills_only_typed_variables_from_the_crashing_app_file() 
         .map(|item| item.name)
         .collect();
     assert_eq!(local_names, ["RAZORPAY_KEY", "RAZORPAY_SECRET"]);
+}
+
+/// A switch that turns the app's own login off is not switched on to make it start: read as a yes
+/// or no it gets `false`, and where any text could count as on it gets nothing.
+#[test]
+fn a_demanded_switch_never_opens_the_app() {
+    let of = |log: &str| {
+        required_env(log)
+            .into_iter()
+            .map(|item| (item.name, item.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        of("Error: PERGOLA_ALLOW_ANONYMOUS is not set (true or false)"),
+        [("PERGOLA_ALLOW_ANONYMOUS".to_owned(), "false".to_owned())]
+    );
+    assert!(of("Error: PERGOLA_DISABLE_AUTH is not set").is_empty());
+    assert_eq!(
+        of("Error: REQUIRE_LOGIN is not set"),
+        [("REQUIRE_LOGIN".to_owned(), "true".to_owned())]
+    );
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "config.js",
+        "module.exports = { open: getBooleanEnv('GATE_SKIP_LOGIN'), any: requireEnv('GATE_NO_AUTH'),\n\
+         secret: requireEnv('GATE_SECRET'), hook: requireEnv('NODE_OPTIONS') };\n",
+    );
+    let env = helper_env(
+        "Error: missing env var GATE_SECRET\n    at requireEnv (/app/config.js:1:9)\n",
+        dir.path(),
+    );
+    let pairs: Vec<(&str, &str)> = env
+        .iter()
+        .map(|item| (item.name.as_str(), item.value.as_str()))
+        .collect();
+    assert_eq!(
+        pairs,
+        [
+            ("GATE_SKIP_LOGIN", "false"),
+            ("GATE_SECRET", STRONG_FILLER_SECRET)
+        ]
+    );
 }
 
 /// A config module that validates its variables one by one through its own helpers: the error
@@ -1385,6 +6316,7 @@ http.createServer((req, res) => {
             route_gate: true,
         }),
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -1392,6 +6324,7 @@ http.createServer((req, res) => {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: Some(StoredWrite {
             method: Method::Post,
             path: "/profile".to_owned(),
@@ -1405,6 +6338,7 @@ http.createServer((req, res) => {
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
     let mut session = Session::start(dir.path()).expect("the stored fixture should start");
     let initial = session.exercise(&probe);
@@ -1519,6 +6453,7 @@ http.createServer((req, res) => {
             route_gate: true,
         }),
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -1526,12 +6461,14 @@ http.createServer((req, res) => {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
     let mut session = Session::start(dir.path()).expect("the authenticated fixture should start");
     let initial = session.exercise(&probe);
@@ -1915,6 +6852,20 @@ fn blind_command_output_requires_a_valid_url_encoded_id_result() {
 }
 
 #[test]
+fn a_call_that_comes_after_the_answer_is_waited_for() {
+    let reads = std::cell::Cell::new(0);
+    let third = || {
+        reads.set(reads.get() + 1);
+        (reads.get() == 3).then_some("uid=0")
+    };
+    assert_eq!(awaited(LATE_CALL, third), Some("uid=0"));
+    reads.set(0);
+    // In a long list the log is read once.
+    assert_eq!(awaited(Duration::ZERO, third), None);
+    assert_eq!(reads.get(), 1);
+}
+
+#[test]
 fn public_callback_evidence_requires_an_exact_token_path() {
     let body = br#"{"interactions":[
             {"protocol":"dns","path":null},
@@ -2270,6 +7221,7 @@ fn docker_image_installs_the_declared_bun_before_package_scripts() {
         false,
         Some(">=1.2 <2"),
         &[],
+        PackageStore::Off,
     );
     let bun = file
         .find("npm install --global 'bun@>=1.2 <2'")
@@ -2661,6 +7613,14 @@ fn the_package_manager_follows_the_lockfile() {
     write(root, "yarn.lock", "");
     // A yarn lockfile wins: the repo is a yarn project and npm cannot install it.
     assert!(package_manager(root) == PackageManager::Yarn);
+    assert!(image_package_manager(root) == PackageManager::Yarn);
+    // A project of Bun is installed by Bun in an image, unless it keeps a lock file for npm as well.
+    let bun = tempfile::tempdir().unwrap();
+    write(bun.path(), "bun.lock", "{}");
+    assert!(package_manager(bun.path()) == PackageManager::Npm);
+    assert!(image_package_manager(bun.path()) == PackageManager::Bun);
+    write(bun.path(), "package-lock.json", "{}");
+    assert!(image_package_manager(bun.path()) == PackageManager::Npm);
 }
 
 #[test]
@@ -2890,24 +7850,22 @@ fn only_a_real_test_script_gates_a_fix() {
                 serde_json::to_string(script).unwrap()
             ),
         );
-        project_test_command(root, PackageManager::Npm)
+        TestPackage::find(root, "index.js").map(|package| package.command())
     };
-    assert_eq!(with("jest --ci").as_deref(), Some("npm test --silent"));
-    assert_eq!(with("node --test"), Some("npm test --silent".to_owned()));
+    assert_eq!(with("jest --ci").as_deref(), Some("npm test"));
+    assert_eq!(with("node --test"), Some("npm test".to_owned()));
     assert_eq!(with("echo \"Error: no test specified\" && exit 1"), None);
-    assert_eq!(with("vitest --watch"), None);
+    // As it is, it would wait for changes and never end.
+    assert_eq!(with("vitest --watch").as_deref(), Some("npx vitest"));
     assert_eq!(with(""), None);
     write(
         root,
         "package.json",
         r#"{"scripts":{"start":"node index.js"}}"#,
     );
-    assert_eq!(project_test_command(root, PackageManager::Npm), None);
-    write(root, "package.json", r#"{"scripts":{"test":"mocha"}}"#);
-    assert_eq!(
-        project_test_command(root, PackageManager::Pnpm).as_deref(),
-        Some("pnpm test")
-    );
+    assert!(TestPackage::find(root, "index.js").is_none());
+    write(root, "pnpm-lock.yaml", "");
+    assert_eq!(with("mocha").as_deref(), Some("pnpm test"));
 }
 
 #[test]
@@ -2985,9 +7943,9 @@ fn the_nosql_lookup_seed_plants_a_record_the_sink_query_selects() {
     // The script carries the per-run sentinel, inserts for a filter that references it, copies a
     // scalar equality verbatim, and sets the injected operator field to a present value — while an
     // unrelated field is not forced, so an earlier guard query stays unmatched.
-    let script = nosql_lookup_seed_script("deadbeefdeadbeefdeadbeef");
+    let script = nosql_lookup_seed_script("deadbeefdeadbeefdeadbeef", "jss_lookup_seed");
     assert!(script.contains("var ABSENT='deadbeefdeadbeefdeadbeef'"));
-    assert!(script.contains("insertOne(doc)"));
+    assert!(script.contains("col.insertOne(doc)"));
     assert!(script.contains("jss_lookup_seed"));
     assert!(script.contains("doc[k]=ObjectId()"));
     assert!(script.contains("doc.id=doc[k].toString()"));
@@ -2995,6 +7953,123 @@ fn the_nosql_lookup_seed_plants_a_record_the_sink_query_selects() {
     assert!(script.contains("JSON.stringify(filter).indexOf(ABSENT)<0"));
     // System collections are never seeded.
     assert!(script.contains("system."));
+}
+
+/// The schema of an app makes `username` unique, and the query names an address only: the record of the
+/// control is the one that may be without a name, and the record of the proof needs one.
+#[test]
+fn a_record_of_the_proof_gets_what_a_unique_index_asks_for_in_docker() {
+    if !available() || docker(&["image", "inspect", DB_IMAGE]).is_err() {
+        eprintln!("skipped: no Docker daemon with {DB_IMAGE}");
+        return;
+    }
+    let name = format!("jss-test-seed-{}", std::process::id());
+    docker(&[
+        "run",
+        "-d",
+        "--rm",
+        "--network",
+        "none",
+        "--name",
+        &name,
+        DB_IMAGE,
+    ])
+    .unwrap();
+    let shell = |script: &str| {
+        let output = docker(&["exec", &name, "mongosh", "--quiet", "app", "--eval", script]);
+        output.map(|text| text.trim().to_owned())
+    };
+    let ready = (0..60).any(|_| {
+        std::thread::sleep(Duration::from_millis(500));
+        shell("db.runCommand({ping:1}).ok").is_ok_and(|said| said == "1")
+    });
+    let absent = "deadbeefdeadbeefdeadbeef";
+    let asked = format!(
+        "db.setProfilingLevel(2);db.users.findOne({{email:{{$eq:'{absent}'}},active:true}});"
+    );
+    let set_up = shell(
+        "db.users.createIndex({username:1},{unique:true});db.users.createIndex({'profile.phone':1},{unique:true});\
+         db.users.createIndex({googleId:1},{unique:true,sparse:true});",
+    );
+    let planted: Vec<_> = ["one@example.test", "two@example.test"]
+        .iter()
+        .map(|value| shell(&asked).and_then(|_| shell(&nosql_lookup_seed_script(absent, value))))
+        .collect();
+    let there = shell(
+        "db.users.find({active:true}).toArray().map(function(it){return [it.email,!!it.username,\
+         !!(it.profile&&it.profile.phone),'googleId' in it].join(' ')}).join('; ')",
+    );
+    let _ = docker(&["rm", "-f", &name]);
+    assert!(ready && set_up.is_ok(), "{set_up:?}");
+    let planted: Vec<_> = planted.into_iter().map(Result::unwrap).collect();
+    assert_eq!(
+        planted,
+        ["seen=1 planted=1", "seen=1 refused=11000 planted=1"]
+    );
+    assert_eq!(
+        there.unwrap(),
+        "one@example.test false false false; two@example.test true true false"
+    );
+}
+
+/// `engines` of the workspace holds for the apps in it, and one that names nothing gets the usual image.
+#[test]
+fn the_node_of_a_workspace_is_that_of_its_apps() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    write(root, "package.json", r#"{"engines":{"node":"24.15.0"}}"#);
+    write(root, "apps/api/package.json", r#"{"name":"api"}"#);
+    write(
+        root,
+        "apps/web/package.json",
+        r#"{"engines":{"node":">=20"}}"#,
+    );
+    assert_eq!(base_image(root), "node:24-slim");
+    // A manifest above that is no workspace says nothing of this package.
+    assert_eq!(base_image(&root.join("apps/api")), BASE_IMAGE);
+    write(root, "pnpm-workspace.yaml", "packages:\n  - apps/*\n");
+    assert_eq!(base_image(&root.join("apps/api")), "node:24-slim");
+    assert_eq!(base_image(&root.join("apps/web")), BASE_IMAGE);
+}
+
+/// npm and pnpm install nothing for a project that wants another version, and yarn 1 runs no script of it.
+#[test]
+fn a_project_that_wants_another_version_is_installed_and_starts_in_docker() {
+    let _serial = local_listeners();
+    if !available() || local_runtime_requested() {
+        eprintln!("another version: skipped (no Docker daemon)");
+        return;
+    }
+    for lock in ["package-lock.json", "yarn.lock"] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "server.js",
+            "require('kite');\nrequire('http').createServer((req, res) => res.end('ok')).listen(process.env.PORT || 3000);\n",
+        );
+        write(
+            root,
+            "kite/package.json",
+            r#"{"name":"kite","version":"1.0.0"}"#,
+        );
+        write(root, "kite/index.js", "");
+        write(
+            root,
+            "package.json",
+            r#"{"name":"one","version":"1.0.0","engines":{"node":"22.0.1","npm":">=99"},"scripts":{"start":"node server.js"},"dependencies":{"kite":"file:./kite"}}"#,
+        );
+        write(root, ".npmrc", "engine-strict=true\n");
+        let text = if lock == "yarn.lock" {
+            "# yarn lockfile v1\n\n\n\"kite@file:./kite\":\n  version \"1.0.0\"\n"
+        } else {
+            r#"{"name":"one","version":"1.0.0","lockfileVersion":3,"requires":true,"packages":{"":{"name":"one","version":"1.0.0","dependencies":{"kite":"file:./kite"},"engines":{"node":"22.0.1","npm":">=99"}},"kite":{"version":"1.0.0"},"node_modules/kite":{"resolved":"kite","link":true}}}"#
+        };
+        write(root, lock, text);
+        let session = Session::start(root);
+        assert!(session.is_ok(), "{lock}: {:?}", session.err());
+        session.unwrap().teardown();
+    }
 }
 
 #[test]
@@ -3022,8 +8097,12 @@ fn a_yarn_project_installs_with_corepack_and_runs_its_build() {
         false,
         None,
         &[],
+        PackageStore::Off,
     );
-    assert!(file.contains("RUN corepack enable"), "{file}");
+    assert!(
+        file.contains(&format!("; {COREPACK} && (yarn install")),
+        "{file}"
+    );
     assert!(file.contains("yarn run build"), "{file}");
     assert!(
         file.contains("curl ca-certificates git"),
@@ -3049,6 +8128,7 @@ fn a_yarn_project_installs_with_corepack_and_runs_its_build() {
         false,
         None,
         &[],
+        PackageStore::Off,
     );
     assert_eq!(file, another, "the canary must not change the image");
     // No build step emitted for a package without one.
@@ -3064,6 +8144,7 @@ fn a_yarn_project_installs_with_corepack_and_runs_its_build() {
         false,
         None,
         &[],
+        PackageStore::Off,
     );
     assert!(!no_build.contains("build"), "{no_build}");
     assert!(!build_command(PackageManager::Npm, "compile").contains("next build"));
@@ -3097,6 +8178,29 @@ fn a_compile_script_builds_a_missing_node_start_target() {
         ),
         None
     );
+}
+
+#[test]
+fn a_page_is_served_by_the_app_that_builds_its_front_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let manifest = |scripts: &str| format!(r#"{{"name":"a","scripts":{{{scripts}}}}}"#);
+    write(root, "web/package.json", &manifest(r#""start":"ng serve""#));
+    write(root, "web/src/a.component.ts", "export class A {}\n");
+    let file = std::path::Path::new("web/src/a.component.ts");
+    let of = |entry: &str| super::runtime::app_serving(root, file, Some(entry));
+    let (web, whole) = (std::path::Path::new("web"), std::path::Path::new(""));
+    write(
+        root,
+        "package.json",
+        &manifest(r#""start":"node app","lint":"eslint webroot""#),
+    );
+    assert_eq!(of("PAGE /#/a"), web);
+    let builds = r#""start":"node app","build:web":"cd web && npm run build""#;
+    write(root, "package.json", &manifest(builds));
+    assert_eq!(of("PAGE /#/a"), whole);
+    // A server in a folder of its own is another matter.
+    assert_eq!(of("GET /a"), web);
 }
 
 #[test]
@@ -3482,6 +8586,7 @@ fn a_provider_lifecycle_module_is_launched_through_the_lifecycle_host() {
         false,
         None,
         &[],
+        PackageStore::Off,
     );
     assert!(file.contains(NPM_WORKSPACE_FIXUP), "{file}");
     assert!(file.contains("/jss-lifecycle-host.mjs"), "{file}");
@@ -3498,6 +8603,7 @@ fn a_provider_lifecycle_module_is_launched_through_the_lifecycle_host() {
         false,
         None,
         &[],
+        PackageStore::Off,
     );
     assert!(!yarn.contains(NPM_WORKSPACE_FIXUP), "{yarn}");
 }
@@ -3550,6 +8656,7 @@ fn a_node_red_node_module_is_launched_through_the_node_red_host() {
         false,
         None,
         &[],
+        PackageStore::Off,
     );
     assert!(file.contains("/jss-node-red-host.mjs"), "{file}");
 }
@@ -4232,6 +9339,7 @@ fn dependencies_install_in_the_nearest_manifest_ancestor() {
         false,
         None,
         &[],
+        PackageStore::Off,
     );
     let install = file.find("pnpm install").unwrap();
     let run_workdir = file.find("WORKDIR /app/src/web\n").unwrap();
@@ -4272,6 +9380,7 @@ fn the_canary_is_staged_as_valid_json_without_entering_the_cached_image() {
         false,
         None,
         &[],
+        PackageStore::Off,
     );
     assert!(!file.contains("cafed00d"), "{file}");
     let staging = canary_staging_command(&canary);
@@ -4369,6 +9478,7 @@ fn the_toolchain_install_runs_before_the_dependency_install() {
         true,
         None,
         &[],
+        PackageStore::Off,
     );
     let toolchain = with.find(NATIVE_TOOLCHAIN_INSTALL).expect("toolchain step");
     let install = with.find("npm ci").expect("install step");
@@ -4387,6 +9497,7 @@ fn the_toolchain_install_runs_before_the_dependency_install() {
         false,
         None,
         &[],
+        PackageStore::Off,
     );
     assert!(!without.contains(NATIVE_TOOLCHAIN_INSTALL), "{without}");
 }
@@ -4572,6 +9683,35 @@ fn lsof_listings_yield_each_listening_port_once() {
     assert!(lsof_listening_ports("").is_empty());
 }
 
+#[test]
+fn the_kernels_table_yields_the_listening_ports_of_every_user() {
+    // A printing service of root, the application of this user, a request to it, and a service on
+    // another address: the probe does not look there.
+    let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid\n\
+                 \u{20}  0: 0100007F:0277 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0\n\
+                 \u{20}  1: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000\n\
+                 \u{20}  2: 0100007F:0BB8 0100007F:D431 01 00000000:00000000 00:00000000 00000000  1000\n\
+                 \u{20}  3: 0A0200C0:0BB9 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0\n\
+                 \u{20} sl  local_address                         remote_address                        st\n\
+                 \u{20}  0: 00000000000000000000000001000000:0277 00000000000000000000000000000000:0000 0A 0\n";
+    assert_eq!(proc_listening_ports(table), vec![631, 3000]);
+    assert!(proc_listening_ports("").is_empty());
+    // The ports of the table, whoever listens here.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("tcp");
+    std::fs::write(&file, table).unwrap();
+    assert_eq!(listening_ports(&[file.to_str().unwrap()]), vec![631, 3000]);
+
+    let _serial = local_listeners();
+    for address in ["127.0.0.1:0", "[::1]:0"] {
+        // Not every machine has IPv6.
+        if let Ok(service) = std::net::TcpListener::bind(address) {
+            let port = service.local_addr().unwrap().port();
+            assert!(local_listening_ports().contains(&port), "{address}");
+        }
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn only_the_launched_groups_own_ports_are_its_listening_ports() {
@@ -4697,10 +9837,11 @@ fn the_image_starts_the_app_from_its_own_directory() {
         false,
         None,
         &[],
+        PackageStore::Off,
     );
     let copy = file.find("COPY . /app\n").unwrap();
     let workdir = file.find("WORKDIR /app/svc\n").unwrap();
-    let install = file.find("RUN npm ci").unwrap();
+    let install = file.find("; npm ci").unwrap();
     assert!(copy < workdir && workdir < install, "{file}");
     assert!(!file.contains("ENV NODE_OPTIONS="), "{file}");
     assert!(file.ends_with("CMD [\"node\",\"index.js\"]\n"));
@@ -4730,6 +9871,7 @@ fn compose_environment_cannot_inject_dockerfile_instructions() {
             ("DATABASE_URL".to_owned(), "postgres://db/app".to_owned()),
             ("SAFE".to_owned(), "ok\nRUN touch /owned".to_owned()),
         ],
+        PackageStore::Off,
     );
     assert!(
         file.contains("ENV DATABASE_URL=\"postgres://db/app\"\n"),
@@ -4875,6 +10017,7 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         alt_paths: Vec::new(),
         auth: None,
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -4882,12 +10025,14 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
     let confined = Probe {
         method: Method::Get,
@@ -4920,6 +10065,7 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         alt_paths: Vec::new(),
         auth: None,
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -4927,12 +10073,14 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
     let command = Probe {
         method: Method::Get,
@@ -4965,6 +10113,7 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         alt_paths: Vec::new(),
         auth: None,
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -4972,12 +10121,14 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
     let visible_command = Probe {
         path: "/run".to_owned(),
@@ -5037,6 +10188,7 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         alt_paths: Vec::new(),
         auth: None,
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -5044,12 +10196,14 @@ fn end_to_end_verifies_traversal_and_clears_confinement() {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
     let vulnerable = session.exercise(&traversal);
     let safe = session.exercise(&confined);
@@ -5327,6 +10481,7 @@ fn end_to_end_verifies_a_login_gated_route_with_a_registered_session() {
         alt_paths: Vec::new(),
         auth: Some(boot(login)),
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -5334,18 +10489,21 @@ fn end_to_end_verifies_a_login_gated_route_with_a_registered_session() {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
 
     let mut session = Session::start(dir.path()).expect("the login fixture sandbox should start");
+    // Ahead of the others: a session that one finding got is there for all that come after it.
+    let no_login = session.exercise(&read("/secure/read", "/api/nope/login"));
     let gated = session.exercise(&read("/secure/read", "/api/login"));
     let refused = session.exercise(&read("/locked/read", "/api/login"));
-    let no_login = session.exercise(&read("/secure/read", "/api/nope/login"));
     let cookie_gated = session.exercise(&read("/cookie/read", "/api/signin"));
     let role_gated = session.exercise(&read("/admin/read", "/api/login"));
     let mut create_probe = read("/secure/create", "/api/login");
@@ -5432,6 +10590,102 @@ fn end_to_end_verifies_a_login_gated_route_with_a_registered_session() {
     }
 }
 
+/// An app that keeps its sessions in memory has none of them after it was started again, and this one
+/// answers an unknown session with a 500. The old one passed for good, and no fix could be tried.
+#[test]
+fn a_session_from_before_a_restart_is_not_taken_for_a_good_one() {
+    use super::super::Outcome;
+    use super::super::plan::{AuthBootstrap, Entry, Method, Probe};
+    use jss_core::VulnClass;
+
+    if !available() {
+        eprintln!("session from before a restart: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let refusal = "if (!sessions.has(token)) { res.statusCode = 401; res.end('Unauthorized');";
+    let blocked = "if (!sessions.has(token)) { res.statusCode = 500; res.end('Error: Blocked illegal activity');";
+    assert!(LOGIN_FIXTURE.contains(refusal));
+    let server = LOGIN_FIXTURE.replace(refusal, blocked);
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "package.json",
+        r#"{"name":"in-memory","version":"1.0.0","scripts":{"start":"node server.js"}}"#,
+    );
+    write(dir.path(), "server.js", &server);
+
+    let boot = |login: &str| AuthBootstrap {
+        cookie: "token".to_owned(),
+        register_paths: vec!["/api/users".to_owned()],
+        login_paths: vec![login.to_owned()],
+        default_credentials: false,
+        route_gate: true,
+    };
+    let read = |path: &str, login: &str| Probe {
+        method: Method::Get,
+        path: path.to_owned(),
+        entry: Entry::Query("name".to_owned()),
+        class: VulnClass::PathTraversal,
+        siblings: Vec::new(),
+        gate_paths: Vec::new(),
+        url_query_params: Vec::new(),
+        read_suffix: None,
+        read_filename_suffix: None,
+        envelope: None,
+        doc_envelope: None,
+        lists_dir: false,
+        removes: false,
+        removes_dir: false,
+        creates: false,
+        archive_upload: false,
+        appended_param: None,
+        path_fillers: Vec::new(),
+        body_requires: Vec::new(),
+        body_object: false,
+        body_query_override: None,
+        sql: None,
+        sql_value: None,
+        array_element: false,
+        appended_fields: Vec::new(),
+        removed_child_marker: None,
+        proto_pollution: None,
+        alt_paths: Vec::new(),
+        auth: Some(boot(login)),
+        multipart: None,
+        through: super::super::plan::Through::Nothing,
+        cmd_quote: None,
+        cmd_dir_segment: false,
+        nosql_lookup: false,
+        nosql_inserts_before_sink: false,
+        nosql_mutates: false,
+        decode_base64: None,
+        allow_tokens: Vec::new(),
+        loose_check: None,
+        stored_write: None,
+        query_dispatch: Vec::new(),
+        text_wrap: None,
+        mcp: None,
+        element_body: None,
+        token_forge: None,
+        page: None,
+    };
+    let probe = read("/secure/read", "/api/login");
+    let mut session = Session::start(dir.path()).expect("the login fixture sandbox should start");
+    let outcome = session.exercise(&probe);
+    let before = session.benign_status_and_value(&probe);
+    session.relaunch_raw(&[]).unwrap();
+    let after = session.benign_status_and_value(&probe);
+    // The attack has ended the app for good.
+    docker(&["stop", "-t", "1", &session.app]).unwrap();
+    session.started_again.set(MOST_STARTS);
+    let revived = session.benign_status_and_value(&probe);
+    session.teardown();
+    assert!(matches!(outcome, Outcome::Verified { .. }), "{outcome:?}");
+    // The harmless name is that of no file.
+    assert_eq!(before, Some((404, false)));
+    assert_eq!((after, revived), (before, before));
+}
+
 /// A published request-shape recipe is an executable strategy, not prompt text. The native plan
 /// deliberately uses the wrong HTTP method; the anonymous recipe changes only that method and must
 /// still reproduce the exact sink and file-content oracle before the verdict names the recipe.
@@ -5495,6 +10749,7 @@ http.createServer((req, res) => {
             expr: "req.query.name".to_owned(),
             line: 6,
             col: 13,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -5566,8 +10821,10 @@ http.createServer((req, res) => {
         },
         &ExploitOptions {
             recipes: Some(store),
+            library_recipes: None,
             allow_unpublished_recipes: true,
             stage: None,
+            scanned: Vec::new(),
         },
     )
     .expect("the deterministic exploit recipe should run");
@@ -5641,6 +10898,7 @@ http.createServer((req, res) => {
             expr: "req.query.name".to_owned(),
             line: 5,
             col: 13,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -5733,6 +10991,7 @@ http.createServer((req, res) => {
             expr: "req.query.name".to_owned(),
             line: 6,
             col: 7,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -5853,6 +11112,7 @@ socket.on('error', (e) => { console.error('database unreachable: ' + e.message);
         alt_paths: Vec::new(),
         auth: None,
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -5860,12 +11120,14 @@ socket.on('error', (e) => { console.error('database unreachable: ' + e.message);
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
     let outcome = session.exercise(&read);
     let sidecars: Vec<String> = session.sql.iter().map(|(c, _)| c.clone()).collect();
@@ -5929,6 +11191,7 @@ fn acquire_http_session_relaunches_rather_than_reuses_a_session_two_findings_sha
             expr: "req.query.name".to_owned(),
             line: 1,
             col: 1,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -6056,6 +11319,7 @@ fn exact_listing_replay_replants_a_consumed_fixture() {
         alt_paths: Vec::new(),
         auth: None,
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -6063,12 +11327,14 @@ fn exact_listing_replay_replants_a_consumed_fixture() {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
 
     let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
@@ -6150,6 +11416,7 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
             expr: "u.query".to_owned(),
             line: 11,
             col: 19,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: vec![
@@ -6191,6 +11458,7 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
         alt_paths: Vec::new(),
         auth: None,
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -6198,12 +11466,14 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
 
     let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
@@ -6291,6 +11561,7 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
         shows: None,
         at: None,
         path_value: None,
+        bare: None,
     };
     let crashed = fix::check(
         &mut fix::Target::Http {
@@ -6323,12 +11594,12 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
     );
     // A change that confines the read but also changes what the project's own test holds is not
     // a fix either: the suite passed before it and fails with it.
-    let mut tested = fix::ProofState::default();
+    let runs = TestRuns::new(Some(std::time::Duration::from_secs(150)));
+    let mut tested = fix::ProofState::new(&std::sync::Arc::new(runs));
     let mut target = fix::Target::Http {
         session: &mut session,
         probe: &probe,
     };
-    tested.measure_tests(&target);
     let regressing = Candidate {
         strategy: "test:breaks-the-suite".to_owned(),
         file: "server.js".to_owned(),
@@ -6354,6 +11625,413 @@ fn a_fix_is_proven_only_when_it_closes_the_exploit_and_keeps_the_route() {
     assert!(
         dropped.contains("HTTP 404 instead of HTTP 200"),
         "{dropped}"
+    );
+}
+
+#[test]
+fn a_run_of_the_projects_tests_leaves_no_container_after_its_limit() {
+    if !available() {
+        eprintln!("project tests over their limit: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "package.json", "{}");
+    let runs = TestRuns::new(Some(std::time::Duration::from_secs(90)));
+    let workspace = runs.workspace(dir.path()).unwrap();
+    let mut bench = Bench::in_image(&base_image(dir.path()), "none");
+    bench.set_up(&workspace, &runs, &[]).unwrap();
+    let command = TestCommand {
+        text: "sleep 600".to_owned(),
+        tests: true,
+    };
+    let job = Job {
+        commands: &[command],
+        ..Job::default()
+    };
+    // One that runs alone finds no other computer, whatever network the app has.
+    let mut elsewhere = Bench::in_image(&base_image(dir.path()), "bridge");
+    elsewhere.set_up(&workspace, &runs, &[]).unwrap();
+    let show = "node -p \"Object.keys(require('os').networkInterfaces()).length\"";
+    let show = TestCommand {
+        text: show.to_owned(),
+        tests: true,
+    };
+    let networks = |alone| {
+        let job = Job {
+            commands: std::slice::from_ref(&show),
+            alone,
+            ..Job::default()
+        };
+        elsewhere.run(&workspace, &runs, job).unwrap().output
+    };
+    assert_eq!([networks(false), networks(true)], ["2", "1"]);
+    // A place where the runner of the tests cannot be installed still gets the packages of the app.
+    let packages = tempfile::tempdir().unwrap();
+    write(
+        packages.path(),
+        "node_modules/left/index.js",
+        "console.log('is here')",
+    );
+    let mut place = Bench::Docker {
+        image: base_image(dir.path()),
+        network: "none".to_owned(),
+        packages: Some(packages.path().to_path_buf()),
+        built: Vec::new(),
+    };
+    assert!(
+        place
+            .set_up(&workspace, &runs, &["false".to_owned()])
+            .is_err()
+    );
+    place.set_up(&workspace, &runs, &[]).unwrap();
+    let load = TestCommand {
+        text: "node node_modules/left".to_owned(),
+        tests: true,
+    };
+    let loads = Job {
+        commands: &[load],
+        ..Job::default()
+    };
+    let run = place.run(&workspace, &runs, loads).unwrap();
+    assert_eq!(run.output, "is here");
+    let hasty = TestRuns::new(Some(std::time::Duration::from_secs(5)));
+    let run = bench.run(&workspace, &hasty, job).unwrap();
+    assert_eq!(run.status, None);
+    // Without the tool the container itself would end after 35 seconds.
+    let running = docker(&["ps", "--no-trunc", "--format", "{{.Command}}"]).unwrap();
+    assert!(!running.contains("timeout -s KILL 35 "), "{running}");
+}
+
+/// From the scan to the proof: what each finding in `files` has come to, by its class, and its proof
+/// or why there is none.
+fn attacked(files: &[(&str, &str)]) -> Vec<(String, String)> {
+    use super::super::fix::FixOptions;
+    use super::super::{ExploitOptions, Missing, Outcome};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text) in files {
+        write(dir.path(), file, text);
+    }
+    let options = jss_core::DiscoverOptions::default();
+    let discovery = jss_core::discover(dir.path(), &options).unwrap();
+    let mut reports = jss_frontend::ParsePool::new(None)
+        .unwrap()
+        .scan(&discovery.files, jss_core::ClassSet::ALL);
+    jss_frontend::attach_entries(&discovery.root, &mut reports);
+    let mut findings: Vec<_> = reports.into_iter().flat_map(|r| r.findings).collect();
+    jss_frontend::finalize(&mut findings);
+    let no_fix = FixOptions {
+        enabled: false,
+        ..FixOptions::default()
+    };
+    let verdicts = super::super::run_configured(
+        dir.path(),
+        &findings,
+        Missing::Fail,
+        &no_fix,
+        &ExploitOptions {
+            scanned: findings.clone(),
+            ..ExploitOptions::default()
+        },
+    )
+    .expect("the app should be attacked");
+    let results = verdicts.into_iter().map(|verdict| {
+        let mut of = findings.iter();
+        let finding = of.find(|f| f.fingerprint == verdict.fingerprint).unwrap();
+        let entry = finding.entry.clone().unwrap_or_default();
+        let result = match verdict.outcome {
+            Outcome::Verified { poc, .. } => poc.command,
+            other => format!("not proven: {other:?}"),
+        };
+        (format!("{} {entry}", finding.class.name()), result)
+    });
+    let mut results: Vec<_> = results.collect();
+    results.sort();
+    results
+}
+
+/// The whole request as the options of a page, a parser of an uploaded document and code in a string:
+/// each is proven by what only the attack gives, the app's own error page or none in the way.
+#[test]
+fn request_data_as_options_and_code_in_a_string_are_proven() {
+    if !available() {
+        eprintln!("options end-to-end: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let server = r#"const express = require('express'), multer = require('multer'), vm = require('vm');
+const { eval: safeEval } = require('notevil');
+const { parse } = require('./xml');
+const app = express();
+app.set('view engine', 'hbs');
+app.use(express.json());
+const upload = multer({ storage: multer.memoryStorage() });
+app.get('/', (req, res) => { res.send('ok'); });
+app.post('/page', (req, res, next) => {
+  void (async () => {
+    const vars = { title: 'x' };
+    res.render('page', { ...req.body, ...vars }, (error, html) => {
+      if (error) next(new Error(error.message)); else res.send(html.slice(0, 100));
+    });
+  })();
+});
+app.post('/feed', upload.single('feed'), async ({ file }, res, next) => {
+  if (!file.originalname.endsWith('.xml')) return res.sendStatus(415);
+  try { res.status(410); next(new Error('not taken: ' + await parse(file.buffer.toString()))); }
+  catch (error) { next(error); }
+});
+app.post('/order', ({ body }, res) => {
+  const box = { safeEval, lines: body.lines || '' };
+  vm.createContext(box);
+  vm.runInContext('safeEval(lines)', box, { timeout: 2000 });
+  res.json({ ok: true });
+});
+app.listen(process.env.PORT || 3000, '0.0.0.0');
+"#;
+    let xml = r#"const vm = require('vm');
+let loading;
+async function load() {
+  loading ??= (async () => {
+    const lib = await import('libxml2-wasm');
+    (await import('libxml2-wasm/lib/nodejs.mjs')).xmlRegisterFsInputProviders();
+    return lib;
+  })();
+  return loading;
+}
+exports.parse = async function parse(data) {
+  const lib = await load();
+  const option = lib.ParseOption.XML_PARSE_NOENT | lib.ParseOption.XML_PARSE_DTDLOAD;
+  const box = vm.createContext({ lib, data, option });
+  return vm.runInContext('lib.XmlDocument.fromString(data, { option })', box).toString();
+};
+"#;
+    let results = attacked(&[
+        (
+            "package.json",
+            r#"{"name":"options-fixture","version":"1.0.0","scripts":{"start":"node server.js"},
+            "dependencies":{"express":"4.22.1","hbs":"4.2.0","libxml2-wasm":"0.7.1","multer":"1.4.5-lts.1","notevil":"1.3.3"}}"#,
+        ),
+        ("views/page.hbs", "<h1>{{title}}</h1>\n"),
+        ("xml.js", xml),
+        ("server.js", server),
+    ]);
+    let names: Vec<&str> = results.iter().map(|(name, _)| name.as_str()).collect();
+    let expected = [
+        "code-injection POST /order",
+        "path-traversal POST /page",
+        "xxe POST /feed",
+    ];
+    assert_eq!(names, expected, "{results:?}");
+    for ((name, proof), sign) in results.iter().zip([
+        "getOwnPropertyDescriptor",
+        "\"layout\":\"../",
+        "<!ENTITY jss SYSTEM",
+    ]) {
+        assert!(proof.contains(sign), "{name}: {proof}");
+    }
+}
+
+/// EJS writes an option into the code of the page.
+#[test]
+fn the_locals_of_an_ejs_page_run_code() {
+    if !available() {
+        eprintln!("EJS options end-to-end: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let results = attacked(&[
+        (
+            "package.json",
+            r#"{"name":"ejs-fixture","version":"1.0.0","scripts":{"start":"node server.js"},
+            "dependencies":{"express":"4.22.1","ejs":"3.1.10"}}"#,
+        ),
+        ("views/page.ejs", "<h1><%= locals.title %></h1>\n"),
+        (
+            "server.js",
+            "const express = require('express'), app = express();\n\
+             app.set('view engine', 'ejs');\n\
+             app.get('/page', (req, res) => { res.render('page', req.query); });\n\
+             app.listen(process.env.PORT || 3000, '0.0.0.0');\n",
+        ),
+    ]);
+    let [(name, proof)] = &results[..] else {
+        panic!("one finding, got {results:?}");
+    };
+    assert_eq!(name, "template-injection GET /page");
+    assert!(proof.contains("escapeFunction"), "{proof}");
+}
+
+/// From the scan to the delivery, without a model: the fix of the only finding in `files`, of which
+/// the last one has it. The app starts as its package says.
+fn delivered(files: &[(&str, &str)]) -> super::super::fix::FixOutcome {
+    use super::super::fix::{self, FixOptions};
+    use super::super::plan::{self, Plan};
+
+    let dir = tempfile::tempdir().unwrap();
+    for (file, text) in files {
+        write(dir.path(), file, text);
+    }
+    let options = jss_core::DiscoverOptions::default();
+    let discovery = jss_core::discover(dir.path(), &options).unwrap();
+    let mut reports = jss_frontend::ParsePool::new(None)
+        .unwrap()
+        .scan(&discovery.files, jss_core::ClassSet::ALL);
+    jss_frontend::attach_entries(&discovery.root, &mut reports);
+    let findings: Vec<_> = reports.iter().flat_map(|report| &report.findings).collect();
+    let [finding] = findings[..] else {
+        panic!("the scan should report one finding alone, got {findings:?}");
+    };
+    let source = files.last().map(|(_, text)| *text);
+    let Ok(Plan::Http(probe)) = plan::plan_with_source(finding, source) else {
+        panic!("the route should have a request plan");
+    };
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    let outcome = session.exercise(&probe);
+    let store = tempfile::tempdir().unwrap();
+    let options = FixOptions {
+        llm: false,
+        recipes: Some(store.path().to_path_buf()),
+        ..FixOptions::default()
+    };
+    let target = fix::Target::Http {
+        session: &mut session,
+        probe: &probe,
+    };
+    let fix = fix::prove(target, finding, dir.path(), &outcome, &options);
+    session.teardown();
+    fix
+}
+
+/// An ordinary Express app gets the compiled strategy's change, and a test for its own suite that
+/// fails without that change.
+#[test]
+fn a_fix_is_delivered_with_a_test_for_the_projects_own_suite() {
+    use super::super::fix::FixOutcome;
+    use super::super::regression_test::RegressionTest;
+
+    if !available() {
+        eprintln!("fix with a regression test: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let source = "const express = require('express');\n\
+         const { exec } = require('child_process');\n\
+         const app = express();\n\
+         app.get('/stats', (req, res) => {\n  \
+           exec(`wc ${req.query.file}`, (err, stdout) => res.json({ stats: stdout }));\n\
+         });\n\
+         module.exports = app;\n";
+    let test = "const test = require('node:test');\n\
+         const assert = require('node:assert');\n\
+         const { once } = require('node:events');\n\
+         const app = require('./app');\n\n\
+         test('counts the lines of a log', async () => {\n  \
+           const server = app.listen(0);\n  \
+           await once(server, 'listening');\n  \
+           const { port } = server.address();\n  \
+           const response = await fetch(`http://127.0.0.1:${port}/stats?file=access.log`);\n  \
+           server.close();\n  \
+           assert.match((await response.json()).stats, /^ *2 /);\n\
+         });\n";
+    let fix = delivered(&[
+        (
+            "package.json",
+            r#"{"name":"tested-fixture","version":"1.0.0","scripts":{"start":"node server.js","test":"node --test"},"dependencies":{"express":"4.21.2"}}"#,
+        ),
+        (
+            "server.js",
+            "require('./app').listen(process.env.PORT || 3000);\n",
+        ),
+        ("app.test.js", test),
+        ("access.log", "GET /\nGET /stats\n"),
+        ("app.js", source),
+    ]);
+    let FixOutcome::Proven {
+        diff,
+        regression_test,
+        test_suite,
+        ..
+    } = &fix
+    else {
+        panic!("the compiled strategy should be proven, got {fix:?}");
+    };
+    assert!(
+        diff.contains(
+            "+  execFile('wc', [String(req.query.file).replace(/^-+(?![\\d.]+[bckwMGT]?$)/, '')], "
+        ),
+        "{diff}"
+    );
+    let RegressionTest::Proven {
+        path,
+        command,
+        cases,
+        ..
+    } = regression_test
+    else {
+        panic!("the new test should be proven, got {regression_test:?}");
+    };
+    assert_eq!(path, "stats-command-injection.test.js");
+    assert_eq!(command, "npm test -- stats-command-injection.test.js");
+    let attacks = (cases.iter()).filter(|case| case.before == TestState::Failed);
+    assert_eq!((attacks.count(), cases.len()), (7, 8));
+    let passed = |counts: Option<TestCounts>| counts.map(|counts| counts.passed);
+    assert_eq!(test_suite.outcome, SuiteOutcome::Passed);
+    assert_eq!(passed(test_suite.before), Some(1));
+    assert_eq!(passed(test_suite.after), Some(9));
+}
+
+/// An app without tests that listens as soon as it is loaded, and that starts only with a key: its
+/// first test gives it one.
+#[test]
+fn a_fix_for_a_project_without_tests_is_delivered_with_its_first_one() {
+    use super::super::fix::FixOutcome;
+    use super::super::regression_test::RegressionTest;
+
+    if !available() {
+        eprintln!("a first regression test: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let source = "const express = require('express');\n\
+         const fs = require('fs');\n\
+         const path = require('path');\n\n\
+         if (!process.env.SESSION_SECRET) throw new Error('SESSION_SECRET is required');\n\
+         const app = express();\n\n\
+         app.get('/reports', (req, res) => {\n  \
+           const file = path.join(__dirname, 'reports', req.query.name);\n  \
+           fs.readFile(file, 'utf8', (err, text) => res.send(err ? 'No such report' : text));\n\
+         });\n\n\
+         app.listen(process.env.PORT || 3000);\n";
+    let fix = delivered(&[
+        (
+            "package.json",
+            r#"{"name":"untested-fixture","version":"1.0.0","scripts":{"start":"node server.js"},"dependencies":{"express":"4.21.2"}}"#,
+        ),
+        ("reports/may.txt", "Three orders in May\n"),
+        ("server.js", source),
+    ]);
+    let FixOutcome::Proven {
+        regression_test,
+        test_suite,
+        ..
+    } = &fix
+    else {
+        panic!("the compiled strategy should be proven, got {fix:?}");
+    };
+    assert_eq!(test_suite.outcome, SuiteOutcome::NotFound);
+    let RegressionTest::Proven {
+        path,
+        content,
+        framework,
+        command,
+        ..
+    } = regression_test
+    else {
+        panic!("the first test should be proven, got {regression_test:?}");
+    };
+    assert_eq!(path, "test/reports-path-traversal.test.js");
+    assert_eq!(framework, "node-test");
+    assert_eq!(command, &format!("node --test {path}"));
+    assert!(content.contains("PORT: String(port),"), "{content}");
+    assert!(
+        content.contains("SESSION_SECRET: '0123456789abcdef'.repeat("),
+        "{content}"
     );
 }
 
@@ -6406,14 +12084,18 @@ fn a_reflected_xss_in_a_posted_field_is_submitted_by_the_browser() {
         method: Method::Post,
         path: "/comment".to_owned(),
         entry: Entry::Body(Some("text".to_owned())),
+        others: Vec::new(),
         auth: None,
+        in_browser: None,
     };
     let outcome = session.exercise_reflected_xss(&posted);
     let escaped = ReflectedXss {
         method: Method::Get,
         path: "/escaped".to_owned(),
         entry: Entry::Query("name".to_owned()),
+        others: Vec::new(),
         auth: None,
+        in_browser: None,
     };
     let started = std::time::Instant::now();
     let refused = session.exercise_reflected_xss(&escaped);
@@ -6437,6 +12119,237 @@ fn a_reflected_xss_in_a_posted_field_is_submitted_by_the_browser() {
         refused_in < std::time::Duration::from_secs(30),
         "{refused_in:?}"
     );
+}
+
+/// Angular without a build: the server hands out the TypeScript of the page as JavaScript.
+const ANGULAR_APP: [(&str, &str); 7] = [
+    (
+        "package.json",
+        r##"{
+  "name": "notes",
+  "version": "1.0.0",
+  "scripts": { "start": "node server.js" },
+  "dependencies": {
+    "@angular/common": "22.2.3",
+    "@angular/compiler": "22.2.3",
+    "@angular/core": "22.2.3",
+    "@angular/platform-browser": "22.2.3",
+    "@angular/router": "22.2.3",
+    "rxjs": "7.8.2",
+    "tslib": "2.8.1",
+    "typescript": "6.0.3"
+  }
+}
+"##,
+    ),
+    (
+        "server.js",
+        r##"// Serves the page, the packages as they are, and the TypeScript of the page as JavaScript: no build.
+const http = require('http');
+const fs = require('fs');
+const ts = require('typescript');
+// Every entry of a package, by the name that the code imports it with.
+const imports = {};
+for (const name of ['@angular/common', '@angular/compiler', '@angular/core', '@angular/platform-browser', '@angular/router', 'rxjs', 'tslib']) {
+  for (const [entry, to] of Object.entries(JSON.parse(fs.readFileSync(`node_modules/${name}/package.json`)).exports)) {
+    const file = to.module?.default ?? to.es2015 ?? to.default;
+    if (typeof file === 'string' && !entry.includes('*')) imports[name + entry.slice(1)] = `/node_modules/${name}/${file.slice(2)}`;
+  }
+}
+const page = fs.readFileSync('index.html', 'utf8').replace('IMPORTS', () => JSON.stringify({ imports }));
+const options = { target: 'ES2022', module: 'ESNext', experimentalDecorators: true, useDefineForClassFields: false };
+http.createServer((req, res) => {
+  const name = req.url.split('?')[0];
+  const script = (text) => res.writeHead(200, { 'Content-Type': 'text/javascript' }).end(text);
+  const file = '.' + name;
+  if (/^\/node_modules\/(@angular|rxjs|tslib)\/[\w./-]+$/.test(name) && !name.includes('..')) {
+    return script(fs.readFileSync(fs.existsSync(file + '.js') ? file + '.js' : file));
+  }
+  if (/^\/src\/[\w.-]+$/.test(name) && fs.existsSync(file + '.ts')) {
+    return script(ts.transpileModule(fs.readFileSync(file + '.ts', 'utf8'), { compilerOptions: options }).outputText);
+  }
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' }).end(page);
+}).listen(process.env.PORT || 3000);
+"##,
+    ),
+    (
+        "index.html",
+        r##"<!doctype html>
+<base href="/">
+<script type="importmap">IMPORTS</script>
+<app-root></app-root>
+<script type="module" src="/src/main"></script>
+"##,
+    ),
+    (
+        "src/main.ts",
+        r##"import '@angular/compiler';
+import { Component } from '@angular/core';
+import { bootstrapApplication } from '@angular/platform-browser';
+import { provideRouter, RouterOutlet, withHashLocation, type Routes } from '@angular/router';
+import { SearchComponent } from './search.component';
+import { NoteComponent } from './note.component';
+
+const routes: Routes = [
+  { path: 'search', component: SearchComponent },
+  { path: 'notes/:id', component: NoteComponent },
+];
+
+@Component({ selector: 'app-root', imports: [RouterOutlet], template: '<router-outlet></router-outlet>' })
+export class AppComponent {}
+
+bootstrapApplication(AppComponent, { providers: [provideRouter(routes, withHashLocation())] });
+"##,
+    ),
+    (
+        "src/search.component.ts",
+        r##"import { Component, inject } from '@angular/core';
+import { DomSanitizer, type SafeHtml } from '@angular/platform-browser';
+import { ActivatedRoute } from '@angular/router';
+
+@Component({
+  selector: 'app-search',
+  template: `<h1>Results</h1><p [innerHTML]="shown"></p>`,
+})
+export class SearchComponent {
+  private readonly route = inject(ActivatedRoute);
+  private readonly sanitizer = inject(DomSanitizer);
+  shown?: SafeHtml;
+
+  ngOnInit() {
+    const words = this.route.snapshot.queryParams['q'];
+    if (words) this.shown = this.sanitizer.bypassSecurityTrustHtml(words);
+  }
+}
+"##,
+    ),
+    (
+        "src/safe-html.pipe.ts",
+        r##"import { inject, Pipe } from '@angular/core';
+import { DomSanitizer } from '@angular/platform-browser';
+
+@Pipe({ name: 'safeHtml' })
+export class SafeHtmlPipe {
+  private readonly sanitizer = inject(DomSanitizer);
+  transform(value: string) {
+    return this.sanitizer.bypassSecurityTrustHtml(value);
+  }
+}
+"##,
+    ),
+    (
+        "src/note.component.ts",
+        r##"import { Component, inject } from '@angular/core';
+import { ActivatedRoute } from '@angular/router';
+import { SafeHtmlPipe } from './safe-html.pipe';
+
+@Component({
+  selector: 'app-note',
+  imports: [SafeHtmlPipe],
+  template: `<h1>Note</h1><p [innerHTML]="title | safeHtml"></p><i [innerHTML]="plain"></i>`,
+})
+export class NoteComponent {
+  private readonly route = inject(ActivatedRoute);
+  title = '';
+  plain = '';
+
+  ngOnInit() {
+    this.route.queryParams.subscribe((given) => {
+      this.title = given['title'] ?? '';
+      this.plain = given['plain'] ?? '';
+    });
+  }
+}
+"##,
+    ),
+];
+
+/// The value stays behind the `#`: only the page's own code writes it, there or in a pipe. The page that
+/// leaves the cleaning to Angular shows the same payload and runs nothing.
+#[test]
+fn an_address_of_the_browsers_router_is_attacked_in_the_running_app() {
+    use super::super::fix::{self, FixOptions, FixOutcome};
+    use super::super::plan::{Entry, Plan, plan_with_source};
+
+    let _serial = local_listeners();
+    if !available() || local_runtime_requested() {
+        eprintln!("page of the browser's router: skipped (no Docker daemon reachable)");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in ANGULAR_APP {
+        write(dir.path(), name, text);
+    }
+    let found = jss_core::discover(dir.path(), &jss_core::DiscoverOptions::default()).unwrap();
+    let pool = jss_frontend::ParsePool::new(None).unwrap();
+    let mut reports = pool.scan(&found.files, jss_core::ClassSet::ALL);
+    jss_frontend::attach_entries(&found.root, &mut reports);
+    let findings = reports.into_iter().flat_map(|report| report.findings);
+    let mut findings: Vec<_> = findings
+        .filter(|finding| finding.class == jss_core::VulnClass::Xss)
+        .collect();
+    jss_frontend::finalize(&mut findings);
+    let pages: Vec<_> = findings.iter().map(|it| it.entry.as_deref()).collect();
+    assert_eq!(pages, [Some("PAGE /#/notes/{id}"), Some("PAGE /#/search")]);
+
+    let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
+    let mut outcomes = Vec::new();
+    for finding in &findings {
+        let Ok(Plan::ReflectedXss(probe)) = plan_with_source(finding, None) else {
+            session.teardown();
+            panic!("a page of the running app should be planned");
+        };
+        let activated = session.activate_sink(finding);
+        let outcome = session.exercise_reflected_xss(&probe);
+        let fixed = matches!(outcome, Outcome::Verified { .. }).then(|| {
+            let options = FixOptions {
+                llm: false,
+                recipes: None,
+                ..FixOptions::default()
+            };
+            let target = fix::Target::ReflectedXss {
+                session: &mut session,
+                probe: &probe,
+            };
+            fix::prove(target, finding, dir.path(), &outcome, &options)
+        });
+        outcomes.push((activated, outcome, fixed));
+        if probe.path.contains("notes") {
+            let mut cleaned = probe.clone();
+            cleaned.entry = Entry::Query("plain".to_owned());
+            let refused = session.exercise_reflected_xss(&cleaned);
+            assert_eq!(
+                session.reflected_benign(&cleaned, "harmless"),
+                Some((200, true))
+            );
+            assert!(
+                matches!(refused, Outcome::NotReproduced { .. }),
+                "{refused:?}"
+            );
+        }
+    }
+    session.teardown();
+    for (activated, outcome, fixed) in outcomes {
+        assert_eq!(activated, Ok(()));
+        let Outcome::Verified { poc, .. } = &outcome else {
+            panic!("the page should run the payload, got {outcome:?}");
+        };
+        assert!(
+            poc.command.contains("http://TARGET_HOST/#/"),
+            "{}",
+            poc.command
+        );
+        assert!(
+            poc.evidence.contains("executed the planned sink"),
+            "{}",
+            poc.evidence
+        );
+        // Angular cleans the value once nobody trusts it, and shows a harmless one as before.
+        assert!(
+            matches!(&fixed, Some(FixOutcome::Proven { strategy, .. }) if strategy == "rule:xss"),
+            "{fixed:?}"
+        );
+    }
 }
 
 const SOCKET_IO_FIXTURE: &str = r#"const http = require('http');
@@ -6511,6 +12424,7 @@ fn a_socket_io_event_is_exploited_by_direct_member_access_and_through_a_built_lo
         alt_paths: Vec::new(),
         auth: None,
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -6518,12 +12432,14 @@ fn a_socket_io_event_is_exploited_by_direct_member_access_and_through_a_built_lo
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
 
     let mut session = Session::start(dir.path()).expect("the socket.io fixture should start");
@@ -6624,6 +12540,7 @@ fn a_socket_io_fix_is_proven_only_when_the_event_keeps_acking() {
             expr: "data".to_owned(),
             line: 15,
             col: 21,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -6661,6 +12578,7 @@ fn a_socket_io_fix_is_proven_only_when_the_event_keeps_acking() {
         alt_paths: Vec::new(),
         auth: None,
         multipart: None,
+        through: super::super::plan::Through::Nothing,
         cmd_quote: None,
         cmd_dir_segment: false,
         nosql_lookup: false,
@@ -6668,12 +12586,14 @@ fn a_socket_io_fix_is_proven_only_when_the_event_keeps_acking() {
         nosql_mutates: false,
         decode_base64: None,
         allow_tokens: Vec::new(),
+        loose_check: None,
         stored_write: None,
         query_dispatch: Vec::new(),
         text_wrap: None,
         mcp: None,
         element_body: None,
         token_forge: None,
+        page: None,
     };
     let mut session = Session::start(dir.path()).expect("the socket.io fixture should start");
     let outcome = session.exercise(&probe);
@@ -6733,6 +12653,7 @@ fn a_socket_io_fix_is_proven_only_when_the_event_keeps_acking() {
         shows: None,
         at: None,
         path_value: None,
+        bare: None,
     };
     let gone = Candidate {
         strategy: "test:event-gone".to_owned(),
@@ -7125,7 +13046,7 @@ fn mcp_probe(
     );
     probe.mcp = Some(McpHints {
         endpoints: vec![endpoint.to_owned()],
-        fields: Vec::new(),
+        ..McpHints::default()
     });
     probe
 }
@@ -7139,6 +13060,36 @@ fn mcp_fixture_dir(server: &str) -> tempfile::TempDir {
     );
     write(dir.path(), "server.js", server);
     dir
+}
+
+#[test]
+fn a_tool_is_tried_on_marker_files_that_none_before_it_has_changed() {
+    let _serial = local_listeners();
+    if !command_available("node") {
+        eprintln!("marker files of MCP tools: skipped (needs node)");
+        return;
+    }
+    // The first tool writes to the note that the last one shows.
+    let first = "  mark_note: {\n\
+        schema: { type: 'object', properties: { name: { type: 'string' } }, required: ['name'] },\n\
+        call: async (a) => { fs.writeFileSync(path.join(NOTES, a.name + '.md'), 'read'); return 'ok'; },\n\
+        },\n  safe_read: {";
+    let server = MCP_FIXTURE.replace("  safe_read: {", first).replace(
+        "path.join(NOTES, a.name), 'utf8'",
+        "path.join(NOTES, a.name + '.md'), 'utf8'",
+    );
+    let dir = mcp_fixture_dir(&server);
+    let mut session = Session::start_local(dir.path(), std::path::Path::new(""), None, &[], None)
+        .expect("the MCP fixture should start locally");
+    let unnamed = mcp_probe("", None, jss_core::VulnClass::PathTraversal, "/mcp");
+    let outcome = session.exercise(&unnamed);
+    let token = session.canary.token.clone();
+    session.teardown();
+    let Outcome::Verified { poc, .. } = &outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(poc.target, "read_note");
+    assert!(poc.response.contains(&token), "{poc:?}");
 }
 
 #[test]
@@ -7206,7 +13157,7 @@ fn an_mcp_tool_is_exploited_over_each_transport_and_its_arguments_come_from_the_
         resolved
             .siblings
             .iter()
-            .any(|(name, value)| name == "limit" && value == "1"),
+            .any(|(name, value)| name == "limit" && value == "\u{2}1"),
         "{:?}",
         resolved.siblings
     );
@@ -7320,6 +13271,7 @@ fn an_mcp_fix_is_proven_only_when_the_tool_keeps_answering() {
             expr: "a".to_owned(),
             line: 33,
             col: 20,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -7408,6 +13360,7 @@ fn an_mcp_fix_is_proven_only_when_the_tool_keeps_answering() {
         shows: None,
         at: None,
         path_value: None,
+        bare: None,
     };
     let gone = Candidate {
         strategy: "test:tool-gone".to_owned(),
@@ -7677,6 +13630,42 @@ fn mcp_stdio_fixture_dir(server: &str) -> tempfile::TempDir {
     dir
 }
 
+/// The schema calls the argument optional, and the code wants it: the tool says so.
+#[test]
+fn a_tool_that_asks_for_another_argument_gets_it_and_is_proven() {
+    let _serial = local_listeners();
+    use jss_core::VulnClass;
+
+    if !command_available("node") {
+        eprintln!("an argument that a tool asks for: skipped (needs node)");
+        return;
+    }
+    let server = MCP_STDIO_FIXTURE
+        .replace("required: ['name', 'limit']", "required: ['name']")
+        .replace(
+            "call: async (a) => fs.readFileSync(path.join(NOTES, a.name), 'utf8'),",
+            "call: async (a) => { if (!a.limit) throw new Error('Say how much is needed (limit)'); return fs.readFileSync(path.join(NOTES, a.name), 'utf8'); },",
+        );
+    let dir = mcp_stdio_fixture_dir(&server);
+    let candidates = super::super::stdio::candidates(dir.path(), None);
+    let launch = super::super::stdio::bridge_command(&candidates);
+    let mut session = Session::start_local(
+        dir.path(),
+        std::path::Path::new(""),
+        None,
+        &[],
+        Some(&launch),
+    )
+    .expect("the bridge should start locally");
+    let read = mcp_probe("read_note", Some("name"), VulnClass::PathTraversal, "/mcp");
+    let outcome = session.exercise(&read);
+    session.teardown();
+    let Outcome::Verified { poc, .. } = &outcome else {
+        panic!("the read should verify once the tool has its limit, got {outcome:?}");
+    };
+    assert!(poc.command.contains("limit"), "{}", poc.command);
+}
+
 #[test]
 fn a_stdio_mcp_server_is_exploited_through_the_bridge_and_reproduced_by_starting_it() {
     let _serial = local_listeners();
@@ -7796,6 +13785,7 @@ fn a_server_that_only_speaks_stdio_is_found_behind_the_bridge_and_its_fix_is_pro
     use super::super::fix::{FixOptions, FixOutcome};
     use super::super::plan::{Plan, plan_with_source};
     use super::super::recipes::{Book, Learned};
+    use super::super::regression_test::RegressionTest;
     use jss_core::{Auth, Finding, Severity, SinkLoc, SourceLoc, VulnClass};
 
     if !available() {
@@ -7816,6 +13806,12 @@ fn a_server_that_only_speaks_stdio_is_found_behind_the_bridge_and_its_fix_is_pro
         r#"{"name":"mcp-notes","version":"1.0.0","bin":{"mcp-notes":"./server.js"}}"#,
     );
     write(dir.path(), "packages/notes/server.js", MCP_STDIO_FIXTURE);
+    // The server writes the same file again.
+    write(
+        dir.path(),
+        "packages/notes/notes/welcome.txt",
+        "welcome note",
+    );
     let finding = Finding {
         file: "packages/notes/server.js".to_owned(),
         sink: SinkLoc {
@@ -7837,6 +13833,7 @@ fn a_server_that_only_speaks_stdio_is_found_behind_the_bridge_and_its_fix_is_pro
             expr: "a".to_owned(),
             line: 24,
             col: 20,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -7874,7 +13871,7 @@ fn a_server_that_only_speaks_stdio_is_found_behind_the_bridge_and_its_fix_is_pro
     };
     let mut http = super::super::HttpSessions::default();
     let (outcome, proof) =
-        super::super::verify_mcp(&mut http, dir.path(), &finding, &probe, &options);
+        super::super::verify_mcp(&mut http, dir.path(), &finding, &probe, &options, &|_| true);
     for (_, session) in &mut http.slots {
         if let Ok(session) = session {
             session.teardown();
@@ -7892,10 +13889,32 @@ fn a_server_that_only_speaks_stdio_is_found_behind_the_bridge_and_its_fix_is_pro
     );
     // The fix is proven against the same server: the container restarts, and with it the bridge
     // and the stdio server it starts, now running the changed file.
-    let Some(FixOutcome::Proven { strategy, .. }) = &proof else {
+    let Some(FixOutcome::Proven {
+        strategy,
+        regression_test,
+        test_suite,
+        ..
+    }) = &proof
+    else {
         panic!("the recorded base-name fix should be proven over stdio, got {proof:?}");
     };
     assert_eq!(strategy, "replay");
+    // The project has no tests, and its first one speaks to the server without the bridge.
+    assert_eq!(test_suite.outcome, SuiteOutcome::NotFound);
+    let RegressionTest::Proven {
+        path,
+        content,
+        command,
+        ..
+    } = regression_test
+    else {
+        panic!("the first test should be proven, got {regression_test:?}");
+    };
+    let file = "test/read-note-path-traversal.test.js";
+    assert_eq!(path, &format!("packages/notes/{file}"));
+    assert_eq!(command, &format!("cd packages/notes && node --test {file}"));
+    let call = "const call = { name: 'read_note', arguments: { limit: 1, name: value } };";
+    assert!(content.contains(call), "{content}");
 }
 
 const REFLECTED_FIXTURE: &str = r#"const http = require('http');
@@ -7953,6 +13972,7 @@ fn a_reflected_xss_fix_is_proven_only_when_it_keeps_showing_the_value() {
             expr: "u.query".to_owned(),
             line: 6,
             col: 19,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -7963,7 +13983,9 @@ fn a_reflected_xss_fix_is_proven_only_when_it_keeps_showing_the_value() {
         method: Method::Get,
         path: "/hello".to_owned(),
         entry: Entry::Query("name".to_owned()),
+        others: Vec::new(),
         auth: None,
+        in_browser: None,
     };
 
     let mut session = Session::start_local(dir.path(), std::path::Path::new(""), None, &[], None)
@@ -8031,6 +14053,7 @@ fn a_reflected_xss_fix_is_proven_only_when_it_keeps_showing_the_value() {
         shows: Some("showing the plain value `jsspectorbenign` in a page".to_owned()),
         at: None,
         path_value: None,
+        bare: None,
     };
     let mut state = fix::ProofState::default();
     // A change that stops echoing the value stops the exploit too, but the benign value no
@@ -8147,6 +14170,7 @@ fn a_dom_xss_fix_is_proven_only_when_the_page_keeps_showing_the_value() {
             expr: "location.search".to_owned(),
             line: 1,
             col: 37,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -8220,6 +14244,7 @@ fn a_dom_xss_fix_is_proven_only_when_the_page_keeps_showing_the_value() {
         shows: Some("showing the plain value `jsspectorbenign` in a page".to_owned()),
         at: None,
         path_value: None,
+        bare: None,
     };
     let silent = Candidate {
         strategy: "test:silent".to_owned(),
@@ -8295,6 +14320,7 @@ fn a_dom_xss_whose_page_replaces_the_value_is_proven_by_its_write() {
             expr: "location.search".to_owned(),
             line: 1,
             col: 37,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -8381,6 +14407,7 @@ fn a_dom_xss_whose_page_replaces_the_value_is_proven_by_its_write() {
         ),
         at: Some(at),
         path_value: None,
+        bare: None,
     };
     let mut rejected = Vec::new();
     for (strategy, content) in [
@@ -8470,6 +14497,7 @@ fn a_dom_navigation_fix_is_proven_only_when_ordinary_urls_still_navigate() {
             expr: "location.search".to_owned(),
             line: 1,
             col: 34,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -8540,6 +14568,7 @@ fn a_dom_navigation_fix_is_proven_only_when_ordinary_urls_still_navigate() {
         shows: Some("navigating to an ordinary http URL".to_owned()),
         at: None,
         path_value: None,
+        bare: None,
     };
     let never = Candidate {
         strategy: "test:never".to_owned(),
@@ -8609,6 +14638,7 @@ fn a_fix_for_a_dom_xss_reached_only_through_the_harness_is_proven_there() {
             expr: "location.search".to_owned(),
             line: 2,
             col: 66,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -8716,6 +14746,7 @@ fn a_reflected_xss_fix_is_proven_in_docker_with_a_browser_on_the_app_network() {
             expr: "u.query".to_owned(),
             line: 6,
             col: 19,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -8726,7 +14757,9 @@ fn a_reflected_xss_fix_is_proven_in_docker_with_a_browser_on_the_app_network() {
         method: Method::Get,
         path: "/hello".to_owned(),
         entry: Entry::Query("name".to_owned()),
+        others: Vec::new(),
         auth: None,
+        in_browser: None,
     };
     let mut session = Session::start(dir.path()).expect("the fixture sandbox should start");
     let outcome = session.exercise_reflected_xss(&probe);
@@ -8776,6 +14809,7 @@ fn a_reflected_xss_fix_is_proven_in_docker_with_a_browser_on_the_app_network() {
         shows: Some("showing the plain value `jsspectorbenign` in a page".to_owned()),
         at: None,
         path_value: None,
+        bare: None,
     };
     let plain = Candidate {
         strategy: "test:plain-text".to_owned(),
@@ -8838,6 +14872,7 @@ fn a_dom_xss_fix_is_proven_in_docker_by_serving_the_change_in_the_container() {
             expr: "location.search".to_owned(),
             line: 1,
             col: 37,
+            inputs: Vec::new(),
         },
         stored_by: None,
         trace: Vec::new(),
@@ -8901,6 +14936,7 @@ fn a_dom_xss_fix_is_proven_in_docker_by_serving_the_change_in_the_container() {
         shows: Some("showing the plain value `jsspectorbenign` in a page".to_owned()),
         at: Some(0),
         path_value: None,
+        bare: None,
     };
     let silent = Candidate {
         strategy: "test:silent".to_owned(),
@@ -9236,4 +15272,79 @@ fn request_driver_reaches_the_app_as_a_remote_client_or_a_foreign_page() {
         &String::from_utf8_lossy(&cross.stderr),
         &format!("http://{FOREIGN_HOST}")
     ));
+}
+
+#[test]
+fn the_driver_goes_where_only_a_slash_is_missing_and_nowhere_else() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+    let app = "require('http').createServer((req, res) => {\
+         const to = { '/a?x=1': '/a/?x=1', '/b': '//other.test/b/', '/c': '/login' }[req.url];\
+         if (to) { res.writeHead(308, { Location: to }); return res.end('moved'); }\
+         res.end(req.method + ' ' + req.url);\
+       }).listen(Number(process.env.PORT), '127.0.0.1')";
+    let sent = |path: &str| {
+        let spec = serde_json::json!({"method": "POST", "path": path, "headers": {}, "body": "{}"});
+        driven(DRIVER_JS, app, spec, 1).remove(0)
+    };
+    assert_eq!(sent("/a?x=1"), "POST /a/?x=1");
+    assert_eq!(sent("/b"), "moved");
+    assert_eq!(sent("/c"), "moved");
+}
+
+/// All of a project's code runs in Docker, also the build of a page that loads a bundle: once this one
+/// step ran beside it, with the rights of whoever started the scan.
+#[test]
+fn a_page_that_has_to_be_built_is_not_built_on_this_computer() {
+    let (project, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let trace = outside.path().join("was-here");
+    let leaves = format!(
+        "node -e \"require('fs').writeFileSync('{}', '')\"",
+        trace.display()
+    );
+    let manifest = serde_json::json!({
+        "name": "page", "version": "1.0.0", "devDependencies": {"esbuild": "0.25.0"},
+        "scripts": {"preinstall": leaves, "build": leaves},
+    });
+    std::fs::write(project.path().join("package.json"), manifest.to_string()).unwrap();
+    std::fs::write(
+        project.path().join("index.html"),
+        "<script src=\"dist/app.js\"></script>",
+    )
+    .unwrap();
+    let Err(error) = super::browser::BrowserSession::start(project.path()) else {
+        panic!("a page without its bundle was served");
+    };
+    assert!(error.contains("containers only"), "{error}");
+    assert!(!trace.exists());
+    assert!(!project.path().join("node_modules").exists());
+}
+
+#[test]
+fn a_build_fetches_through_the_proxy_that_it_is_given() {
+    assert_eq!(
+        proxy_arguments("http://172.17.0.1:3128"),
+        [
+            "--build-arg=HTTPS_PROXY=http://172.17.0.1:3128",
+            "--build-arg=https_proxy=http://172.17.0.1:3128",
+            "--build-arg=NO_PROXY=127.0.0.1,localhost",
+            "--build-arg=no_proxy=127.0.0.1,localhost",
+        ]
+    );
+    assert!(proxy_arguments("").is_empty());
+}
+
+#[test]
+fn an_install_does_not_wait_long_for_a_dead_connection() {
+    let (npm, yarn) = patience(PackageStore::Off);
+    assert!(
+        npm.starts_with("ENV npm_config_fetch_timeout=90000 "),
+        "{npm}"
+    );
+    assert!(yarn.contains("network-timeout 120000\\n"), "{yarn}");
+    // The stock fetches the file first, and says nothing meanwhile.
+    let (npm, yarn) = patience(PackageStore::Stock);
+    assert!(npm.is_empty());
+    assert!(yarn.contains("network-timeout 1200000\\n"), "{yarn}");
 }

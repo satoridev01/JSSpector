@@ -1,15 +1,32 @@
 # Token verification anyone can satisfy: a signing secret written in the code (or used when the
-# environment does not set one), or the `none` algorithm accepted. Whoever reads the code forges a
-# token for any user.
+# environment does not set one), the private key of the tokens in the code or in the repository, the
+# `none` algorithm accepted, or a version of the library that lets the token choose its algorithm.
+# Whoever reads the code forges a token for any user.
 name: jwt
 modules:
   jsonwebtoken: jsonwebtoken
   express-jwt: express-jwt
   passport-jwt: passport-jwt
+  jws: jws
+  jose: jose
 token_verifiers:
-  # `jwt.verify(token, secret, { algorithms })`.
-  - {module: jsonwebtoken, exports: [verify], secret_arg: 1, options_arg: 2}
-  # `expressjwt({ secret, algorithms })`.
-  - {module: express-jwt, exports: [expressjwt, ""], secret_key: secret, options_arg: 0}
+  # `jwt.verify(token, secret, { algorithms })`. 0.4.1 asks for a signature; 4.2.0 takes the
+  # algorithms from the kind of the key.
+  - {module: jsonwebtoken, exports: [verify], secret_arg: 1, options_arg: 2, unsigned_below: 0.4.1, public_key_below: 4.2.0}
+  # `expressjwt({ secret, algorithms })`. Each version brings its own jsonwebtoken: 0.2.1 the first
+  # that can be 0.4.1, 2.1.0 the first with 4.2.
+  - {module: express-jwt, exports: [expressjwt, "", default], secret_key: secret, options_arg: 0, unsigned_below: 0.2.1, public_key_below: 2.1.0}
   # `new JwtStrategy({ secretOrKey }, verify)`.
   - {module: passport-jwt, exports: [Strategy], secret_key: secretOrKey, options_arg: 0}
+  # `jws.verify(token, key)`: before 3.0.0 the token's own header names the algorithm.
+  - {module: jws, exports: [verify], arguments: 2, secret_arg: 1, unsigned_below: 3.0.0, public_key_below: 3.0.0}
+  # `jws.verify(token, 'HS256', key)`.
+  - {module: jws, exports: [verify], arguments: 3, secret_arg: 2}
+  # `jwtVerify(token, key)`.
+  - {module: jose, exports: [jwtVerify, compactVerify], secret_arg: 1}
+token_signers:
+  - {module: jsonwebtoken, exports: [sign], key_arg: 1}
+  # `jws.sign({ header, payload, privateKey })`.
+  - {module: jws, exports: [sign, createSign], key_arg: 0, key_options: [privateKey, secret, key]}
+  # `new SignJWT(payload).setProtectedHeader(header).sign(await importPKCS8(pem, 'RS256'))`.
+  - {module: jose, exports: [importPKCS8], key_arg: 0}

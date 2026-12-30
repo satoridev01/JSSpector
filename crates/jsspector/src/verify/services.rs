@@ -28,6 +28,21 @@ pub enum SqlKind {
 }
 
 impl SqlKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Postgres => "postgres",
+            Self::Mysql => "mysql",
+        }
+    }
+
+    /// For people.
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Postgres => "PostgreSQL",
+            Self::Mysql => "MySQL",
+        }
+    }
+
     fn port(self) -> u16 {
         match self {
             Self::Postgres => 5432,
@@ -61,14 +76,85 @@ impl SqlKind {
     }
 }
 
-/// The Postgres major version an image tag names (`16-alpine`, `17.2`, pgvector's `pg17`).
+/// The Postgres major version an image tag names (`16-alpine`, `17.2`, pgvector's `pg17` and
+/// `0.8.7-pg18-trixie`).
 fn postgres_major(image: &str) -> Option<u32> {
     let image = image.split('@').next().unwrap_or(image);
     let name = image.rsplit('/').next().unwrap_or(image);
     let (_, tag) = name.split_once(':')?;
-    let tag = tag.strip_prefix("pg").unwrap_or(tag);
-    let digits: String = tag.chars().take_while(char::is_ascii_digit).collect();
-    digits.parse().ok()
+    server_version(tag).first().copied()
+}
+
+/// The version of the server that a tag names: `16.15-alpine3.24` is 16.15, `0.8.7-pg18-trixie`
+/// (pgvector, which names its own version first) is 18, `latest` and `alpine3.20` name none.
+fn server_version(tag: &str) -> Vec<u32> {
+    let labelled = tag
+        .split('-')
+        .find_map(|part| part.strip_prefix("pg"))
+        .filter(|major| major.starts_with(|c: char| c.is_ascii_digit()));
+    let number = labelled.unwrap_or(tag);
+    let end = number
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(number.len());
+    number
+        .get(..end)
+        .unwrap_or_default()
+        .split('.')
+        .map_while(|part| part.parse().ok())
+        .collect()
+}
+
+/// The repository and the tag of an image, without what Docker adds by itself (`docker.io/`,
+/// `library/`, `latest`) and without a digest.
+fn repository_and_tag(image: &str) -> (&str, &str) {
+    let image = image.split('@').next().unwrap_or(image);
+    let image = image.strip_prefix("docker.io/").unwrap_or(image);
+    let image = image.strip_prefix("library/").unwrap_or(image);
+    let name = image.rfind('/').map_or(0, |slash| slash + 1);
+    match image.get(name..).and_then(|name| name.find(':')) {
+        Some(colon) => (
+            image.get(..name + colon).unwrap_or(image),
+            image.get(name + colon + 1..).unwrap_or("latest"),
+        ),
+        None => (image, "latest"),
+    }
+}
+
+/// The image to run for a database that a project pins, when the host may have it under another
+/// patch number: `wanted` itself when it is `present`, or when nothing fits; else a present image
+/// of the same repository and the same line of the server, which is its major version, for MySQL
+/// and MariaDB also the minor one (it decides how clients log in). The same flavour (Alpine or
+/// not) goes first, then the newest. A project that pins `mysql:8.4.9` then runs with the `8.4.13`
+/// that another project already brought, instead of 800 MB of its own; what a proof names is the
+/// image that ran. One that names no version (`postgres`, or a digest alone) runs with any, and one
+/// that names a tag and a digest with the tag.
+pub(crate) fn image_at_hand(wanted: &str, present: &[String]) -> String {
+    let (repository, tag) = repository_and_tag(wanted);
+    let version = server_version(tag);
+    let line = match image_engine(wanted) {
+        Some(Engine::Sql(SqlKind::Mysql)) => version.len().min(2),
+        _ => version.len().min(1),
+    };
+    let is_wanted = |image: &&String| repository_and_tag(image) == (repository, tag);
+    if let Some(image) = present.iter().find(is_wanted) {
+        let pinned = wanted.contains('@');
+        return if pinned {
+            image.clone()
+        } else {
+            wanted.to_owned()
+        };
+    }
+    let small = |tag: &str| tag.contains("alpine");
+    present
+        .iter()
+        .filter_map(|image| {
+            let (repository_here, tag_here) = repository_and_tag(image);
+            let here = server_version(tag_here);
+            (repository_here == repository && here.get(..line) == version.get(..line))
+                .then(|| (small(tag_here) == small(tag), here, image))
+        })
+        .max()
+        .map_or_else(|| wanted.to_owned(), |(_, _, image)| image.clone())
 }
 
 /// One SQL database container to start before the app.
@@ -103,8 +189,8 @@ impl SqlSidecar {
         format!(
             "{}://{}:{}@{}:{}/{}",
             self.kind.scheme(),
-            self.user,
-            self.password,
+            url_part(&self.user),
+            url_part(&self.password),
             self.host(),
             self.port(),
             self.database
@@ -277,6 +363,7 @@ pub fn plan(root: &Path, app_root: &Path, mongo: bool) -> ServicePlan {
         plan.mongo_image = repo.mongo.clone().or_else(|| legacy_mongo_image(app_root));
     }
     let sources = env_reads(app_root);
+    mend_database_urls(&mut plan);
     complete_env(&mut plan, &sources, mongo);
     // The variables a Prisma schema reads its connection from point at the database it runs on:
     // `DATABASE_URL` is only one of the names a schema may choose (`POSTGRES_PRISMA_URL`,
@@ -296,6 +383,53 @@ pub fn plan(root: &Path, app_root: &Path, mongo: bool) -> ServicePlan {
         }
     }
     plan
+}
+
+/// A compose file may give the app a connection string that its own database does not take: a
+/// password that differs from the database's, or one with `#`, `?` or `/` written as it is, which no
+/// driver reads. Such a string gets the credentials of the database that runs here.
+fn mend_database_urls(plan: &mut ServicePlan) {
+    for (_, value) in &mut plan.app_env {
+        let Some((scheme, rest)) = value.split_once("://") else {
+            continue;
+        };
+        let Some((credentials, place)) = rest.rsplit_once('@') else {
+            continue;
+        };
+        let host = place.split([':', '/', '?']).next().unwrap_or_default();
+        let Some(sql) = plan.sql.iter().find(|sql| {
+            // `postgres://` and `postgresql://` name the same engine.
+            scheme.starts_with(sql.kind.scheme().trim_end_matches("ql"))
+                && (sql.aliases.iter().any(|alias| alias == host) || host == "localhost")
+        }) else {
+            continue;
+        };
+        let (user, password) = credentials.split_once(':').unwrap_or((credentials, ""));
+        let unreadable = credentials.contains(['#', '?', '/']);
+        // Another user is one that the database's own init scripts make.
+        let wrong = user == sql.user && password != sql.password && !password.contains('%');
+        if unreadable || wrong || (user != sql.user && sql.mounts.is_empty()) {
+            let query = place.split_once('?').map_or("", |(_, query)| query);
+            let mut url = sql.url();
+            if !query.is_empty() {
+                url.push('?');
+                url.push_str(query);
+            }
+            *value = url;
+        }
+    }
+}
+
+/// `text` as the user or password of a connection string.
+fn url_part(text: &str) -> String {
+    text.bytes()
+        .map(|byte| match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'!' | b'*' => {
+                char::from(byte).to_string()
+            }
+            _ => format!("%{byte:02X}"),
+        })
+        .collect()
 }
 
 fn postgres_schema(root: &Path, app_root: &Path) -> Option<PathBuf> {
@@ -453,7 +587,9 @@ fn image_engine(image: &str) -> Option<Engine> {
     let repository = repository.strip_prefix("docker.io/").unwrap_or(repository);
     let repository = repository.strip_prefix("library/").unwrap_or(repository);
     match repository {
-        "postgres" | "postgis/postgis" => Some(Engine::Sql(SqlKind::Postgres)),
+        "postgres" | "postgis/postgis" | "pgvector/pgvector" => {
+            Some(Engine::Sql(SqlKind::Postgres))
+        }
         "mysql" | "mariadb" => Some(Engine::Sql(SqlKind::Mysql)),
         "mongo" => Some(Engine::Mongo),
         _ => None,
@@ -584,6 +720,9 @@ fn sql_sidecar(
     mut env: Vec<(String, String)>,
     mounts: Vec<(PathBuf, String)>,
 ) -> SqlSidecar {
+    // `POSTGRES_PASSWORD_FILE: /run/secrets/db_password`: no repository has that file, and the image
+    // refuses the setting beside the plain one.
+    env.retain(|(name, _)| !name.ends_with("_FILE"));
     let get = |env: &[(String, String)], key: &str| {
         env.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone())
     };
@@ -643,6 +782,65 @@ fn sql_sidecar(
         password,
         database,
     }
+}
+
+/// `plan` with the databases of the packages that the app is built with, when its own manifest names
+/// none: a workspace keeps the driver, and often the schema, in a package of its own.
+pub fn with_packages(
+    mut plan: ServicePlan,
+    root: &Path,
+    app_root: &Path,
+    packages: &[PathBuf],
+    mongo: bool,
+) -> ServicePlan {
+    if !plan.sql.is_empty() {
+        return plan;
+    }
+    let found = packages
+        .iter()
+        .map(|package| self::plan(root, package, mongo))
+        .find(|found| !found.sql.is_empty());
+    if let Some(found) = found {
+        plan.sql = found.sql;
+        for (name, value) in found.app_env {
+            set_default(&mut plan.app_env, &name, value);
+        }
+        complete_env(&mut plan, &env_reads(app_root), mongo);
+    }
+    plan
+}
+
+/// Adds a database of `kind` that no Compose file and no driver of the app's names, for one that asks
+/// for it when it starts, with the settings that the app reads it by.
+pub fn add_database(plan: &mut ServicePlan, app_root: &Path, kind: SqlKind, mongo: bool) {
+    if plan.sql.iter().any(|sidecar| sidecar.kind == kind) {
+        return;
+    }
+    let (image, names, env) = match kind {
+        SqlKind::Postgres => (
+            default_image("POSTGRES", "postgres:16-alpine"),
+            ["postgres", "postgresql"],
+            vec![("POSTGRES_DB".to_owned(), SANDBOX_DATABASE.to_owned())],
+        ),
+        SqlKind::Mysql => (
+            default_image("MYSQL", "mysql:8"),
+            ["mysql", "mariadb"],
+            Vec::new(),
+        ),
+    };
+    let generic: &[&str] = if mongo || !plan.sql.is_empty() {
+        &[]
+    } else {
+        &["db", "database"]
+    };
+    let aliases = names
+        .iter()
+        .chain(generic)
+        .map(|name| (*name).to_owned())
+        .collect();
+    plan.sql
+        .push(sql_sidecar(kind, image, aliases, env, Vec::new()));
+    complete_env(plan, &env_reads(app_root), mongo);
 }
 
 /// Databases implied by the drivers the app declares, when no Compose file names one.
@@ -864,8 +1062,9 @@ fn major_version(spec: &str) -> Option<u32> {
 /// convention of the variable: the engine from its words (`PG`, `POSTGRES`, `MYSQL`, `MONGO`, or a
 /// generic `DB`/`SQL` when one SQL database runs), the part from its last word (`_URL`, `_HOST`,
 /// `_PORT`, `_USER`, `_PASSWORD`, `_NAME`). Also the standard libpq variables (`PGHOST`, ...) the
-/// `pg` driver reads by itself, and a `DATABASE_URL` when the only database is SQL.
-fn complete_env(plan: &mut ServicePlan, reads: &[String], mongo: bool) {
+/// `pg` driver reads by itself, and a `DATABASE_URL` when the only database is SQL. What a call that
+/// opens MongoDB is given is its address, whatever its name: `DB`, `MONGOOSEURI`, `ATLAS`.
+fn complete_env(plan: &mut ServicePlan, reads: &Reads, mongo: bool) {
     let mongo_host = plan
         .mongo_aliases
         .first()
@@ -896,8 +1095,12 @@ fn complete_env(plan: &mut ServicePlan, reads: &[String], mongo: bool) {
     if !mongo && let Some(sql) = &single_sql {
         set_default(&mut plan.app_env, "DATABASE_URL", sql.url());
     }
-    for name in reads {
+    for name in &reads.names {
         if plan.app_env.iter().any(|(k, _)| k == name) || SANDBOX_OWNED.contains(&name.as_str()) {
+            continue;
+        }
+        if mongo && reads.mongo.contains(name) {
+            set(&mut plan.app_env, name, mongo_url.clone());
             continue;
         }
         let words: Vec<&str> = name.split('_').filter(|w| !w.is_empty()).collect();
@@ -942,11 +1145,19 @@ fn complete_env(plan: &mut ServicePlan, reads: &[String], mongo: bool) {
     }
 }
 
+/// The settings that an app's own code reads.
+#[derive(Debug, Default)]
+struct Reads {
+    names: Vec<String>,
+    /// Those of them that a call which opens MongoDB is given.
+    mongo: Vec<String>,
+}
+
 /// The environment variable names the app's own sources read (`process.env.DB_HOST`,
 /// `process.env['DB_HOST']`), skipping dependencies and build output.
-fn env_reads(app_root: &Path) -> Vec<String> {
+fn env_reads(app_root: &Path) -> Reads {
     const MAX_BYTES: usize = 4 * 1024 * 1024;
-    let mut names: Vec<String> = Vec::new();
+    let mut reads = Reads::default();
     let mut seen = 0usize;
     let mut stack = vec![app_root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -980,16 +1191,56 @@ fn env_reads(app_root: &Path) -> Vec<String> {
             };
             seen += text.len();
             for name in process_env_names(&text) {
-                if !names.contains(&name) {
-                    names.push(name);
+                if !reads.names.contains(&name) {
+                    reads.names.push(name);
                 }
             }
+            reads.mongo.extend(mongo_addresses(&text));
             if seen > MAX_BYTES {
-                return names;
+                return reads;
             }
         }
     }
-    names
+    reads
+}
+
+/// The settings that a call which opens MongoDB is given as the address: in the call, or by a name that
+/// the same file has for it. Of an address that is put together from several, none is the address.
+fn mongo_addresses(text: &str) -> Vec<String> {
+    const OPENS: [&str; 5] = [
+        "mongoose.connect(",
+        "mongoose.createConnection(",
+        "new MongoClient(",
+        "MongoClient.connect(",
+        "mongoUrl:",
+    ];
+    let setting = |value: &str| {
+        let value = value.trim_start();
+        let first = value
+            .starts_with("process.env")
+            .then(|| value.lines().next());
+        process_env_names(first.flatten()?).into_iter().next()
+    };
+    let given = OPENS.iter().flat_map(|open| {
+        text.match_indices(open)
+            .map(|(at, _)| text.get(at + open.len()..).unwrap_or_default())
+    });
+    given
+        .filter_map(|given| {
+            let in_word = |ch: char| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$';
+            let given = given.trim_start();
+            let end = given.find(|ch| !in_word(ch)).unwrap_or(given.len());
+            let (name, rest) = given.split_at_checked(end)?;
+            setting(given).or_else(|| {
+                let whole = !name.is_empty() && !rest.starts_with(['.', '(']);
+                text.lines().filter(|_| whole).find_map(|line| {
+                    let (before, value) = line.split_once('=')?;
+                    let mut words = before.split(|ch| !in_word(ch));
+                    words.any(|word| word == name).then(|| setting(value))?
+                })
+            })
+        })
+        .collect()
 }
 
 fn process_env_names(text: &str) -> Vec<String> {
@@ -1179,6 +1430,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_password_in_a_file_that_nobody_has_becomes_a_plain_one() {
+        let given = ["USER", "PASSWORD", "DB"].map(|name| {
+            let file = format!("/run/secrets/{}", name.to_lowercase());
+            (format!("POSTGRES_{name}_FILE"), file)
+        });
+        let image = "postgres:16-alpine".to_owned();
+        let database = sql_sidecar(
+            SqlKind::Postgres,
+            image,
+            Vec::new(),
+            given.to_vec(),
+            Vec::new(),
+        );
+        assert_eq!(database.user, "postgres");
+        assert_eq!(database.password, SANDBOX_PASSWORD);
+        let names: Vec<&str> = database
+            .container_env
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        assert_eq!(names, ["POSTGRES_PASSWORD"]);
+    }
+
+    #[test]
+    fn a_connection_string_that_the_database_does_not_take_gets_its_credentials() {
+        let database = sql_sidecar(
+            SqlKind::Postgres,
+            "postgres:15-alpine".to_owned(),
+            vec!["postgres".to_owned()],
+            vec![("POSTGRES_PASSWORD".to_owned(), "s3cr#t".to_owned())],
+            Vec::new(),
+        );
+        assert!(
+            database.url().contains(":s3cr%23t@postgres:5432/"),
+            "{}",
+            database.url()
+        );
+        let given = |url: &str| {
+            let mut plan = ServicePlan {
+                sql: vec![database.clone()],
+                app_env: vec![("DATABASE_URL".to_owned(), url.to_owned())],
+                ..ServicePlan::default()
+            };
+            mend_database_urls(&mut plan);
+            plan.app_env.remove(0).1
+        };
+        // Another password than the database has, written so that no driver reads it.
+        let mended = given("postgresql://postgres:Other1#@postgres:5432/app?schema=public");
+        assert_eq!(mended, format!("{}?schema=public", database.url()));
+        assert_eq!(
+            given("postgres://postgres:wrong@localhost/app"),
+            database.url()
+        );
+        // What works stays, and so does a database that runs elsewhere.
+        for url in [
+            database.url(),
+            "postgresql://u:p@db.example.com:5432/app".to_owned(),
+            "redis://cache:6379".to_owned(),
+        ] {
+            assert_eq!(given(&url), url);
+        }
+    }
+
+    #[test]
     fn an_env_line_drops_an_inline_comment_as_compose_does() {
         let value = |line: &str| env_line(line).map(|(key, value)| (key.to_owned(), value));
         let entry = |key: &str, value: &str| Some((key.to_owned(), value.to_owned()));
@@ -1239,6 +1554,81 @@ mod tests {
     }
 
     #[test]
+    fn a_database_that_is_there_under_another_patch_number_is_not_downloaded_again() {
+        let present: Vec<String> = [
+            "mysql:8.0.43",
+            "mysql:8.0",
+            "mysql:8.4.3",
+            "mysql:8.4.13",
+            "mysql:9",
+            "mariadb:10.6",
+            "mariadb:11.8",
+            "postgres:15-alpine",
+            "postgres:16",
+            "postgres:16.4",
+            "postgres:16.15-alpine3.24",
+            "postgres:16.9-alpine",
+            "postgres:18.7-trixie",
+            "postgis/postgis:16-3.4",
+            "pgvector/pgvector:0.8.2-pg16",
+            "pgvector/pgvector:pg18",
+            "mongo:4.4",
+            "mongo:7.0.48",
+            "somebody/mysql:8.4.9",
+        ]
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+        for (wanted, expected) in [
+            // It is there, whatever its name looks like.
+            ("mysql:8.0", "mysql:8.0"),
+            (
+                "docker.io/library/postgres:16",
+                "docker.io/library/postgres:16",
+            ),
+            // Another patch number: the newest of the same line, the same flavour first.
+            ("mysql:8.4.9", "mysql:8.4.13"),
+            ("mysql:8.0.36-debian", "mysql:8.0.43"),
+            ("library/mysql:8", "mysql:8.4.13"),
+            ("postgres:16.2", "postgres:16.4"),
+            ("postgres:16-alpine", "postgres:16.15-alpine3.24"),
+            ("postgres:16.1-alpine3.19", "postgres:16.15-alpine3.24"),
+            ("postgres:15.4", "postgres:15-alpine"),
+            ("postgres:18.1", "postgres:18.7-trixie"),
+            ("postgres:16.3@sha256:0123abcd", "postgres:16.4"),
+            ("postgis/postgis:16-3.5-alpine", "postgis/postgis:16-3.4"),
+            ("pgvector/pgvector:pg16", "pgvector/pgvector:0.8.2-pg16"),
+            ("pgvector/pgvector:0.8.7-pg18", "pgvector/pgvector:pg18"),
+            ("mongo:4.0.4", "mongo:4.4"),
+            ("mongo:7", "mongo:7.0.48"),
+            // No version to go by: the newest that is there, of the same flavour first.
+            ("mysql", "mysql:9"),
+            ("mariadb:latest", "mariadb:11.8"),
+            ("postgres:", "postgres:18.7-trixie"),
+            ("postgres:alpine", "postgres:16.15-alpine3.24"),
+            ("postgres@sha256:0123abcd", "postgres:18.7-trixie"),
+            // The tag is there: nobody asks for the digest.
+            ("mysql:8.0.43@sha256:0123abcd", "mysql:8.0.43"),
+            // Another line or another repository: it is brought.
+            ("mysql:8.3.0", "mysql:8.3.0"),
+            ("mysql:5.7", "mysql:5.7"),
+            ("mariadb:10.11", "mariadb:10.11"),
+            ("postgres:14", "postgres:14"),
+            ("pgvector/pgvector:pg17", "pgvector/pgvector:pg17"),
+            ("postgis/postgis:15-3.4", "postgis/postgis:15-3.4"),
+            ("mongo:6", "mongo:6"),
+            ("", ""),
+        ] {
+            assert_eq!(image_at_hand(wanted, &present), expected, "{wanted}");
+            assert_eq!(
+                image_at_hand(wanted, &[]),
+                wanted,
+                "{wanted}, on an empty host"
+            );
+        }
+    }
+
+    #[test]
     fn postgres_data_dir_follows_the_image_major() {
         for (image, dir) in [
             ("postgres:16-alpine", "/var/lib/postgresql/data"),
@@ -1253,6 +1643,8 @@ mod tests {
             ("postgres:18", "/var/lib/postgresql"),
             ("postgres:18-alpine", "/var/lib/postgresql"),
             ("pgvector/pgvector:pg18", "/var/lib/postgresql"),
+            ("pgvector/pgvector:0.8.7-pg16", "/var/lib/postgresql/data"),
+            ("pgvector/pgvector:0.8.7-pg18-trixie", "/var/lib/postgresql"),
             ("postgres", "/var/lib/postgresql"),
             ("postgres:latest", "/var/lib/postgresql"),
             ("postgres:alpine3.20", "/var/lib/postgresql"),
@@ -1375,6 +1767,58 @@ mod tests {
         assert_eq!(env(&plan, "SQL_PASSWORD"), Some("secret"));
         // With MongoDB running, `DATABASE_URL` stays the MongoDB sidecar's.
         assert_eq!(env(&plan, "DATABASE_URL"), None);
+    }
+
+    #[test]
+    fn what_a_call_opens_mongodb_with_is_its_address() {
+        for (code, names) in [
+            (
+                "mongoose.connect(process.env.MONGOOSEURI)",
+                vec!["MONGOOSEURI"],
+            ),
+            ("mongoose\n.connect(DB)", vec![]),
+            (
+                "await mongoose.connect(\n  process.env['DB'] || 'mongodb://localhost/x', {})",
+                vec!["DB"],
+            ),
+            (
+                "const uri: string = process.env.ATLAS ?? '';\nconst client = new MongoClient(uri, {});",
+                vec!["ATLAS"],
+            ),
+            (
+                "MongoStore.create({ mongoUrl: process.env.SESSIONS })",
+                vec!["SESSIONS"],
+            ),
+            // Its parts, and what another module says.
+            (
+                "mongoose.connect(`mongodb://${process.env.USER_NAME}:x@h`)",
+                vec![],
+            ),
+            (
+                "mongoose.connect(config.url); const url = process.env.OTHER;",
+                vec![],
+            ),
+            (
+                "new MongoClient(uri);\nconst uris = process.env.MANY;",
+                vec![],
+            ),
+        ] {
+            assert_eq!(super::mongo_addresses(code), names, "{code}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        write(
+            root,
+            "db.js",
+            "mongoose.connect(process.env.ATLAS); log(process.env.LEVEL);",
+        );
+        let with = plan(root, root, true);
+        assert_eq!(
+            env(&with, "ATLAS"),
+            Some("mongodb://mongo:27017/jssverifydb")
+        );
+        assert_eq!(env(&with, "LEVEL"), None);
+        assert_eq!(env(&plan(root, root, false), "ATLAS"), None);
     }
 
     #[test]

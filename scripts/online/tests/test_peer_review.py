@@ -1,7 +1,8 @@
-"""Focused tests for the trusted Claude Opus peer-review harness."""
+"""Focused tests for the trusted peer-review harness."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -55,7 +56,9 @@ class PeerReviewTests(unittest.TestCase):
 
         walk(schema)
 
-    def prepare(self, root: Path, *, fixed: bool = False) -> peer_review.ReviewBundle:
+    def prepare(
+        self, root: Path, *, fixed: bool = False, test: str | None = None
+    ) -> peer_review.ReviewBundle:
         subject = root / "subject"
         subject.mkdir(parents=True)
         (subject / "x.js").write_text(
@@ -63,6 +66,8 @@ class PeerReviewTests(unittest.TestCase):
             encoding="utf-8",
         )
         selected = finding(fixed=fixed)
+        if test is not None:
+            selected["fix"]["regression_test"] = {"outcome": "proven", "content": test}
         return peer_review.prepare_review_bundle(
             root / "review",
             subject=subject,
@@ -100,7 +105,7 @@ class PeerReviewTests(unittest.TestCase):
             "reviewed_commit": bundle.revision,
             "artifact_sha256": bundle.artifact_sha256,
             "reviewer": {
-                "model": "claude-opus-5-5",
+                "model": peer_review.PeerReviewConfig().model,
                 "reasoning_effort": "medium",
                 "duration_ms": 100,
             },
@@ -355,12 +360,12 @@ class PeerReviewTests(unittest.TestCase):
         self.assertIn("never a refutation", plain_prompt)
         self.assertIn("Record such an\n  argument in `dissent`", plain_prompt)
 
-    def test_command_pins_opus_effort_schema_and_disables_tools_and_persistence(self) -> None:
+    def test_command_pins_model_effort_schema_and_disables_tools_and_persistence(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             bundle = self.prepare(Path(temporary))
             command = peer_review.claude_command(bundle, peer_review.PeerReviewConfig())
         self.assertEqual(command[0], "claude")
-        self.assertIn("claude-opus-5-5", command)
+        self.assertIn("claude-sonnet-5-6", command)
         self.assertEqual(command[command.index("--effort") + 1], "medium")
         self.assertEqual(command[command.index("--tools") + 1], "")
         self.assertEqual(command[command.index("--allowedTools") + 1], "")
@@ -501,6 +506,59 @@ class PeerReviewTests(unittest.TestCase):
                     missing, no_diff, peer_review.PeerReviewConfig()
                 )
 
+    def test_a_regression_test_is_approved_by_its_exact_content(self) -> None:
+        def reviewed(bundle, answer, **review):
+            value = self.verdict(
+                bundle, **{"decision": "publish_fixed", "fix": "verified", **review}
+            )
+            value["fix"]["regression_test_sha256"] = answer
+            return peer_review._normalize_controller_fields(
+                value,
+                bundle=bundle,
+                config=peer_review.PeerReviewConfig(),
+                receipt={"agents": []},
+                elapsed_s=1.0,
+            )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            content = "it('stays closed', () => {});\n"
+            digest = hashlib.sha256(content.encode()).hexdigest()
+            bundle = self.prepare(root / "with", fixed=True, test=content)
+            self.assertEqual(
+                json.loads(bundle.evidence.read_text())["regression_test_sha256"], digest
+            )
+            config = peer_review.PeerReviewConfig()
+            approved = reviewed(bundle, "f" * 64)
+            self.assertEqual(approved["fix"]["regression_test_sha256"], digest)
+            self.assertEqual(
+                peer_review.validate_verdict(
+                    approved, bundle, config
+                ).regression_test_sha256,
+                digest,
+            )
+            approved["fix"]["regression_test_sha256"] = "f" * 64
+            with self.assertRaisesRegex(ValueError, "does not match evidence"):
+                peer_review.validate_verdict(approved, bundle, config)
+            refused = reviewed(bundle, None)
+            self.assertIsNone(
+                peer_review.validate_verdict(
+                    refused, bundle, config
+                ).regression_test_sha256
+            )
+            unfixed = reviewed(
+                bundle, digest, decision="publish_unfixed", fix="rejected"
+            )
+            self.assertIsNone(unfixed["fix"]["regression_test_sha256"])
+
+            without = self.prepare(root / "without", fixed=True)
+            self.assertNotIn(
+                "regression_test_sha256", json.loads(without.evidence.read_text())
+            )
+            self.assertIsNone(
+                reviewed(without, "f" * 64)["fix"]["regression_test_sha256"]
+            )
+
     def test_real_exploit_requires_known_cia_and_a_positive_control(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             bundle = self.prepare(Path(temporary))
@@ -609,7 +667,7 @@ class PeerReviewTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0)
         self.assertIsNotNone(result.verdict)
         self.assertEqual(result.verdict.decision, "publish_unfixed")
-        self.assertEqual(result.verdict.raw["reviewer"]["model"], "claude-opus-5-5")
+        self.assertEqual(result.verdict.raw["reviewer"]["model"], "claude-sonnet-5-6")
         self.assertTrue(result.collaboration_receipt["verified"])
         self.assertEqual(
             result.verdict.raw["controller_receipt"], result.collaboration_receipt
@@ -640,7 +698,7 @@ class PeerReviewTests(unittest.TestCase):
                 "agents": [
                     {
                         "agent": name,
-                        "model": "claude-opus-5-5",
+                        "model": peer_review.PeerReviewConfig().model,
                         "reasoning_effort": "medium",
                         "duration_ms": 1,
                         "thread_sha256": f"{index:x}" * 64,

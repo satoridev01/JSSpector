@@ -5,6 +5,7 @@ request:
   names: [req, request]
   props: [body, query, params, headers, cookies, signedCookies, payload, files, file, url, originalUrl, path]
   methods: [get, param, header, json, text, formData, query, parseBody]
+  whole_methods: [json, parseBody]
   upload_server_fields: [path, filename, destination, size]
   upload_objects: [file, files]
   sub_objects: [request, req]
@@ -42,6 +43,10 @@ sinks:
   # Node's raw `write`/`end` set no content type of their own: only a body with markup is a page.
   - {methods: [res.write, res.end, response.write, response.end], class: xss, severity: high,
      args: ["markup:0"], ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
+  # The Fetch API's answer (Next.js, Hono, SvelteKit): a page only when its headers say so.
+  - {global: [Response, NextResponse], class: xss, severity: high, args: ["markup:0"],
+     html_response: true,
+     ignore_kinds: [dom, props, ext-message, ext-internal, postmessage]}
   # A `root` option confines these (engine rule).
   # Never a browser's `chrome.downloads.download()`: browser-side sources do not reach Express.
   - {methods: [sendFile, download], class: path-traversal, severity: high, args: ["any:0"], confined_by: [root],

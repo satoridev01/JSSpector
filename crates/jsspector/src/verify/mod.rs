@@ -8,24 +8,46 @@
 //! finding the planner cannot drive is reported `skipped` with the reason, never a false
 //! "clean".
 
+mod arrives;
 mod browser;
+mod client_base;
+mod code_style;
 mod exploit_recipe_runtime;
 mod exploit_recipes;
 mod fix;
+mod forging;
+mod library;
+mod library_recipes;
 mod mcp;
+mod model_pause;
+mod modules;
+mod nested;
+mod page_fix;
+mod page_input;
 mod payload;
 mod plan;
+mod program;
+mod reach;
 mod recipe_runtime;
 mod recipes;
 mod reflected;
+mod regression_test;
+mod rule_fixes;
 mod sandbox;
 mod services;
 mod sink_binding;
+mod sql_forms;
 mod startup;
 mod stdio;
+mod test_answer;
+mod test_content;
+mod without_value;
 
+pub use arrives::Arrives;
 use jss_core::{Finding, VulnClass};
+pub use reach::{Answer, Reach};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -50,6 +72,8 @@ struct ExploitHint {
     entry: Option<ExploitEntryHint>,
     #[serde(default)]
     siblings: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    library: Option<library::LibraryProbe>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +222,10 @@ fn emit_verify_progress_detailed(
     attributes: &[(&str, serde_json::Value)],
 ) {
     track_probe_clock(event, evidence, probe_budget());
+    reach::track(event, evidence);
+    if event == "candidate_started" {
+        arrives::start();
+    }
     startup::track(event, startup::budget_from_env());
     if std::env::var_os("JSS_VERIFY_PROGRESS").is_none() {
         return;
@@ -235,6 +263,25 @@ fn emit_verify_progress_detailed(
         }
     }
     eprintln!("{VERIFY_PROGRESS_PREFIX}{payload}");
+}
+
+/// What a proposal for a fix used, for whoever watches the account's limit.
+fn emit_model_used(used: Option<fix::ModelUse>) {
+    let Some(used) = used else {
+        return;
+    };
+    emit_verify_progress_detailed(
+        "model_used",
+        None,
+        None,
+        None,
+        &[
+            ("cost_usd", used.cost_usd.into()),
+            ("input_tokens", used.input_tokens.into()),
+            ("cached_tokens", used.cached_tokens.into()),
+            ("output_tokens", used.output_tokens.into()),
+        ],
+    );
 }
 
 fn emit_recipe_progress(
@@ -360,7 +407,11 @@ fn prove_fix_with_progress(
 
 pub use exploit_recipes::promote_staged_recipe as promote_staged_exploit_recipe;
 pub use fix::{FixOptions, FixOutcome};
+pub use recipe_runtime::call_arguments;
 pub use recipes::promote_staged_recipe;
+use regression_test::RegressionTest;
+pub use sandbox::{Start, TestRuns};
+pub use sink_binding::{call_named, matching_bracket, place_at};
 
 /// Public exploit knowledge is always tried before a model-proposed request shape. `stage` is
 /// controller-owned and receives only anonymous request-shape or proof-family knowledge from a
@@ -368,8 +419,13 @@ pub use recipes::promote_staged_recipe;
 #[derive(Debug, Clone, Default)]
 pub struct ExploitOptions {
     pub recipes: Option<std::path::PathBuf>,
+    /// Private exact library fixtures learned only after a verified dynamic proof.
+    pub library_recipes: Option<std::path::PathBuf>,
     pub allow_unpublished_recipes: bool,
     pub stage: Option<std::path::PathBuf>,
+    /// All findings of the scan that those to verify were chosen from. An app gets the markers of all of
+    /// them: whoever verifies others later, or one of them again, finds the same image.
+    pub scanned: Vec<Finding>,
 }
 
 /// Order parsed-URL fields by how strongly they identify the value that reaches the sink.
@@ -435,10 +491,41 @@ pub enum Outcome {
     Skipped { reason: String },
 }
 
+impl Outcome {
+    /// A traversal that only told whether a file exists: true, and nothing that is reported.
+    #[must_use]
+    pub fn only_says_a_file_exists(&self) -> bool {
+        matches!(self, Self::Verified { poc, .. }
+            if poc.evidence.contains("existence oracle")
+                && poc.evidence.contains("local file content disclosure"))
+    }
+
+    /// A traversal that only made an empty folder somewhere else.
+    #[must_use]
+    pub fn only_makes_a_folder(&self) -> bool {
+        matches!(self, Self::Verified { poc, .. } if poc.evidence.contains(ONLY_A_FOLDER))
+    }
+
+    /// The word for a proof that is true and shows too little to be reported; `None` for any other.
+    #[must_use]
+    pub fn small_impact(&self) -> Option<&'static str> {
+        if self.only_says_a_file_exists() {
+            Some("file-existence-only")
+        } else if self.only_makes_a_folder() {
+            Some("empty-folder-only")
+        } else {
+            None
+        }
+    }
+}
+
+/// What the evidence says when a create left a folder and no file in it.
+pub(crate) const ONLY_A_FOLDER: &str = "a new folder with nothing in it";
+
 /// The exact request that reproduced a finding plus a copyable, parameterized command and the
 /// signal the sandbox observed. Keeping this in the JSON report makes `verified` independently
 /// auditable instead of forcing callers to infer a proof from debug stderr.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Reproduction {
     pub command: String,
     pub method: String,
@@ -523,6 +610,18 @@ pub struct Verdict {
     pub exploit_strategy: String,
     /// The anonymous public recipe that produced the verified request, when one did.
     pub exploit_recipe: Option<String>,
+    /// How far its requests got in the running app; `None` when none was sent.
+    pub reach: Option<Reach>,
+    /// What the app answered to the requests of a finding that was not proven.
+    pub answers: Vec<Answer>,
+    /// The names of the settings that the verifier made up to start the app.
+    pub given: Vec<String>,
+    /// What the app lacked when it did not start as it is, and what helped; no name and no value.
+    pub start: Option<sandbox::Start>,
+    /// How its value arrived at the dangerous call; `None` when the call did not run in a look.
+    pub arrives: Option<Arrives>,
+    /// What the attack on the app in production mode gave, where it was tried or should have been.
+    pub second_look: Option<&'static str>,
 }
 
 /// How a run should behave when the selected execution runtime is not reachable.
@@ -554,6 +653,14 @@ fn exploit_hints() -> std::collections::BTreeMap<String, ExploitHint> {
     }
     let _ = plan.ranking;
     plan.findings
+}
+
+fn plan_hint_strategy(provenance: Option<&str>) -> &'static str {
+    if provenance == Some("ai") {
+        "ai"
+    } else {
+        "supplied"
+    }
 }
 
 fn safe_hint_name(value: &str) -> bool {
@@ -608,10 +715,17 @@ fn alternative_plan(base: &plan::Plan, hint: &ExploitHint) -> Option<plan::Plan>
     if let Some(entry) = hint.entry.as_ref().and_then(hinted_entry) {
         probe.entry = entry;
     }
+    // Only a JSON body has types: a form or a query takes the words.
+    let typed = matches!(probe.entry, plan::Entry::Body(_)) && probe.multipart.is_none();
     for (name, value) in hint.siblings.iter().take(16) {
-        if !safe_hint_name(name) || value.len() > 256 {
+        if !safe_hint_name(name) || value.len() > 1_000 {
             continue;
         }
+        let value = &if typed {
+            value.clone()
+        } else {
+            payload::member_words(value)
+        };
         match probe
             .siblings
             .iter_mut()
@@ -627,7 +741,7 @@ fn alternative_plan(base: &plan::Plan, hint: &ExploitHint) -> Option<plan::Plan>
 #[derive(Debug, Clone)]
 enum AlternativeSource {
     Recipe(String),
-    Ai(ExploitHint),
+    Ai(Box<ExploitHint>),
 }
 
 #[derive(Debug, Clone)]
@@ -652,8 +766,8 @@ struct ExploitCandidates {
     alternatives: Vec<AlternativePlan>,
 }
 
-/// Verifies `findings` against the app rooted at `root`. Returns one verdict per finding, in the
-/// same order. Builds at most one HTTP image and one browser image, reused across findings.
+/// [`run_until`] without an end before the last finding.
+#[cfg(test)]
 pub fn run_configured(
     root: &std::path::Path,
     findings: &[Finding],
@@ -661,34 +775,124 @@ pub fn run_configured(
     fix_options: &FixOptions,
     exploit_options: &ExploitOptions,
 ) -> Result<Vec<Verdict>, String> {
-    run_with_policy(root, findings, missing, fix_options, exploit_options, false)
+    let until = Until::default();
+    run_until(root, findings, missing, fix_options, exploit_options, until)
 }
 
-/// [`run_configured`], but once one selected finding is reproduced, return skipped verdicts for
-/// the rest.
-/// This is used by corpus/backlog verification, where one proven TP is enough to advance the
-/// repository and spending the remaining runtime budget cannot change that decision.
-pub fn run_until_first_configured(
-    root: &std::path::Path,
-    findings: &[Finding],
-    missing: Missing,
-    fix_options: &FixOptions,
-    exploit_options: &ExploitOptions,
-) -> Result<Vec<Verdict>, String> {
-    run_with_policy(root, findings, missing, fix_options, exploit_options, true)
+/// When a verification of several findings is over before all of them were tried. The rest gets
+/// skipped verdicts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Until {
+    /// So many were proven, each with enough to be reported: one that shows too little for that
+    /// counts for nothing and gets no fix. The first proof is enough to advance a repository of a
+    /// backlog.
+    pub proofs: Option<usize>,
+    /// It has taken so long. Whoever watches a verification stops all of it when its time is up, with
+    /// what it has proven.
+    pub time: Option<std::time::Duration>,
 }
 
-fn run_with_policy(
-    root: &std::path::Path,
-    findings: &[Finding],
-    missing: Missing,
-    fix_options: &FixOptions,
-    exploit_options: &ExploitOptions,
-    stop_after_verified: bool,
-) -> Result<Vec<Verdict>, String> {
-    if let Some(reason) = sandbox::local_runtime_refusal() {
-        return Err(reason.to_owned());
+impl Until {
+    /// Why no other finding is begun after so many proofs and so much time.
+    fn over(self, proven: usize, taken: std::time::Duration) -> Option<&'static str> {
+        if self.proofs.is_some_and(|most| proven >= most) {
+            return Some("not attempted after an earlier selected finding verified");
+        }
+        let late = self.time.is_some_and(|time| taken >= time);
+        late.then_some("not attempted: the time of this verification was used up")
     }
+}
+
+/// Why nothing can be sent for each finding, `None` for one that can be driven. Reads the project's
+/// source and needs no container, so whoever has room for a few findings can pick them first.
+pub fn undrivable(
+    root: &std::path::Path,
+    findings: &[Finding],
+    options: &ExploitOptions,
+) -> Vec<Option<String>> {
+    let ways = drives(root, findings, options);
+    ways.into_iter().map(Result::err).collect()
+}
+
+/// What is installed to attack a finding, by folders from the root of the repository.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Installs {
+    /// Where the package manager begins. A lock file lies there, or in the root of the workspace above.
+    pub folders: Vec<String>,
+    /// The apps that are installed alone from one of the folders above them: one of a workspace, by a
+    /// package manager that takes the choice.
+    pub only: Vec<String>,
+}
+
+/// What is installed to attack each finding (see [`installs`]), or why nothing can be sent for it.
+pub fn drives(
+    root: &std::path::Path,
+    findings: &[Finding],
+    options: &ExploitOptions,
+) -> Vec<Result<Installs, String>> {
+    let recipes = exploit_recipes::Book::published(
+        options.recipes.as_deref(),
+        options.allow_unpublished_recipes,
+    );
+    let (owned, plans, _) = first_plans(root, findings, &recipes);
+    owned
+        .iter()
+        .zip(plans)
+        .map(|(finding, planned)| match planned {
+            Ok(plan) => Ok(installs(root, finding, &plan)),
+            Err(skip) => Err(skip.0),
+        })
+        .collect()
+}
+
+/// What is installed for `plan`. Whoever fetches packages before a verification needs those and no
+/// others: a repository can have a website and ten examples beside its server.
+fn installs(root: &std::path::Path, finding: &Finding, plan: &plan::Plan) -> Installs {
+    let app = sandbox::app_of(root, finding);
+    let apps = match plan {
+        plan::Plan::Browser(_) => Vec::new(),
+        plan::Plan::Library => vec![std::path::PathBuf::new()],
+        plan::Plan::Http(_) | plan::Plan::ReflectedXss(_) | plan::Plan::Socket(_) => vec![app],
+        plan::Plan::Mcp(_) => match stdio_launch(root, finding) {
+            Some(stdio) if stdio.only => vec![stdio.app],
+            Some(stdio) => vec![app, stdio.app],
+            None => vec![app],
+        },
+    };
+    let places: std::collections::BTreeSet<_> = (apps.iter())
+        .map(|app| sandbox::install_folder(root, app))
+        .collect();
+    let named = |folder: &std::path::Path| match folder.to_str() {
+        None | Some("") => ".".to_owned(),
+        Some(folder) => folder.replace('\\', "/"),
+    };
+    // Where one app needs everything, the others beside it are no smaller choice.
+    let whole = |folder: &std::path::Path| {
+        (places.iter()).any(|(other, alone)| other == folder && alone.is_none())
+    };
+    let mut folders: Vec<String> = places.iter().map(|(folder, _)| named(folder)).collect();
+    folders.dedup();
+    Installs {
+        folders,
+        only: (places.iter())
+            .filter(|(folder, _)| !whole(folder))
+            .filter_map(|(_, alone)| alone.clone())
+            .collect(),
+    }
+}
+
+/// The findings with the entry that a convention gives them, the first plan of each, and the recipe
+/// that made a plan where the planner had none.
+#[allow(clippy::type_complexity)]
+fn first_plans(
+    root: &std::path::Path,
+    findings: &[Finding],
+    recipes: &exploit_recipes::Book,
+) -> (
+    Vec<Finding>,
+    Vec<Result<plan::Plan, plan::Skip>>,
+    Vec<Option<String>>,
+) {
     // A custom or convention-based router may leave a handler without an inventory entry. For an
     // HTTP finding, try a conservative route derived from a recognized controller/routes tree.
     // A wrong guess can only fail to reproduce; it never creates a verified outcome by itself.
@@ -700,11 +904,15 @@ fn run_with_policy(
                 // on a host-provided web-server service (`webServer.register({ path, handler })`), for
                 // a plug-in that publishes no inventory entry. Either only creates a request
                 // candidate; a wrong guess can still only fail to reproduce.
-                let entry = plan::derive_http_entry(finding).or_else(|| {
-                    std::fs::read_to_string(root.join(&finding.file))
-                        .ok()
-                        .and_then(|source| plan::registered_route_entry(&source))
-                });
+                let source = std::fs::read_to_string(root.join(&finding.file)).ok();
+                // An upload's storage beside its route: the planner reads that from the file.
+                if finding.class == VulnClass::UnrestrictedUpload
+                    && source.as_deref().and_then(plan::upload_route).is_some()
+                {
+                    return finding.clone();
+                }
+                let entry = plan::derive_http_entry(finding)
+                    .or_else(|| source.as_deref().and_then(plan::registered_route_entry));
                 if let Some(entry) = entry {
                     let mut derived = finding.clone();
                     derived.entry = Some(entry);
@@ -714,23 +922,15 @@ fn run_with_policy(
             finding.clone()
         })
         .collect();
-    let findings = owned.as_slice();
     // Plan each finding, giving the planner the handler's own source so it can resolve a request
     // input the finding only names coarsely (a `req.headers` source whose specific header the
     // handler reads in a host/URL position).
-    let mut plans: Vec<Result<plan::Plan, plan::Skip>> = findings
+    let mut plans: Vec<Result<plan::Plan, plan::Skip>> = owned
         .iter()
-        .map(|finding| {
-            let source = std::fs::read_to_string(root.join(&finding.file)).ok();
-            plan::plan_with_source(finding, source.as_deref())
-        })
+        .map(|finding| first_plan(root, finding))
         .collect();
-    let recipes = exploit_recipes::Book::published(
-        exploit_options.recipes.as_deref(),
-        exploit_options.allow_unpublished_recipes,
-    );
     let mut primary_recipes = vec![None; plans.len()];
-    for ((finding, planned), primary_recipe) in findings
+    for ((finding, planned), primary_recipe) in owned
         .iter()
         .zip(plans.iter_mut())
         .zip(primary_recipes.iter_mut())
@@ -749,6 +949,44 @@ fn run_with_policy(
             break;
         }
     }
+    (owned, plans, primary_recipes)
+}
+
+/// The request plan of a finding, from the source of the file that it is in.
+fn first_plan(root: &std::path::Path, finding: &Finding) -> Result<plan::Plan, plan::Skip> {
+    let source = std::fs::read_to_string(root.join(&finding.file)).ok();
+    let mut planned = plan::plan_with_source(finding, source.as_deref())?;
+    // What a forged token is signed with can be in another file than the finding.
+    if let plan::Plan::Http(probe) = &mut planned
+        && let Some(forge) = forging::forge(root, finding)
+    {
+        let nothing = "what a forged token would be signed with is not in the repository";
+        probe.token_forge = Some(forge.ok_or_else(|| plan::Skip(nothing.to_owned()))?);
+    }
+    Ok(planned)
+}
+
+/// Verifies `findings` against the app rooted at `root`, no longer than `until` says. Returns one
+/// verdict per finding, in the same order. Builds at most one HTTP image and one browser image,
+/// reused across findings.
+pub fn run_until(
+    root: &std::path::Path,
+    findings: &[Finding],
+    missing: Missing,
+    fix_options: &FixOptions,
+    exploit_options: &ExploitOptions,
+    until: Until,
+) -> Result<Vec<Verdict>, String> {
+    if let Some(reason) = sandbox::local_runtime_refusal() {
+        return Err(reason.to_owned());
+    }
+    let recipes = exploit_recipes::Book::published(
+        exploit_options.recipes.as_deref(),
+        exploit_options.allow_unpublished_recipes,
+    );
+    let library_recipes = library_recipes::Book::new(exploit_options.library_recipes.as_deref());
+    let (owned, mut plans, primary_recipes) = first_plans(root, findings, &recipes);
+    let findings = owned.as_slice();
     // A coarse whole-query source can be forwarded into a helper and destructured there before one
     // member reaches a sink function. Retarget the request to that member and retain the source-
     // derived branch/shape siblings; otherwise the verifier may inject a selector such as
@@ -793,6 +1031,18 @@ fn run_with_policy(
             };
         }
     }
+    // The field that the route takes its file from is said where the route is made.
+    for (finding, planned) in findings.iter().zip(plans.iter_mut()) {
+        if let Ok(plan::Plan::Http(probe)) = planned
+            && let Some(form) = &mut probe.multipart
+            && let Some(document) = form.document.as_mut().filter(|d| d.fields.len() > 1)
+            && let Some(at) = &finding.entry_at
+            && let Ok(source) = std::fs::read_to_string(root.join(&at.file))
+            && let Some(field) = plan::route_file_field(&source, at.line)
+        {
+            document.fields = vec![field];
+        }
+    }
     // Sibling routes the same handler is also registered on (`router.put('/a', c.save).put('/b',
     // c.save)`): a single controller method mounted on several paths often writes only on the branch
     // its route selects, so the write-overwrite oracle tries each. Read from the route source.
@@ -816,7 +1066,7 @@ fn run_with_policy(
     // rejects the request before the sink is reached. Read from the handler source.
     for (finding, planned) in findings.iter().zip(plans.iter_mut()) {
         if let Ok(plan::Plan::Http(probe)) = planned
-            && let Some((part, target)) = probe.entry_part().map(|(p, t)| (p, t.to_owned()))
+            && let Some((part, target)) = probe.entry_part()
             && let Ok(source) = std::fs::read_to_string(root.join(&finding.file))
         {
             let handler = finding
@@ -918,14 +1168,16 @@ fn run_with_policy(
             if finding.class == VulnClass::NosqlInjection
                 && let plan::Entry::Body(Some(primary)) = &probe.entry
             {
-                let filter_siblings = plan::nosql_filter_sibling_fields(&finding.sink.arg, primary);
+                let primary = nested::leaf(primary);
+                let filter_siblings =
+                    plan::nosql_filter_sibling_fields(&finding.sink.arg, &primary);
                 for (name, value) in &mut probe.siblings {
                     if filter_siblings.contains(name) {
                         *value = payload::NOSQL_OPERATOR_PLACEHOLDER.to_owned();
                     }
                 }
             }
-            if part == "body" {
+            if part == "body" && probe.multipart.is_none() {
                 probe.multipart = plan::multipart_form(&source, &target);
                 // The tainted body field may be an array of objects the handler iterates, with the
                 // sink reading one element property (`for (const t of tasks) fetch(t.downloadUrl)`):
@@ -933,6 +1185,7 @@ fn run_with_policy(
                 // that property and the element-level guard properties the sink branch requires.
                 if matches!(probe.entry, plan::Entry::Body(Some(_))) {
                     probe.element_body = plan::element_body(&source, &target, finding);
+                    plan::settle_element(probe);
                     if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
                         eprintln!(
                             "[verify] element-body entry={:?} field={target} element_body={:?}",
@@ -1011,9 +1264,10 @@ fn run_with_policy(
             && let Ok(route_src) = std::fs::read_to_string(root.join(&at.file))
         {
             let payload_field = match &probe.entry {
-                plan::Entry::Query(name) => name.as_str(),
-                _ => "",
+                plan::Entry::Query(name) => nested::top(name),
+                _ => String::new(),
             };
+            let payload_field = payload_field.as_str();
             let resolve = |name: &str| resolve_middleware_source(root, &at.file, &route_src, name);
             let mined = plan::validator_query_fillers(&route_src, at.line, payload_field, &resolve);
             let optional = plan::validator_optional_query_fields(&route_src, at.line, &resolve);
@@ -1084,7 +1338,7 @@ fn run_with_policy(
             && let Ok(route_src) = std::fs::read_to_string(root.join(&at.file))
         {
             let payload_field = match &probe.entry {
-                plan::Entry::Body(Some(name)) => name.clone(),
+                plan::Entry::Body(Some(name)) => nested::top(name),
                 _ => String::new(),
             };
             let resolve = |name: &str| resolve_middleware_source(root, &at.file, &route_src, name);
@@ -1168,12 +1422,16 @@ fn run_with_policy(
             continue;
         };
         let tainted = plan::tainted_identifiers(finding, &probe.entry);
-        let Some(real_field) = plan::derived_sink_field(&sink_src, &member, &tainted) else {
-            continue;
+        let real_field = match plan::derived_sink_field(&sink_src, &member, &tainted) {
+            // The analysis has followed the value to its field, whatever the sink calls it.
+            _ if !finding.source.inputs.is_empty() => member,
+            Some(field) => field,
+            None => continue,
         };
         let required = plan::object_required_string_fields(&sink_src, &tainted);
         probe.entry = plan::Entry::Body(Some(real_field.clone()));
         for field in required {
+            let field = nested::beside(&real_field, &field);
             if field != real_field && probe.siblings.iter().all(|(name, _)| name != &field) {
                 probe.siblings.push((field, "jsspector".to_owned()));
             }
@@ -1271,6 +1529,11 @@ fn run_with_policy(
                         }
                     }
                 }
+            }
+            if probe.page.is_some() {
+                let sink = finding.sink.file.as_ref().unwrap_or(&finding.file);
+                let source = std::fs::read_to_string(root.join(sink)).unwrap_or_default();
+                page_input::give_options(&mut probe.siblings, &source);
             }
             if std::env::var_os("JSS_VERIFY_DEBUG").is_some() {
                 eprintln!(
@@ -1547,6 +1810,8 @@ fn run_with_policy(
     // guidance only; a promoted schema-v2 recipe may select the corresponding compiled resolver,
     // which recovers every concrete route, field and value from this checkout at runtime.
     let hints = exploit_hints();
+    let hint_strategy =
+        plan_hint_strategy(std::env::var("JSS_EXPLOIT_PLAN_PROVENANCE").ok().as_deref());
     let candidates: Vec<ExploitCandidates> = findings
         .iter()
         .zip(&plans)
@@ -1590,7 +1855,7 @@ fn run_with_policy(
             {
                 alternatives.push(AlternativePlan {
                     plan,
-                    source: AlternativeSource::Ai(hint.clone()),
+                    source: AlternativeSource::Ai(Box::new(hint.clone())),
                 });
             }
             ExploitCandidates {
@@ -1616,9 +1881,10 @@ fn run_with_policy(
     let needs_browser = plans
         .iter()
         .any(|p| matches!(p, Ok(plan::Plan::Browser(_))));
+    let needs_library = plans.iter().any(|p| matches!(p, Ok(plan::Plan::Library)));
 
     // Nothing drivable: answer without building anything.
-    if !needs_http && !needs_browser {
+    if !needs_http && !needs_browser && !needs_library {
         return Ok(findings
             .iter()
             .zip(&plans)
@@ -1655,10 +1921,31 @@ fn run_with_policy(
 
     // Build the sessions the plans need. A build failure for one phase skips only that phase's
     // findings, with the failure as the reason.
+    if fix_options.enabled {
+        fix_options.project_tests.keep_code(root);
+    }
     // An HTTP finding runs against the package that serves its route: a repo can hold several
     // apps (a web front end and a separate API or worker service). One session per launched
     // server (see `session_key`), started on first use and reused.
-    let mut http = HttpSessions::default();
+    let no_recipes = exploit_recipes::Book::published(None, false);
+    let (scanned, their_plans, _) = first_plans(root, &exploit_options.scanned, &no_recipes);
+    let all = findings.iter().zip(&plans);
+    let all = all.chain(scanned.iter().zip(&their_plans));
+    let in_an_app = all.filter_map(|(finding, plan)| {
+        matches!(
+            plan,
+            Ok(plan::Plan::Http(_)
+                | plan::Plan::ReflectedXss(_)
+                | plan::Plan::Socket(_)
+                | plan::Plan::Mcp(_))
+        )
+        .then_some(finding)
+    });
+    let _marks = sandbox::mark_all(root, in_an_app);
+    let mut http = HttpSessions {
+        adviser: adviser(fix_options),
+        ..HttpSessions::default()
+    };
     let mut browser: Option<Result<sandbox::BrowserSession, String>> = None;
 
     let mut order: Vec<_> = findings
@@ -1668,7 +1955,7 @@ fn run_with_policy(
         .enumerate()
         .map(|(index, ((finding, plan), candidates))| (index, finding, plan, candidates))
         .collect();
-    if stop_after_verified {
+    if until.proofs.is_some() {
         // Reuse learned knowledge first. An exact replay is only a scheduling hint: the exploit and
         // fix are both executed and proved again against this checkout before they are trusted.
         order.sort_by_key(|(_, finding, _, _)| {
@@ -1676,25 +1963,25 @@ fn run_with_policy(
         });
     }
 
-    let mut reproduced = false;
+    let mut proven = 0;
+    let begun = Instant::now();
+    // The proof this run is after. One that stops after so many proofs is after those that get
+    // reported: it goes past one that shows too little for that, and spends no fix on it.
+    let sought = |outcome: &Outcome| {
+        matches!(outcome, Outcome::Verified { .. })
+            && !(until.proofs.is_some() && outcome.small_impact().is_some())
+    };
     let mut verdicts: Vec<(usize, Verdict)> = order
         .into_iter()
         .map(|(index, finding, plan, candidates)| {
-            if stop_after_verified && reproduced {
-                return (
-                    index,
-                    verdict(
-                        finding,
-                        Outcome::Skipped {
-                            reason: "not attempted after an earlier selected finding verified"
-                                .to_owned(),
-                        },
-                    ),
-                );
+            if let Some(reason) = until.over(proven, begun.elapsed()) {
+                let reason = reason.to_owned();
+                return (index, verdict(finding, Outcome::Skipped { reason }));
             }
             let candidate_started = Instant::now();
             emit_verify_progress("candidate_started", Some(finding), None);
             let mut fix = None;
+            let mut second_look = None;
             let mut exploit_strategy = "native".to_owned();
             let mut exploit_recipe = None;
             let outcome = match plan {
@@ -1708,9 +1995,14 @@ fn run_with_policy(
                     match http.slots.get_mut(index).map(|(_, session)| session) {
                         Some(Ok(session)) => {
                             emit_verify_progress("app_ready", Some(finding), None);
-                            let (outcome, winning_probe, verified_profile) = match session
-                                .activate_sink(finding)
-                            {
+                            let activated = session.activate_sink(finding);
+                            // The app may serve the route elsewhere than the source shows. All that
+                            // follows is meant for where it is: the attack, the second look, the fix.
+                            let probe = &match &activated {
+                                Ok(()) => Box::new(session.on_its_route(finding, probe)),
+                                Err(_) => probe.clone(),
+                            };
+                            let (outcome, winning_probe, verified_profile) = match activated {
                                 Ok(()) => {
                                     let primary_recipe = candidates.primary_recipe.as_deref();
                                     let primary_recipe_started = Instant::now();
@@ -1892,7 +2184,7 @@ fn run_with_policy(
                                             exploit_strategy = "recipe".to_owned();
                                             exploit_recipe = Some(preference.recipe.clone());
                                         }
-                                        (primary, probe.as_ref(), learnable_profile)
+                                        (primary, Cow::Borrowed(probe.as_ref()), learnable_profile)
                                     } else {
                                         let mut winner = None;
                                         for alternative in &candidates.alternatives {
@@ -1934,12 +2226,13 @@ fn run_with_policy(
                                                     None,
                                                 ),
                                             }
-                                            let exercised =
-                                                session.exercise(alternative_probe.as_ref());
+                                            let alternative_probe =
+                                                session.on_its_route(finding, alternative_probe);
+                                            let exercised = session.exercise(&alternative_probe);
                                             let advised = session.qualify(exercised);
                                             let learnable_profile = session
                                                 .learnable_verified_exploit_profile(
-                                                    alternative_probe.as_ref(),
+                                                    &alternative_probe,
                                                 );
                                             match &alternative.source {
                                                 AlternativeSource::Recipe(id) => {
@@ -2001,7 +2294,7 @@ fn run_with_policy(
                                                         exploit_recipe = Some(id.clone());
                                                     }
                                                     AlternativeSource::Ai(hint) => {
-                                                        exploit_strategy = "ai".to_owned();
+                                                        exploit_strategy = hint_strategy.to_owned();
                                                         if let Some(directory) =
                                                             exploit_options.stage.as_deref()
                                                         {
@@ -2033,16 +2326,24 @@ fn run_with_policy(
                                                 }
                                                 winner = Some((
                                                     advised,
-                                                    alternative_probe.as_ref(),
+                                                    Cow::Owned(alternative_probe),
                                                     learnable_profile,
                                                 ));
                                                 break;
                                             }
                                         }
-                                        winner.unwrap_or((primary, probe.as_ref(), None))
+                                        winner.unwrap_or((
+                                            primary,
+                                            Cow::Borrowed(probe.as_ref()),
+                                            None,
+                                        ))
                                     }
                                 }
-                                Err(reason) => (Outcome::Skipped { reason }, probe.as_ref(), None),
+                                Err(reason) => (
+                                    Outcome::Skipped { reason },
+                                    Cow::Borrowed(probe.as_ref()),
+                                    None,
+                                ),
                             };
                             if exploit_strategy == "native"
                                 && let Some(directory) = exploit_options.stage.as_deref()
@@ -2068,11 +2369,13 @@ fn run_with_policy(
                                     ),
                                 }
                             }
-                            if fix_options.enabled && matches!(outcome, Outcome::Verified { .. }) {
+                            let (outcome, looked) = session.as_installed(&winning_probe, outcome);
+                            second_look = looked;
+                            if fix_options.enabled && sought(&outcome) {
                                 fix = Some(prove_fix_with_progress(
                                     fix::Target::Http {
                                         session,
-                                        probe: winning_probe,
+                                        probe: &winning_probe,
                                     },
                                     finding,
                                     root,
@@ -2094,7 +2397,8 @@ fn run_with_policy(
                 // against the exact (tool, argument) pair that verified, not the open probe. A server
                 // that speaks only stdio is started behind the bridge when it does not listen.
                 Ok(plan::Plan::Mcp(probe)) => {
-                    let (outcome, proof) = verify_mcp(&mut http, root, finding, probe, fix_options);
+                    let (outcome, proof) =
+                        verify_mcp(&mut http, root, finding, probe, fix_options, &sought);
                     fix = proof;
                     outcome
                 }
@@ -2103,7 +2407,12 @@ fn run_with_policy(
                     match http.slots.get_mut(index).map(|(_, session)| session) {
                         Some(Ok(session)) => {
                             emit_verify_progress("app_ready", Some(finding), None);
-                            let outcome = match session.activate_sink(finding) {
+                            let activated = session.activate_sink(finding);
+                            let probe = &match &activated {
+                                Ok(()) => session.page_on_its_route(finding, probe),
+                                Err(_) => probe.clone(),
+                            };
+                            let outcome = match activated {
                                 Ok(()) => session.exercise_reflected_xss(probe),
                                 Err(reason) => Outcome::Skipped { reason },
                             };
@@ -2151,12 +2460,95 @@ fn run_with_policy(
                         },
                     }
                 }
+                Ok(plan::Plan::Library) => {
+                    let mut available: Vec<_> = library_recipes
+                        .lookup(root, finding)
+                        .into_iter()
+                        .map(|matched| {
+                            (
+                                matched.probe,
+                                Some((
+                                    matched.id,
+                                    matched.origin_fingerprint,
+                                    matched.origin_module,
+                                    matched.origin_export,
+                                )),
+                            )
+                        })
+                        .collect();
+                    if let Some(probe) = hints
+                        .get(&finding.fingerprint)
+                        .and_then(|hint| hint.library.as_ref())
+                    {
+                        available.push((probe.clone(), None));
+                    }
+                    let mut outcome = Outcome::Skipped {
+                        reason: "a data-only library import plan was not supplied or learned"
+                            .to_owned(),
+                    };
+                    for (probe, recipe_id) in available {
+                        let mut session = match library::Session::start(root, finding, &probe) {
+                            Ok(session) => session,
+                            Err(reason) => {
+                                outcome = Outcome::Skipped { reason };
+                                continue;
+                            }
+                        };
+                        emit_verify_progress("app_ready", Some(finding), None);
+                        let mut attempted = session.verify();
+                        if matches!(attempted, Outcome::Verified { .. }) {
+                            let reused_recipe = recipe_id.is_some();
+                            if let Some((id, origin_fingerprint, origin_module, origin_export)) = recipe_id {
+                                exploit_strategy = "recipe".to_owned();
+                                if let Outcome::Verified { poc, .. } = &mut attempted {
+                                    poc.evidence.push_str(&format!(
+                                        " The input maps were replayed from the private library recipe `{id}`, previously verified for finding `{origin_fingerprint}` through `{origin_module}#{origin_export}`."
+                                    ));
+                                }
+                                exploit_recipe = Some(id);
+                            } else {
+                                exploit_strategy = hint_strategy.to_owned();
+                            }
+                            if !reused_recipe
+                                && let Err(error) = library_recipes.record_verified(finding, &probe)
+                            {
+                                eprintln!(
+                                    "jsspector: verified library probe could not be saved privately: {error}"
+                                );
+                            }
+                            if fix_options.enabled {
+                                fix = Some(prove_fix_with_progress(
+                                    fix::Target::Library {
+                                        session: &mut session,
+                                    },
+                                    finding,
+                                    root,
+                                    &attempted,
+                                    fix_options,
+                                ));
+                            }
+                            outcome = attempted;
+                            break;
+                        }
+                        outcome = attempted;
+                    }
+                    outcome
+                }
             };
             let outcome = qualify_probe_budget(outcome);
+            let reach = reach::finished(&outcome);
+            let answers = reach::answers(&outcome);
+            let outcome = reach::with_its_sender(outcome, reach.as_ref());
             let result = Verdict {
                 fix,
                 exploit_strategy,
                 exploit_recipe,
+                reach,
+                answers,
+                given: reach::given(),
+                start: sandbox::start_told(),
+                arrives: arrives::finished(),
+                second_look,
                 ..verdict(finding, outcome)
             };
             let mut attributes = vec![
@@ -2172,6 +2564,21 @@ fn run_with_policy(
             if let Some(recipe) = &result.exploit_recipe {
                 attributes.push(("exploit_recipe", serde_json::Value::String(recipe.clone())));
             }
+            if let Some(reach) = &result.reach {
+                attributes.push(("reach", serde_json::json!(reach)));
+            }
+            if !result.given.is_empty() {
+                attributes.push(("given", serde_json::json!(result.given.len())));
+            }
+            if let Some(start) = &result.start {
+                attributes.push(("start", serde_json::json!(start)));
+            }
+            if let Some(arrives) = &result.arrives {
+                attributes.push(("arrives", serde_json::json!(arrives)));
+            }
+            if let Some(impact) = result.outcome.small_impact() {
+                attributes.push(("impact", serde_json::json!(impact)));
+            }
             emit_verify_progress_detailed(
                 "candidate_finished",
                 Some(finding),
@@ -2179,7 +2586,7 @@ fn run_with_policy(
                 Some(candidate_started.elapsed()),
                 &attributes,
             );
-            reproduced |= matches!(&result.outcome, Outcome::Verified { .. });
+            proven += usize::from(sought(&result.outcome));
             (index, result)
         })
         .collect();
@@ -2220,6 +2627,24 @@ struct HttpSessions {
     /// Launches that ran out of time once. A slow boot can be the host's load rather than the app,
     /// so such a launch gets one more try before it is remembered as failed.
     timed_out: Vec<String>,
+    /// Who is asked what an app lacks that does not say it plainly.
+    adviser: sandbox::Adviser,
+}
+
+/// The model that may be asked about an app that does not start; nobody where the run asks none.
+fn adviser(options: &fix::FixOptions) -> sandbox::Adviser {
+    if !fix::has_model(options) {
+        return sandbox::Adviser::default();
+    }
+    let options = options.clone();
+    sandbox::Adviser::new(move |system, prompt| {
+        fix::ask(
+            system,
+            prompt,
+            &options,
+            std::time::Duration::from_secs(180),
+        )
+    })
 }
 
 /// The index into `http` of the app session that serves `finding`'s route, freshly launched for
@@ -2232,21 +2657,31 @@ struct HttpSessions {
 /// already failed in this verification is not tried again: the slot gets its error at once. Shared
 /// by the HTTP and reflected-XSS dispatch, which both run the live application; the latter
 /// additionally drives a browser against its response.
+///
+/// An app that starts in none of the usual ways is started once more with what its output says that
+/// it lacks (see `sandbox::Session::start_again`).
 fn acquire_http_session(
     http: &mut HttpSessions,
     root: &std::path::Path,
     finding: &Finding,
 ) -> usize {
-    acquire_http_session_with(http, root, finding, None)
+    let index = acquire_http_session_with(http, root, finding, None, None);
+    let failed = match http.slots.get(index) {
+        Some((_, Err(error))) => error.clone(),
+        _ => return index,
+    };
+    acquire_http_session_with(http, root, finding, None, Some(&failed))
 }
 
 /// [`acquire_http_session`], launching `launch` in place of the app's own start command: how an MCP
-/// server that speaks only stdio is served, through the bridge, from its own package.
+/// server that speaks only stdio is served, through the bridge, from its own package. In the usual
+/// ways only, or, once those have `failed` with this error, with what the app lacks.
 fn acquire_http_session_with(
     http: &mut HttpSessions,
     root: &std::path::Path,
     finding: &Finding,
     launch: Option<&StdioLaunch>,
+    failed: Option<&str>,
 ) -> usize {
     let declared = finding
         .entry_at
@@ -2254,23 +2689,39 @@ fn acquire_http_session_with(
         .map_or(&finding.file, |at| &at.file);
     let declared = std::path::Path::new(declared);
     let app = launch.map_or_else(
-        || sandbox::app_dir(root, declared),
+        || sandbox::app_of(root, finding),
         |launch| launch.app.clone(),
     );
     let command = launch.map(|launch| launch.command.as_str());
     let key = sandbox::session_key(root, &app, declared);
     let gating = gating_env_sources(root, finding);
     let identity = sandbox::launch_identity(root, &app, Some(declared), &gating, command);
+    let existing = http.slots.iter().position(|(existing, _)| *existing == key);
+    // What started this app for an earlier finding starts it for this one.
+    let again = failed
+        .or_else(|| sandbox::started_by_rounds(&identity).then_some("it did not start as it is"))
+        .filter(|_| !sandbox::local_runtime_requested());
+    if let (Some(failed), None) = (failed, again) {
+        return place_session(http, existing, key, Err(failed.to_owned()));
+    }
     let runtime_started = Instant::now();
     emit_verify_progress("runtime_started", Some(finding), None);
-    let existing = http.slots.iter().position(|(existing, _)| *existing == key);
     if let Some(index) = existing
         && let Some(slot) = http.slots.get_mut(index)
         && let Ok(session) = &mut slot.1
     {
         session.teardown();
     }
-    if let Some((_, error)) = http.failed.iter().find(|(failed, _)| *failed == identity) {
+    // With what it lacks it is another launch, which fails or runs out of time for itself. So it is
+    // with a browser.
+    let mut launched = match again {
+        Some(_) => format!("{identity}, with what it lacks"),
+        None => identity.clone(),
+    };
+    if sandbox::needs_page_browser(finding) {
+        launched.push_str(", with a browser");
+    }
+    if let Some((_, error)) = http.failed.iter().find(|(it, _)| *it == launched) {
         let error = format!(
             "{error}\n(this launch already failed for an earlier candidate; not tried again)"
         );
@@ -2282,15 +2733,36 @@ fn acquire_http_session_with(
         );
         return place_session(http, existing, key, Err(error));
     }
+    let start_it = || match again {
+        Some(failed) => sandbox::Session::start_again(
+            &sandbox::Launch {
+                root,
+                app: &app,
+                entry: Some(declared),
+                gating_sources: &gating,
+                command,
+                identity: &identity,
+            },
+            failed,
+            &http.adviser,
+        ),
+        None => sandbox::Session::start_in(root, &app, Some(declared), &gating, command),
+    };
+    let start = || sandbox::with_browser_for(finding, start_it);
     if let Some(index) = existing {
         // Drop the old session before starting its replacement: a local session holds the
         // process-wide fixture lock until it is dropped, and the new one waits for that lock, so
         // starting it while the old one is still in the slot would wait forever.
+        let mut learned = None;
         if let Some(slot) = http.slots.get_mut(index) {
+            learned = slot.1.as_ref().ok().map(sandbox::Session::learned_routes);
             slot.1 = Err("relaunching".to_owned());
         }
-        let session = sandbox::Session::start_in(root, &app, Some(declared), &gating, command);
-        finish_launch(http, finding, &identity, &session, runtime_started);
+        let session = start();
+        if let (Ok(session), Some(learned)) = (&session, learned) {
+            session.knows_routes(learned);
+        }
+        finish_launch(http, finding, &launched, &session, runtime_started);
         return place_session(http, existing, key, session);
     }
     // Local verification plants process-global fixtures such as the `/tmp/jss-canary-read` fixtures
@@ -2306,8 +2778,8 @@ fn acquire_http_session_with(
         }
         http.slots.clear();
     }
-    let session = sandbox::Session::start_in(root, &app, Some(declared), &gating, command);
-    finish_launch(http, finding, &identity, &session, runtime_started);
+    let session = start();
+    finish_launch(http, finding, &launched, &session, runtime_started);
     place_session(http, None, key, session)
 }
 
@@ -2318,6 +2790,7 @@ fn place_session(
     key: std::path::PathBuf,
     session: Result<sandbox::Session, String>,
 ) -> usize {
+    reach::started_with(session.as_ref().map_or(&[], sandbox::Session::given));
     if let Some(index) = existing
         && let Some(slot) = http.slots.get_mut(index)
     {
@@ -2365,6 +2838,8 @@ struct StdioLaunch {
     /// The package directory, relative to the repository root.
     app: std::path::PathBuf,
     command: String,
+    /// The server listens nowhere (see [`stdio::only_stdio`]).
+    only: bool,
 }
 
 /// The package a file belongs to: its nearest ancestor directory with a `package.json`. A server
@@ -2397,21 +2872,31 @@ fn stdio_launch(root: &std::path::Path, finding: &Finding) -> Option<StdioLaunch
     let candidates = stdio::candidates(&root.join(&app), declared.strip_prefix(&app).ok());
     (!candidates.is_empty()).then(|| StdioLaunch {
         command: stdio::bridge_command(&candidates),
+        only: stdio::only_stdio(&root.join(&app)),
         app,
     })
 }
 
-/// One attempt at an MCP finding in a session started with `launch` (or the app's own start
-/// command): the exploit, and a fix proof against the exact call that verified.
+/// How an MCP server is started: as an app that listens, or behind the bridge; and once that has
+/// `failed` with this error, with what the server lacks.
+#[derive(Clone, Copy, Default)]
+struct McpStart<'a> {
+    bridge: Option<&'a StdioLaunch>,
+    failed: Option<&'a str>,
+}
+
+/// One attempt at an MCP finding in a session started like that: the exploit, and a fix proof against
+/// the exact call that verified.
 fn verify_mcp_once(
     http: &mut HttpSessions,
     root: &std::path::Path,
     finding: &Finding,
     probe: &plan::Probe,
     fix_options: &fix::FixOptions,
-    launch: Option<&StdioLaunch>,
+    sought: &dyn Fn(&Outcome) -> bool,
+    start: McpStart,
 ) -> (Outcome, Option<fix::FixOutcome>) {
-    let index = acquire_http_session_with(http, root, finding, launch);
+    let index = acquire_http_session_with(http, root, finding, start.bridge, start.failed);
     match http.slots.get_mut(index).map(|(_, session)| session) {
         Some(Ok(session)) => {
             emit_verify_progress("app_ready", Some(finding), None);
@@ -2421,7 +2906,7 @@ fn verify_mcp_once(
             };
             let outcome = session.qualify(outcome);
             let mut proof = None;
-            if fix_options.enabled && matches!(outcome, Outcome::Verified { .. }) {
+            if fix_options.enabled && sought(&outcome) {
                 let resolved = session
                     .resolved_mcp_probe()
                     .unwrap_or_else(|| probe.clone());
@@ -2457,33 +2942,99 @@ fn verify_mcp_once(
 /// listening over Streamable HTTP or the legacy event stream. When nothing listens — the app could
 /// not be launched as a server, or answered no MCP endpoint — it is a server that speaks only stdio,
 /// and is launched again behind the bridge, which serves it over HTTP (see [`stdio`]). Both reasons
-/// are kept when neither way worked.
+/// are kept when neither way worked: then each way is tried once more with what its output says that
+/// the server lacks, a token or a build of its own.
 fn verify_mcp(
     http: &mut HttpSessions,
     root: &std::path::Path,
     finding: &Finding,
     probe: &plan::Probe,
     fix_options: &fix::FixOptions,
+    sought: &dyn Fn(&Outcome) -> bool,
 ) -> (Outcome, Option<fix::FixOutcome>) {
-    let first = verify_mcp_once(http, root, finding, probe, fix_options, None);
-    let Outcome::Skipped { reason } = &first.0 else {
+    let mut once =
+        |start: McpStart| verify_mcp_once(http, root, finding, probe, fix_options, sought, start);
+    let launch = stdio_launch(root, finding);
+    let bridge = launch.as_ref();
+    // As an app that listens, such a server is another package: the website above it was installed and
+    // built for that, twelve minutes at the worst.
+    if launch.as_ref().is_some_and(|launch| launch.only) {
+        let first = once(McpStart {
+            bridge,
+            failed: None,
+        });
+        let Some(reason) = not_served(&first.0).map(str::to_owned) else {
+            return first;
+        };
+        let again = once(McpStart {
+            bridge,
+            failed: Some(&reason),
+        });
+        if not_served(&again.0).is_none() {
+            return again;
+        }
+        let told = sandbox::start_told();
+        let listening = once(McpStart::default());
+        if not_served(&listening.0).is_none() {
+            return listening;
+        }
+        sandbox::tell_start(told);
+        return again;
+    }
+    let first = once(McpStart::default());
+    let Some(reason) = not_served(&first.0).map(str::to_owned) else {
         return first;
     };
-    if !(reason.starts_with(LAUNCH_FAILED) || reason.contains(mcp::NO_ENDPOINT)) {
-        return first;
-    }
-    let Some(bridge) = stdio_launch(root, finding) else {
-        return first;
+    let both = |(outcome, proof)| match outcome {
+        Outcome::Skipped { reason: stdio } => {
+            let reason = format!("{stdio} (as an HTTP server: {reason})");
+            (Outcome::Skipped { reason }, proof)
+        }
+        verified => (verified, proof),
     };
-    match verify_mcp_once(http, root, finding, probe, fix_options, Some(&bridge)) {
-        (Outcome::Skipped { reason: stdio }, proof) => (
-            Outcome::Skipped {
-                reason: format!("{stdio} (as an HTTP server: {reason})"),
-            },
-            proof,
-        ),
-        verified => verified,
+    let mut last = first;
+    if bridge.is_some() {
+        let second = once(McpStart {
+            bridge,
+            failed: None,
+        });
+        let Some(stdio) = not_served(&second.0).map(str::to_owned) else {
+            return both(second);
+        };
+        let again = once(McpStart {
+            bridge,
+            failed: Some(&stdio),
+        });
+        if not_served(&again.0).is_none() {
+            return both(again);
+        }
+        last = both(again);
     }
+    if reason.starts_with(LAUNCH_FAILED) {
+        let told = sandbox::start_told();
+        let again = once(McpStart {
+            bridge: None,
+            failed: Some(&reason),
+        });
+        if not_served(&again.0).is_none() || bridge.is_none() {
+            return again;
+        }
+        // The reason that is reported is that of the server behind the bridge.
+        sandbox::tell_start(told);
+    }
+    last
+}
+
+/// Why an MCP server was never there to be attacked; `None` for one that was.
+fn not_served(outcome: &Outcome) -> Option<&str> {
+    let Outcome::Skipped { reason } = outcome else {
+        return None;
+    };
+    let away = reason.starts_with(LAUNCH_FAILED)
+        || reason.contains(mcp::NO_ENDPOINT)
+        || reason.starts_with(mcp::NOTHING_SAID)
+        || reason.starts_with(mcp::NOT_STARTED);
+    away.then_some(reason.as_str())
 }
 
 /// Applies the express-validator body requirements mined for one route. The payload field's own
@@ -2731,6 +3282,12 @@ fn verdict(finding: &Finding, outcome: Outcome) -> Verdict {
         fix: None,
         exploit_strategy: "native".to_owned(),
         exploit_recipe: None,
+        reach: None,
+        answers: Vec::new(),
+        given: Vec::new(),
+        start: None,
+        arrives: None,
+        second_look: None,
     }
 }
 
@@ -2770,6 +3327,8 @@ pub fn write_text(
                         diff,
                         attempts,
                         recipes,
+                        regression_test,
+                        test_suite,
                         ..
                     }) => {
                         let guided = if recipes.is_empty() {
@@ -2795,13 +3354,40 @@ pub fn write_text(
                             };
                             writeln!(out, "      {tint}{line}{reset}")?;
                         }
+                        match regression_test {
+                            RegressionTest::Proven {
+                                path,
+                                content,
+                                command,
+                                ..
+                            } => {
+                                writeln!(
+                                    out,
+                                    "    {green}✔ regression test{reset} {path} {dim}(fails without the fix, passes with it: {command}){reset}"
+                                )?;
+                                for line in content.lines() {
+                                    writeln!(out, "      {green}+{line}{reset}")?;
+                                }
+                            }
+                            RegressionTest::Unproven { reason }
+                            | RegressionTest::Unsupported { reason } => {
+                                writeln!(out, "    {dim}• no regression test: {reason}{reset}")?;
+                            }
+                        }
+                        writeln!(out, "    {dim}• {test_suite}{reset}")?;
                     }
                     Some(FixOutcome::Unproven {
-                        reason, attempts, ..
-                    }) => writeln!(
-                        out,
-                        "    {yellow}• fix unproven{reset} {dim}after {attempts} attempt(s): {reason}{reset}"
-                    )?,
+                        reason,
+                        attempts,
+                        test_suite,
+                        ..
+                    }) => {
+                        writeln!(
+                            out,
+                            "    {yellow}• fix unproven{reset} {dim}after {attempts} attempt(s): {reason}{reset}"
+                        )?;
+                        writeln!(out, "    {dim}• {test_suite}{reset}")?;
+                    }
                     Some(FixOutcome::Unsupported { reason }) => {
                         writeln!(out, "    {dim}• no fix: {reason}{reset}")?;
                     }
@@ -2831,10 +3417,212 @@ mod tests {
     use super::{
         ExploitEntryHint, ExploitHint, Reproduction, alternative_plan,
         apply_body_validator_fillers, enclosing_package, hinted_entry, hinted_method,
-        ordered_url_query_params, resolve_import_source, resolve_middleware_source,
-        resolve_module_source,
+        ordered_url_query_params, plan_hint_strategy, resolve_import_source,
+        resolve_middleware_source, resolve_module_source,
     };
     use jss_core::{Auth, Finding, Severity, SinkLoc, SourceLoc, TraceStep, VulnClass};
+
+    #[test]
+    fn supplied_plan_does_not_claim_ai_provenance() {
+        assert_eq!(plan_hint_strategy(None), "supplied");
+        assert_eq!(plan_hint_strategy(Some("manual")), "supplied");
+        assert_eq!(plan_hint_strategy(Some("ai")), "ai");
+    }
+
+    #[test]
+    fn an_upload_is_sent_to_the_route_beside_its_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("routes")).unwrap();
+        let storage = "const upload = multer({ storage: multer.diskStorage({\n  filename: (req, file, cb) => cb(null, file.originalname),\n}) });\n";
+        let plan = |route: &str| {
+            std::fs::write(
+                dir.path().join("routes/evidence.js"),
+                format!("{storage}{route}"),
+            )
+            .unwrap();
+            let finding = Finding {
+                file: "routes/evidence.js".to_owned(),
+                sink: SinkLoc {
+                    file: None,
+                    api: "multer.diskStorage".to_owned(),
+                    arg: String::new(),
+                    line: 1,
+                    col: 34,
+                },
+                class: VulnClass::UnrestrictedUpload,
+                severity: Severity::High,
+                confidence: "heuristic",
+                auth: Auth::NoneDetected,
+                function: "<module>".to_owned(),
+                entry: None,
+                entry_at: None,
+                source: SourceLoc {
+                    kind: "http",
+                    expr: "(req, file, cb) => cb(null, file.originalname)".to_owned(),
+                    line: 2,
+                    col: 13,
+                    inputs: Vec::new(),
+                },
+                stored_by: None,
+                trace: Vec::new(),
+                key: "k".to_owned(),
+                fingerprint: "f".to_owned(),
+            };
+            let recipes = super::exploit_recipes::Book::published(None, false);
+            let (_, plans, _) = super::first_plans(dir.path(), &[finding], &recipes);
+            match plans.into_iter().next().unwrap().unwrap() {
+                super::plan::Plan::Http(probe) => (probe.method, probe.path, probe.entry),
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(
+            plan("router.post('/:id/files', auth, upload.single('proof'), save);\n"),
+            (
+                super::plan::Method::Post,
+                "/{id}/files".to_owned(),
+                super::plan::Entry::Body(Some("proof".to_owned()))
+            )
+        );
+        // Without one the name of the file is the only guess.
+        let (_, path, _) = plan("module.exports = upload;\n");
+        assert_eq!(path, "/evidence");
+    }
+
+    #[test]
+    fn what_can_be_driven_is_known_without_a_container() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("server.js"),
+            "app.get('/files', (req, res) => res.send(fs.readFileSync(req.query.name)));\n",
+        )
+        .unwrap();
+        let finding = |entry: Option<&str>, kind: &'static str| Finding {
+            file: "server.js".to_owned(),
+            sink: SinkLoc {
+                file: None,
+                api: "fs.readFileSync".to_owned(),
+                arg: "req.query.name".to_owned(),
+                line: 1,
+                col: 42,
+            },
+            class: VulnClass::PathTraversal,
+            severity: Severity::High,
+            confidence: "heuristic",
+            auth: Auth::NoneDetected,
+            function: "GET /files".to_owned(),
+            entry: entry.map(str::to_owned),
+            entry_at: None,
+            source: SourceLoc {
+                kind,
+                expr: "req.query.name".to_owned(),
+                line: 1,
+                col: 42,
+                inputs: Vec::new(),
+            },
+            stored_by: None,
+            trace: Vec::<TraceStep>::new(),
+            key: "k".to_owned(),
+            fingerprint: "f".to_owned(),
+        };
+        let findings = [
+            finding(Some("GET /files"), "http"),
+            finding(None, "http"),
+            finding(None, "env"),
+        ];
+        let options = super::ExploitOptions::default();
+        let reasons = super::undrivable(dir.path(), &findings, &options);
+        assert_eq!(reasons.len(), 3);
+        assert_eq!(reasons[0], None);
+        // The verification itself gives the same reasons, and starts nothing for them.
+        let verdicts = super::run_configured(
+            dir.path(),
+            &findings[1..],
+            super::Missing::Fail,
+            &super::FixOptions::default(),
+            &options,
+        )
+        .unwrap();
+        for (verdict, reason) in verdicts.iter().zip(&reasons[1..]) {
+            let super::Outcome::Skipped { reason: given } = &verdict.outcome else {
+                panic!("{:?}", verdict.outcome);
+            };
+            assert_eq!(Some(given), reason.as_ref());
+        }
+        // What is installed for the one that can be driven: its own package, not the website above
+        // it, an app without a lock file from the root of its workspace, and an MCP server over stdio
+        // in its package, and also where the app starts when it can listen.
+        let write = |relative: &str, text: &str| {
+            let path = dir.path().join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let starts = r#"{"name":"it","scripts":{"start":"node server.js"}}"#;
+        write("package.json", starts);
+        write("package-lock.json", "{}");
+        write("server/package.json", starts);
+        write("server/package-lock.json", "{}");
+        write("space/package.json", r#"{"private":true}"#);
+        write("space/pnpm-workspace.yaml", "packages:\n  - apps/*\n");
+        write("space/pnpm-lock.yaml", "");
+        write("space/apps/api/package.json", starts);
+        write("space/server.js", "app.listen(1);\n");
+        write(
+            "tools/mcp/package.json",
+            r#"{"name":"mcp","bin":"index.js"}"#,
+        );
+        let stdio = "server.connect(new StdioServerTransport());\n";
+        write("tools/mcp/index.js", stdio);
+        write(
+            "tools/both/package.json",
+            r#"{"name":"both","bin":"index.js"}"#,
+        );
+        write("tools/both/index.js", stdio);
+        write("tools/both/http.js", "app.listen(1);\n");
+        let installs = |file: &str, entry: &str, kind| {
+            let mut finding = finding(Some(entry), kind);
+            finding.file = file.to_owned();
+            super::drives(dir.path(), &[finding], &options).remove(0)
+        };
+        for (file, entry, kind, folders, only) in [
+            ("server.js", "GET /files", "http", vec!["."], vec![]),
+            (
+                "server/routes/files.js",
+                "GET /files",
+                "http",
+                vec!["server"],
+                vec![],
+            ),
+            (
+                "space/apps/api/files.js",
+                "GET /files",
+                "http",
+                vec!["space"],
+                vec!["space/apps/api"],
+            ),
+            ("space/server.js", "GET /", "http", vec!["space"], vec![]),
+            (
+                "tools/mcp/index.js",
+                "MCP read",
+                "mcp",
+                vec!["tools/mcp"],
+                vec![],
+            ),
+            (
+                "tools/both/index.js",
+                "MCP read",
+                "mcp",
+                vec![".", "tools/both"],
+                vec![],
+            ),
+        ] {
+            let named = |list: Vec<&str>| list.into_iter().map(str::to_owned).collect();
+            let expected = super::Installs {
+                folders: named(folders),
+                only: named(only),
+            };
+            assert_eq!(installs(file, entry, kind), Ok(expected), "{file}");
+        }
+    }
 
     #[test]
     fn a_candidate_past_its_probe_budget_stops_probing_and_is_skipped() {
@@ -2964,6 +3752,7 @@ mod tests {
                 expr: "req.query.url".to_owned(),
                 line: 1,
                 col: 1,
+                inputs: Vec::new(),
             },
             stored_by: None,
             trace: Vec::<TraceStep>::new(),
@@ -2983,6 +3772,7 @@ mod tests {
                 siblings: [("mode".to_owned(), "raw".to_owned())]
                     .into_iter()
                     .collect(),
+                library: None,
             },
         )
         .unwrap();
@@ -3004,6 +3794,30 @@ mod tests {
             alternate.siblings,
             vec![("mode".to_owned(), "raw".to_owned())]
         );
+        // A JSON body keeps the type of a field, and a query takes the words.
+        let typed = |kind: &str| {
+            let siblings = [("on", "\u{2}true"), ("zip", "\u{2}\"00501\""), ("n", "7")];
+            let hint = ExploitHint {
+                method: None,
+                path: None,
+                entry: Some(ExploitEntryHint {
+                    kind: kind.to_owned(),
+                    name: Some("target".to_owned()),
+                }),
+                siblings: siblings
+                    .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                    .into(),
+                library: None,
+            };
+            let plan = super::plan::Plan::Http(original.clone());
+            let Some(super::plan::Plan::Http(probe)) = alternative_plan(&plan, &hint) else {
+                panic!("expected an HTTP alternative");
+            };
+            let values = probe.siblings.into_iter();
+            values.map(|(_, value)| value).collect::<Vec<_>>()
+        };
+        assert_eq!(typed("body"), ["7", "\u{2}true", "\u{2}\"00501\""]);
+        assert_eq!(typed("query"), ["7", "true", "00501"]);
     }
 
     #[test]
@@ -3095,6 +3909,7 @@ mod tests {
                 expr: "req.query.name".to_owned(),
                 line: 1,
                 col: 1,
+                inputs: Vec::new(),
             },
             stored_by: None,
             trace: Vec::<TraceStep>::new(),

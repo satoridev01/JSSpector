@@ -8,9 +8,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use jss_core::Auth;
+use jss_core::{Auth, VulnClass};
 use serde::Serialize;
 
+use crate::doors::Doors;
 use crate::scan::{ScanReport, ScanStatus};
 
 /// One entry point.
@@ -42,6 +43,9 @@ pub struct Route {
     /// first and last lines. It reaches the findings there, not the whole of `handler`.
     #[serde(skip)]
     pub lines: Option<(u32, u32)>,
+    /// The router that it is registered on, and its path from there.
+    #[serde(skip)]
+    pub on: Option<(String, String)>,
 }
 
 /// Links findings to the entry points that reach them: each route's handler is resolved to a
@@ -52,69 +56,30 @@ pub fn attach_entries(root: &Path, reports: &mut [ScanReport]) {
     let (scoped, routes): (Vec<Route>, Vec<Route>) = inventory(root, reports)
         .into_iter()
         .partition(|r| r.lines.is_some());
-    let modules: Vec<jss_core::ir::Module> = reports.iter().map(|r| r.module.clone()).collect();
+    let mut modules: Vec<jss_core::ir::Module> = reports.iter().map(|r| r.module.clone()).collect();
+    jss_core::ir::settle(&mut modules);
+    let modules = modules;
     let by_file: BTreeMap<&str, &jss_core::ir::Module> =
         modules.iter().map(|m| (m.file.as_str(), m)).collect();
     let graph = jss_core::ir::link(&modules);
-    // Weakest authentication first: a function reached from a public route and from an admin
-    // route is reachable without logging in.
-    let mut entries: Vec<(Auth, String, jss_core::ir::FunctionId, jss_core::EntryLoc)> = routes
-        .iter()
-        .flat_map(|route| {
-            std::iter::once((&route.handler_ref, route.auth))
-                .chain(
-                    route
-                        .handler_refs
-                        .iter()
-                        .map(|(handler, auth)| (handler, *auth)),
-                )
-                .filter_map(|(handler, auth)| {
-                    jss_core::ir::resolve_reference(&by_file, &route.file, handler).map(|target| {
-                        (
-                            auth,
-                            format!("{} {}", route.method, route.path),
-                            target,
-                            match &route.at {
-                                Some((file, line)) => jss_core::EntryLoc {
-                                    file: file.clone(),
-                                    line: *line,
-                                },
-                                None => jss_core::EntryLoc {
-                                    file: route.file.clone(),
-                                    line: route.line,
-                                },
-                            },
-                        )
-                    })
-                })
-        })
-        .collect();
-    entries.sort();
-    let roots: Vec<jss_core::ir::FunctionId> = entries
-        .iter()
-        .map(|(_, _, target, _)| target.clone())
-        .collect();
-    let labels: Vec<(String, Auth, jss_core::EntryLoc)> = entries
-        .into_iter()
-        .map(|(auth, label, _, at)| (label, auth, at))
-        .collect();
-    let reached = jss_core::ir::reachable(&graph, &roots);
-    // For a request-sourced finding, prefer the route that actually forwards the request object
-    // into the function reading it. A route whose call graph reaches the function only by passing a
-    // freshly constructed object (a background job rebuilding `{ query, body }`) does not deliver the
-    // attacker's `req.query.<field>` there, so it is not a genuine HTTP entry; fall back to plain
-    // reachability when no route forwards a request (nothing is lost that was linked before).
-    let reached_fwd = jss_core::ir::reachable_forwarding(&modules, &roots);
+    let closed = crate::declared::closed(reports);
+    let entries = crate::doors::entries(&routes, &by_file, &closed);
+    let doors = Doors::of(&modules, &graph, entries);
+    // Those that are left when the others settle what a finding is about.
+    let mut open: BTreeMap<Vec<usize>, Doors> = BTreeMap::new();
     let model = crate::taint::models::model();
     for report in reports.iter_mut() {
-        for finding in &mut report.findings {
-            let id = (finding.file.clone(), finding.function.clone());
-            let index = if finding.source.kind == "http" {
-                reached_fwd.get(&id).or_else(|| reached.get(&id))
-            } else {
-                reached.get(&id)
-            };
-            let Some((label, auth, at)) = index.and_then(|index| labels.get(*index)) else {
+        report.findings.retain_mut(|finding| {
+            let mut door = doors.to(finding);
+            if door.is_some_and(|door| door.settles(finding)) {
+                let numbers = doors.open_to(finding);
+                let left = open.entry(numbers).or_insert_with_key(|it| doors.only(it));
+                door = left.to(finding);
+                if door.is_none() {
+                    return false;
+                }
+            }
+            let Some(door) = door else {
                 // Browser-side data no route reaches: the page or the component it enters.
                 let kind: &str = finding.source.kind;
                 if model.page_kinds.iter().any(|k| k == kind) {
@@ -122,13 +87,18 @@ pub fn attach_entries(root: &Path, reports: &mut [ScanReport]) {
                 } else if model.props_kind.as_deref() == Some(kind) {
                     finding.entry = Some(format!("COMPONENT {}", finding.function));
                 }
-                continue;
+                return true;
             };
-            finding.entry = Some(label.clone());
-            finding.entry_at = Some(at.clone());
-            raise_auth(finding, *auth);
-        }
+            finding.entry = Some(door.label.clone());
+            finding.entry_at = Some(door.at.clone());
+            if door.label.starts_with("MCP ") {
+                read_as_a_tool_call(finding);
+            }
+            raise_auth(finding, door.auth);
+            true
+        });
     }
+    crate::components::name_pages(root, reports);
     // Inline handlers walked inside another function: the findings whose source and sink both
     // lie in the handler's lines (and in this file), weakest authentication first.
     let mut scoped = scoped;
@@ -159,9 +129,8 @@ pub fn attach_entries(root: &Path, reports: &mut [ScanReport]) {
                     .map(|function| (write.file.clone(), function.name.clone()))
             });
             let entry = writer
-                .and_then(|id| reached.get(&id))
-                .and_then(|index| labels.get(*index))
-                .map(|(label, _, _)| label.clone())
+                .and_then(|id| doors.reaching(&id))
+                .map(|door| door.label.clone())
                 .or_else(|| {
                     scoped
                         .iter()
@@ -204,11 +173,130 @@ pub fn attach_entries(root: &Path, reports: &mut [ScanReport]) {
             raise_auth(finding, route.auth);
         }
     }
+    // A client's handler given by name (`server.registerTool('read', options, readFile)`): the finding is
+    // reported where the handler is handed over, so it belongs to the registration that names it.
+    for report in reports.iter_mut() {
+        for finding in &mut report.findings {
+            if finding.entry.is_some() || finding.source.kind == "http" {
+                continue;
+            }
+            let Some(route) = routes
+                .iter()
+                .filter(|r| {
+                    r.file == finding.file
+                        && r.kind == finding.source.kind
+                        && r.handler_ref == finding.source.expr
+                        && r.line <= finding.source.line
+                })
+                .max_by_key(|r| r.line)
+            else {
+                continue;
+            };
+            finding.entry = Some(format!("{} {}", route.method, route.path));
+            finding.entry_at = Some(jss_core::EntryLoc {
+                file: route.file.clone(),
+                line: route.line,
+            });
+            raise_auth(finding, route.auth);
+        }
+    }
+    behind_a_global_check(reports, &graph, &by_file, &routes);
+    crate::tokens::one_check_for_each_key(reports);
+    crate::access::settle(root, reports);
+}
+
+/// `app.use(checkToken)` runs for every path, and `/` says nothing about a token. Such a finding gets a
+/// route registered after it, one that has a middleware of its own (which asks who it is) before
+/// others. Only where that check is alone: behind two of them, or on a route with a check of its own,
+/// nobody could say which one took a forged token.
+fn behind_a_global_check(
+    reports: &mut [ScanReport],
+    graph: &jss_core::ir::CallGraph,
+    by_file: &BTreeMap<&str, &jss_core::ir::Module>,
+    routes: &[Route],
+) {
+    let checks: BTreeSet<jss_core::ir::FunctionId> = reports
+        .iter()
+        .flat_map(|report| {
+            let checks = report.tokens.iter().filter(|call| !call.what.signs);
+            checks.map(|call| (report.rel_path.clone(), call.what.function.clone()))
+        })
+        .collect();
+    if checks.is_empty() {
+        return;
+    }
+    let looks_at_tokens = |route: &Route| {
+        let handlers = std::iter::once(&route.handler_ref);
+        let handlers = handlers.chain(route.handler_refs.iter().map(|(handler, _)| handler));
+        let roots: Vec<_> = handlers
+            .filter_map(|handler| jss_core::ir::resolve_reference(by_file, &route.file, handler))
+            .collect();
+        let reached = jss_core::ir::reachable(graph, &roots);
+        checks.iter().any(|check| reached.contains_key(check))
+    };
+    let guards: Vec<&Route> = routes
+        .iter()
+        .filter(|route| route.method == "USE" && looks_at_tokens(route))
+        .collect();
+    let [guard] = guards.as_slice() else {
+        return;
+    };
+    if guard.path != "/" {
+        return;
+    }
+    let (file, line) = match &guard.at {
+        Some((file, line)) => (file, *line),
+        None => (&guard.file, guard.line),
+    };
+    let mut behind: Vec<&Route> = routes
+        .iter()
+        .filter(|route| {
+            route.method == "GET"
+                && route.file == *file
+                && route.line > line
+                && route.path != "/"
+                && !route.path.contains(['{', '*'])
+        })
+        .collect();
+    behind.sort_by_key(|route| {
+        let own = |(handler, _): &(String, Auth)| handler != jss_core::ir::UNNAMED;
+        (!route.handler_refs.iter().any(own), route.line)
+    });
+    let Some(route) = behind.into_iter().find(|route| !looks_at_tokens(route)) else {
+        return;
+    };
+    for finding in reports.iter_mut().flat_map(|report| &mut report.findings) {
+        if finding.class == VulnClass::JwtForgery && finding.entry.as_deref() == Some("USE /") {
+            finding.entry = Some(format!("GET {}", route.path));
+            finding.entry_at = Some(jss_core::EntryLoc {
+                file: route.file.clone(),
+                line: route.line,
+            });
+        }
+    }
+}
+
+/// `function read(request) { request.params.arguments.path }` takes the call of a tool, whatever its
+/// parameter is called, when it is a tool's handler that calls it.
+fn read_as_a_tool_call(finding: &mut jss_core::Finding) {
+    let source = &mut finding.source;
+    let of_call = |input: &jss_core::InputLoc| {
+        input.part == "params" && input.path.first().is_some_and(|name| name == "arguments")
+    };
+    if source.kind != "http" || !source.inputs.first().is_some_and(of_call) {
+        return;
+    }
+    source.kind = "mcp";
+    for input in source.inputs.iter_mut().filter(|input| of_call(input)) {
+        input.part = "message";
+        input.path.insert(0, "params".to_owned());
+    }
+    finding.severity = crate::taint::models::model().cap("mcp", finding.severity);
 }
 
 /// A finding takes the stronger authentication of the entry that reaches it; an admin-only
 /// entry lowers its severity one level.
-fn raise_auth(finding: &mut jss_core::Finding, auth: Auth) {
+pub fn raise_auth(finding: &mut jss_core::Finding, auth: Auth) {
     if auth > finding.auth {
         if auth == Auth::Admin && finding.auth != Auth::Admin {
             finding.severity = match finding.severity {
@@ -317,6 +405,7 @@ pub fn inventory(root: &Path, reports: &[ScanReport]) -> Vec<Route> {
     }
 
     let mut routes = BTreeSet::new();
+    let mut described = Vec::new();
     let mut memo = BTreeMap::new();
     // A middleware-factory mount (`app.use('/mcp', createMcpProxy(base))`) becomes a `USE` entry on
     // the handler the factory returns, under every prefix the parent router is itself reachable at.
@@ -336,6 +425,7 @@ pub fn inventory(root: &Path, reports: &[ScanReport]) -> Vec<Route> {
                 kind: "http".to_owned(),
                 inputs: Vec::new(),
                 lines: None,
+                on: None,
             });
         }
     }
@@ -385,6 +475,14 @@ pub fn inventory(root: &Path, reports: &[ScanReport]) -> Vec<Route> {
                 .is_none()
                 .then(|| resolved.get(&(*file, entry.line, entry.method.as_str())))
                 .flatten();
+            let plugin = entry.kind == crate::taint::PLUGIN_ROUTE;
+            let object = entry.kind == crate::taint::OBJECT_ROUTE;
+            if plugin && handed_in.is_none() {
+                let receiver = entry.receiver.clone().unwrap_or_default();
+                if !parents.contains_key(&(file.to_string(), receiver)) {
+                    continue;
+                }
+            }
             let prefixes = match (handed_in, &entry.receiver) {
                 (Some(routers), _) => {
                     let mut all: Vec<(String, Auth)> = Vec::new();
@@ -414,17 +512,18 @@ pub fn inventory(root: &Path, reports: &[ScanReport]) -> Vec<Route> {
             let provider = resource_prefix(root, file, entry.line).unwrap_or_default();
             let autoload = autoload_prefix(&autoload_dirs, file).unwrap_or_default();
             for (prefix, mount_auth) in prefixes {
-                let full = if entry.kind == "http" || entry.kind == "file-route" {
-                    openapi_path(&join(&prefix, &join(&autoload, &join(&provider, &path))))
-                } else {
-                    path.clone()
-                };
+                let full =
+                    if matches!(entry.kind.as_str(), "http" | "file-route") || plugin || object {
+                        openapi_path(&join(&prefix, &join(&autoload, &join(&provider, &path))))
+                    } else {
+                        path.clone()
+                    };
                 let middleware_auth =
                     matches!(entry.kind.as_str(), "file-route" | "default-export")
                         .then(|| next_middleware_auth(&next_middleware, file, &full))
                         .unwrap_or_default();
                 let auth = entry.auth.max(mount_auth).max(middleware_auth);
-                routes.insert(Route {
+                let route = Route {
                     method: entry.method.clone(),
                     path: full,
                     file: file.to_string(),
@@ -448,7 +547,10 @@ pub fn inventory(root: &Path, reports: &[ScanReport]) -> Vec<Route> {
                         })
                         .collect(),
                     auth,
-                    kind: if entry.kind == "default-export" || entry.kind == "file-route" {
+                    kind: if matches!(entry.kind.as_str(), "default-export" | "file-route")
+                        || plugin
+                        || object
+                    {
                         "http".to_owned()
                     } else {
                         entry.kind.clone()
@@ -459,8 +561,26 @@ pub fn inventory(root: &Path, reports: &[ScanReport]) -> Vec<Route> {
                         .map(|(l, n)| format!("{l}.{n}"))
                         .collect(),
                     lines: entry.lines,
-                });
+                    on: entry.receiver.clone().map(|on| (on, entry.path.clone())),
+                };
+                match object {
+                    true => described.push(route),
+                    false => {
+                        routes.insert(route);
+                    }
+                }
             }
+        }
+    }
+    // `{ path: '/a', handler }` that a loop registers on a router is listed there, with its prefix.
+    for route in described {
+        let known = routes.iter().any(|known: &Route| {
+            known.file == route.file
+                && known.handler_ref == route.handler_ref
+                && known.path.ends_with(&route.path)
+        });
+        if !known {
+            routes.insert(route);
         }
     }
     routes.into_iter().collect()
@@ -948,11 +1068,18 @@ fn resolve_local(
     match report.module.imports.iter().find(|i| i.local == head) {
         Some(import) => {
             let target_file = import.resolved.as_ref()?;
-            let name = match (member, import.export.as_deref()) {
-                (Some(member), _) => member,
-                (None, export) => export.unwrap_or("default"),
-            };
-            locate_export(by_file, target_file, name, 0)
+            let export = import.export.as_deref().unwrap_or("default");
+            // `Notes.router` of an imported class: what its method returns.
+            if let Some(member) = member
+                && let Some((file, class)) = locate_export(by_file, target_file, export, 0)
+                && let Some(report) = by_file.get(file.as_str())
+                && let method = format!("{class}.{member}")
+                && report.module.functions.iter().any(|f| f.name == method)
+            {
+                let router = product(report, &method);
+                return Some((file, router));
+            }
+            locate_export(by_file, target_file, member.unwrap_or(export), 0)
         }
         // A local router, or what a local factory returns (`app.use('/x', makeRouter())`).
         None => Some((file.to_owned(), product(report, local))),

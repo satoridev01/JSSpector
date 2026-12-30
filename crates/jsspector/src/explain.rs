@@ -104,10 +104,8 @@ pub fn write_finding(
     paragraph(
         out,
         &format!(
-            "Data from `{}` ({}) {}: `{}({})`.",
-            f.source.expr,
-            f.source.kind,
-            rules::describe(f.class),
+            "{}: `{}({})`.",
+            rules::flow_summary(f),
             f.sink.api,
             f.sink.arg
         ),

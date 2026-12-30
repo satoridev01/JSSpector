@@ -195,7 +195,7 @@ for repo in "$@"; do
   child_report=""
   while [ "$child_attempt" -le 3 ]; do
     if [ -n "$revision" ]; then
-      run_isolated_child satori-v2 local "$source" \
+      run_isolated_child satori local "$source" \
         --playbook "$local_playbook" \
         --org "$organization" \
         --timeout 1800 \
@@ -203,7 +203,7 @@ for repo in "$@"; do
         --report \
         --visibility private
     else
-      run_isolated_child satori-v2 local "$source" \
+      run_isolated_child satori local "$source" \
         --playbook "$local_playbook" \
         --repo "$repo" \
         --org "$organization" \
@@ -232,7 +232,7 @@ for repo in "$@"; do
     # before judging assertions; otherwise a valid but still-RUNNING child is recorded as a failure.
     report_wait=0
     while [ "$report_wait" -lt 120 ]; do
-      report_json=$(satori-v2 report "$child_report" --org "$organization" --json 2>/dev/null || true)
+      report_json=$(satori report "$child_report" --org "$organization" --json 2>/dev/null || true)
       report_status=$(printf '%s' "$report_json" | jq --raw-output '.status // empty' 2>/dev/null)
       [ "$report_status" != "RUNNING" ] && [ -n "$report_status" ] && break
       report_wait=$((report_wait + 1))

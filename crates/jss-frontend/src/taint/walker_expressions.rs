@@ -3,6 +3,55 @@ use super::*;
 impl Walker<'_> {
     // ----- expressions ------------------------------------------------------------------
 
+    /// Walk a long string concatenation without recursing through every left operand.
+    /// Generated data modules can contain thousands of `a + b + c` terms, while each
+    /// individual operand may still contain executable code or a taint source.
+    fn addition(&mut self, root: &Expression<'_>, env: &mut Env) -> Option<Origin> {
+        let mut pending = vec![(root, false)];
+        let mut values: Vec<(Option<Origin>, bool, bool)> = Vec::new();
+        while let Some((expr, visited)) = pending.pop() {
+            if let Expression::BinaryExpression(binary) = expr.get_inner_expression()
+                && binary.operator == BinaryOperator::Addition
+            {
+                if !visited {
+                    pending.push((expr, true));
+                    pending.push((&binary.right, false));
+                    pending.push((&binary.left, false));
+                    continue;
+                }
+                let (Some((right, right_sql, right_html)), Some((left, left_sql, left_html))) =
+                    (values.pop(), values.pop())
+                else {
+                    return None;
+                };
+                let sqlish = left_sql || right_sql;
+                let htmlish = left_html || right_html;
+                let left = left.map(|mut origin| {
+                    origin.built = true;
+                    origin.sqlish |= sqlish;
+                    origin.htmlish |= htmlish;
+                    origin
+                });
+                let right = right.map(|mut origin| {
+                    origin.built = true;
+                    origin.sqlish |= sqlish;
+                    origin.htmlish |= htmlish;
+                    origin.prefix = false;
+                    origin.step(binary.span.start, "concatenated".to_owned())
+                });
+                let sum = union(left, right).map(Origin::into_text);
+                values.push((sum, sqlish, htmlish));
+            } else {
+                let mut parts = Vec::new();
+                literal_parts(expr, &mut parts);
+                let sqlish = parts.iter().any(|part| m().looks_like_sql(part));
+                let htmlish = parts.iter().any(|part| looks_like_markup(part));
+                values.push((self.expr(expr, env), sqlish, htmlish));
+            }
+        }
+        values.pop().and_then(|value| value.0)
+    }
+
     pub(super) fn expr_named(
         &mut self,
         expr: &Expression<'_>,
@@ -25,6 +74,32 @@ impl Walker<'_> {
                 self.argument(argument, env, Role::Plain);
             }
             return self.expr_named(wrapped, env, Some(name.clone()));
+        }
+        // `exports.show = asyncHandler(async (req, res) => ...)`: the function is `show`, behind
+        // the login that its wrapper asks for.
+        if let Some(name) = &name
+            && let Some((function, auth)) = named_by_wrapper(expr)
+        {
+            let outer = self.pending_wrapped.replace(Wrapped {
+                span: function.span(),
+                name: Some(name.clone()),
+                role,
+                auth,
+                by_constant: true,
+            });
+            let value = self.expr(expr, env);
+            self.pending_wrapped = outer;
+            return value;
+        }
+        // `exports.all = factory.getAll('notes')`: a handler, if that is what `getAll` makes.
+        if let (Some(name), Expression::CallExpression(call)) = (&name, expr.get_inner_expression())
+            && !self.summarize
+            && env.function == "<module>"
+            && let Some(maker) = callee_name(&call.callee)
+            && let head = maker.split('.').next().unwrap_or(&maker)
+            && (self.relative.contains_key(head) || self.function_names.contains(&maker))
+        {
+            self.facts.made.insert(name.clone(), maker);
         }
         if self.maybe_function(expr, env, name, role) {
             return None;
@@ -75,7 +150,7 @@ impl Walker<'_> {
                                     .is_empty()
                             });
                         origin.prefix = origin.prefix && leading;
-                        let origin = origin.step(
+                        let origin = origin.into_text().step(
                             expression.span().start,
                             "interpolated into a template".to_owned(),
                         );
@@ -91,33 +166,13 @@ impl Walker<'_> {
                 }
                 None
             }
+            Expression::BinaryExpression(binary) if binary.operator == BinaryOperator::Addition => {
+                self.addition(expr, env)
+            }
             Expression::BinaryExpression(binary) => {
-                let left = self.expr(&binary.left, env);
-                let right = self.expr(&binary.right, env);
-                if binary.operator == BinaryOperator::Addition {
-                    // Any literal text on either side: `'SELECT ...' + ' WHERE n = ' + x`.
-                    let mut parts = Vec::new();
-                    literal_parts(&binary.left, &mut parts);
-                    literal_parts(&binary.right, &mut parts);
-                    let sqlish = parts.iter().any(|t| m().looks_like_sql(t));
-                    let htmlish = parts.iter().any(|t| looks_like_markup(t));
-                    let left = left.map(|mut o| {
-                        o.built = true;
-                        o.sqlish |= sqlish;
-                        o.htmlish |= htmlish;
-                        o
-                    });
-                    let right = right.map(|mut o| {
-                        o.built = true;
-                        o.sqlish |= sqlish;
-                        o.htmlish |= htmlish;
-                        o.prefix = false;
-                        o.step(binary.span.start, "concatenated".to_owned())
-                    });
-                    union(left, right)
-                } else {
-                    None
-                }
+                self.expr(&binary.left, env);
+                self.expr(&binary.right, env);
+                None
             }
             Expression::LogicalExpression(logical) => {
                 let left = self.expr(&logical.left, env);
@@ -140,59 +195,7 @@ impl Walker<'_> {
                 }
                 union(left, right)
             }
-            Expression::ConditionalExpression(c) => {
-                self.expr(&c.test, env);
-                // `['jpg', 'png'].includes(ext(u)) ? ext(u) : 'jpg'`: the branch that repeats the
-                // checked expression is one of the listed values, even when that expression has
-                // no access path for a fact to hold on.
-                let echoed = self.allowlisted_echo(c);
-                let mask = |a: Option<Origin>, b: Option<Origin>| {
-                    union(
-                        a.filter(|_| echoed != Some(true)),
-                        b.filter(|_| echoed != Some(false)),
-                    )
-                };
-                // `ALLOWED.includes(x) ? x : 'id'`, `isInsideDir(home, p) ? p : null`: what the
-                // test establishes holds in its branch.
-                let mut held = Vec::new();
-                guards::facts(&c.test, true, &mut held);
-                self.predicate_facts(&c.test, true, &mut held);
-                let mut failed = Vec::new();
-                guards::facts(&c.test, false, &mut failed);
-                self.predicate_facts(&c.test, false, &mut failed);
-                // `flag ? (x = 'ls') : 0`, `flag ? check(x) : 0`: each branch on its own path,
-                // joined after.
-                if may_assign(&c.consequent)
-                    || may_assign(&c.alternate)
-                    || has_call(&c.consequent)
-                    || has_call(&c.alternate)
-                {
-                    let before = env.save();
-                    env.learn(held);
-                    let a = self.expr(&c.consequent, env);
-                    let then_path = env.save();
-                    env.restore(before);
-                    env.learn(failed);
-                    let b = self.expr(&c.alternate, env);
-                    env.join_with(&then_path);
-                    return mask(a, b);
-                }
-                let a = if held.is_empty() {
-                    self.expr(&c.consequent, env)
-                } else {
-                    let mut probe = env.clone();
-                    probe.learn(held);
-                    self.expr(&c.consequent, &mut probe)
-                };
-                let b = if failed.is_empty() {
-                    self.expr(&c.alternate, env)
-                } else {
-                    let mut probe = env.clone();
-                    probe.learn(failed);
-                    self.expr(&c.alternate, &mut probe)
-                };
-                mask(a, b)
-            }
+            Expression::ConditionalExpression(c) => self.conditional(c, env),
             Expression::AwaitExpression(a) => {
                 if let Expression::CallExpression(awaited) = a.argument.get_inner_expression() {
                     self.promised.insert((awaited.span.start, awaited.span.end));
@@ -214,6 +217,11 @@ impl Walker<'_> {
             }
             Expression::UnaryExpression(u) => {
                 self.expr(&u.argument, env);
+                if u.operator == UnaryOperator::Delete
+                    && let Some(member) = u.argument.get_inner_expression().as_member_expression()
+                {
+                    self.walk_write(member, None, env);
+                }
                 // `+x`, `-x`, `!x`, `typeof x`, `void x`, `~x`: none carries the string.
                 None
             }
@@ -224,6 +232,16 @@ impl Walker<'_> {
                 {
                     note_url_parts(id.name.as_str(), &assign.right, env);
                     self.note_record(id.name.as_str(), &assign.right, env);
+                    // `var server = null; ... server = http.createServer()`: a server as well.
+                    let made = match assign.right.get_inner_expression() {
+                        Expression::CallExpression(c) => callee_name(&c.callee),
+                        _ => None,
+                    };
+                    if made.is_some_and(|f| {
+                        has(&m().server_factories, f.rsplit('.').next().unwrap_or(&f))
+                    }) {
+                        self.servers.insert(id.name.as_str().to_owned());
+                    }
                 }
                 let name = match (&assign.left, assign.right.get_inner_expression()) {
                     // `module.exports = function runCommand() {}`: its own name, as exported.
@@ -273,8 +291,11 @@ impl Walker<'_> {
                                 None
                             }
                         }
-                        // `module.exports = router.all('/cors', h)`: exports `router`.
-                        right @ Expression::CallExpression(_) => self.registration_receiver(right),
+                        // `module.exports = router.all('/cors', h)`: exports `router`;
+                        // `exports.show = asyncHandler(async (req, res) => ...)`: the function.
+                        right @ Expression::CallExpression(_) => self
+                            .registration_receiver(right)
+                            .or_else(|| named_by_wrapper(right).and_then(|_| property.clone())),
                         _ => None,
                     };
                     let (head, rest) = key.split_once('.').unwrap_or((key.as_str(), ""));
@@ -311,6 +332,9 @@ impl Walker<'_> {
                             None => {}
                         }
                     }
+                    if let Some(name) = &export {
+                        self.note_key_constant(name, &assign.right);
+                    }
                     let local = local.or_else(|| chain_local.clone());
                     if let (Some(export), Some(local)) = (export, local) {
                         self.facts.exports.insert(export, local);
@@ -320,6 +344,7 @@ impl Walker<'_> {
                         && let Expression::ObjectExpression(object) =
                             assign.right.get_inner_expression()
                     {
+                        self.note_constants("default", object);
                         for property in &object.properties {
                             let ObjectPropertyKind::ObjectProperty(p) = property else {
                                 continue;
@@ -338,56 +363,13 @@ impl Walker<'_> {
                                     }
                                 }
                                 value => {
+                                    self.note_exported(&k, value, env);
                                     if let Some(file) = require_spec(value)
                                         .and_then(|spec| self.linking.resolve(&spec))
                                     {
                                         self.facts.exports.insert(k, format!("{NAMESPACE}{file}"));
                                     }
                                 }
-                            }
-                        }
-                        // A self-describing HTTP route-definition module:
-                        // `module.exports = { method: 'post', path: '/api/x', handler: (req, res) => {...} }`.
-                        // An index file collects these and registers each in a loop
-                        // (`app[def.method](def.path, def.handler)`), so the exported handler is an
-                        // anonymous HTTP entry reached at that method and path. The handler function is
-                        // walked (and named) by its property key, so the route resolves to it.
-                        if !self.summarize && !self.record_only {
-                            let model = m();
-                            let field = |keys: &[String]| {
-                                object.properties.iter().find_map(|property| {
-                                    let ObjectPropertyKind::ObjectProperty(p) = property else {
-                                        return None;
-                                    };
-                                    let name = prop_name(&p.key)?;
-                                    has(keys, &name).then_some((name, &p.value))
-                                })
-                            };
-                            if let Some((handler_key, handler_value)) =
-                                field(&model.route_handler_keys)
-                                && matches!(
-                                    handler_value.get_inner_expression(),
-                                    Expression::ArrowFunctionExpression(_)
-                                        | Expression::FunctionExpression(_)
-                                )
-                                && let Some(method) = field(&model.route_method_keys)
-                                    .and_then(|(_, value)| self.resolve_text(value, env))
-                                    .filter(|verb| is_http_verb(verb))
-                                && let Some(path) = field(&model.route_path_keys)
-                                    .and_then(|(_, value)| self.resolve_text(value, env))
-                                    .filter(|path| path.starts_with('/'))
-                            {
-                                self.facts.routes.push(RouteFact {
-                                    at: None,
-                                    receiver: None,
-                                    receiver_file: None,
-                                    method: method.to_ascii_uppercase(),
-                                    path,
-                                    handler: handler_key,
-                                    span: object.span,
-                                    auth: Auth::NoneDetected,
-                                    kind: "http",
-                                });
                             }
                         }
                     }
@@ -591,7 +573,43 @@ impl Walker<'_> {
                         self.routers.insert(target);
                     }
                 }
+                // `data = req.body`, and `data = { name: data.name }` after it.
+                if assign.operator.is_assign()
+                    && let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left
+                {
+                    if self.whole_request(&assign.right, env) {
+                        env.whole.insert(id.name.as_str().to_owned());
+                    } else {
+                        env.whole.remove(id.name.as_str());
+                    }
+                }
+                if assign.operator.is_assign() {
+                    self.keep_request(&assign.left, &assign.right, env);
+                }
                 self.assign_target(&assign.left, taint.clone(), env);
+                match &assign.left {
+                    // `at = at[k]`: a step of a walk along keys.
+                    AssignmentTarget::AssignmentTargetIdentifier(id)
+                        if assign.operator.is_assign() =>
+                    {
+                        self.walk_bind(id.name.as_str(), &assign.right, env);
+                    }
+                    left => {
+                        if let Some(member) = left
+                            .as_simple_assignment_target()
+                            .and_then(SimpleAssignmentTarget::as_member_expression)
+                        {
+                            self.walk_write(member, Some(&assign.right), env);
+                        }
+                    }
+                }
+                if assign.operator.is_assign()
+                    && let AssignmentTarget::AssignmentTargetIdentifier(id) = &assign.left
+                    && matches!(assign.right.get_inner_expression(), Expression::ObjectExpression(object)
+                        if object.properties.is_empty())
+                {
+                    env.plain_maps.insert(id.name.as_str().to_owned());
+                }
                 taint
             }
             Expression::ArrayExpression(array) => {
@@ -608,15 +626,17 @@ impl Walker<'_> {
                         ArrayExpressionElement::Elision(_) => None,
                         other => other.as_expression().and_then(|e| self.expr(e, env)),
                     };
+                    let spread = matches!(element, ArrayExpressionElement::SpreadElement(_));
                     let t = t.map(|mut o| {
                         o.dash_free |= ended;
-                        o
+                        if spread { o } else { o.boxed() }
                     });
                     taint = union(taint, t);
                 }
                 taint
             }
             Expression::ObjectExpression(object) => {
+                self.note_page(object);
                 let mut taint = None;
                 // Convention routers can declare middleware beside their handler rather than pass
                 // it positionally: `{ useMiddlewares: ["withAuthentication"], fn(req) { ... } }`.
@@ -637,23 +657,48 @@ impl Walker<'_> {
                     })
                     .max()
                     .unwrap_or_default();
-                // `{ parameters, handler: async (args) => ... }`: an LLM tool.
-                let tool = tool_object(object);
-                // `{ name: 'run-sql', parameters, handler }`: an entry named by the tool, and its
-                // handler by the entry.
-                let tool_entry = tool.and_then(|(_, spec)| {
-                    let tool_name = object.properties.iter().find_map(|property| {
+                // `{ parameters, handler: async (args) => ... }`: a tool.
+                if !self.linking.serving.is_empty() {
+                    for property in &object.properties {
+                        if let ObjectPropertyKind::ObjectProperty(p) = property
+                            && let Expression::ObjectExpression(inner) =
+                                p.value.get_inner_expression()
+                            && let Some(key) = prop_name(&p.key)
+                        {
+                            self.object_keys.insert(inner.span.start, key);
+                        }
+                    }
+                }
+                let mut tool = tool_object(
+                    object,
+                    self.linking,
+                    self.object_keys.get(&object.span.start).map(String::as_str),
+                    self.source,
+                );
+                if let Some(tool) = &mut tool
+                    && tool.name.is_none()
+                {
+                    // `name: TOOL_NAME`
+                    tool.name = object.properties.iter().find_map(|property| {
                         let ObjectPropertyKind::ObjectProperty(p) = property else {
                             return None;
                         };
-                        prop_name(&p.key)
-                            .is_some_and(|k| has(&spec.name_keys, &k))
-                            .then(|| match p.value.get_inner_expression() {
-                                Expression::StringLiteral(l) => l.value.as_str().map(str::to_owned),
-                                _ => None,
-                            })
-                            .flatten()
-                    })?;
+                        match p.value.get_inner_expression() {
+                            Expression::Identifier(id)
+                                if prop_name(&p.key)
+                                    .is_some_and(|k| has(&tool.spec.name_keys, &k)) =>
+                            {
+                                self.constant(id.name.as_str())
+                            }
+                            _ => None,
+                        }
+                    });
+                }
+                // `{ name: 'run-sql', parameters, handler }`: an entry named by the tool, and its
+                // handler by the entry.
+                let tool_entry = tool.as_ref().and_then(|tool| {
+                    let tool_name = tool.name.clone()?;
+                    let spec = tool.spec;
                     let entry = format!("{} {tool_name}", spec.kind.to_ascii_uppercase());
                     if !self.summarize && !self.record_only {
                         self.facts.routes.push(RouteFact {
@@ -662,7 +707,10 @@ impl Walker<'_> {
                             receiver_file: None,
                             method: spec.kind.to_ascii_uppercase(),
                             path: tool_name,
-                            handler: entry.clone(),
+                            handler: tool
+                                .reference
+                                .and_then(callee_name)
+                                .unwrap_or_else(|| entry.clone()),
                             span: object.span,
                             auth: Auth::NoneDetected,
                             kind: spec.kind.as_str(),
@@ -670,6 +718,16 @@ impl Walker<'_> {
                     }
                     Some(entry)
                 });
+                let route = match &tool {
+                    Some(_) => None,
+                    None => self.route_object(object, env),
+                };
+                if let Some(route) = &route
+                    && !self.summarize
+                    && !self.record_only
+                {
+                    self.record_route_object(route, object.span, configured_auth);
+                }
                 for property in &object.properties {
                     let t = match property {
                         ObjectPropertyKind::ObjectProperty(p) => {
@@ -679,19 +737,49 @@ impl Walker<'_> {
                                 self.expr(key, env);
                             }
                             let name = prop_name(&p.key);
-                            if let (Some((handler, spec)), Some(key)) = (tool, name.as_deref())
-                                && key == handler
-                                && self.maybe_function(
-                                    &p.value,
-                                    env,
-                                    tool_entry.clone().or_else(|| name.clone()),
-                                    Role::Client(
-                                        spec.kind.as_str(),
-                                        spec.params.as_deref().map_or(Params::First, Params::parse),
-                                    ),
-                                )
+                            if let Some(route) = &route
+                                && route.written.is_some()
+                                && name == route.written
                             {
+                                self.route_handler(&p.value, &route.handler, configured_auth, env);
                                 continue;
+                            }
+                            if let (Some(tool), Some(key)) = (&tool, name.as_deref())
+                                && key == tool.handler
+                            {
+                                let kind = tool.spec.kind.as_str();
+                                let role = Role::Client(kind, tool.params);
+                                let named = tool_entry.clone().or_else(|| name.clone());
+                                self.pending_scalars.set(tool.scalars);
+                                let walked =
+                                    self.maybe_function(&p.value, env, named.clone(), role);
+                                self.pending_scalars.set(false);
+                                if walked {
+                                    continue;
+                                }
+                                // `handler: guard(async (args) => ...)`
+                                if let Some(function) = wrapped_handler(&p.value, role) {
+                                    self.pending_wrapped = Some(Wrapped {
+                                        span: function.span(),
+                                        name: named,
+                                        role,
+                                        auth: Auth::NoneDetected,
+                                        by_constant: false,
+                                    });
+                                    self.expr(&p.value, env);
+                                    self.pending_wrapped = None;
+                                    continue;
+                                }
+                                // `handler: readFile`
+                                if tool.reference.is_some() {
+                                    self.handler_by_name(
+                                        &p.value,
+                                        kind,
+                                        tool.params,
+                                        object.span,
+                                        env,
+                                    );
+                                }
                             }
                             // `devServer: { before: [(req, res, next) => ...] }`: middleware a
                             // server runs, listed in its options.
@@ -808,9 +896,12 @@ impl Walker<'_> {
                                 }
                             }
                         }
-                        ObjectPropertyKind::SpreadProperty(s) => self.expr(&s.argument, env),
+                        ObjectPropertyKind::SpreadProperty(s) => {
+                            taint = union(taint, self.expr(&s.argument, env));
+                            continue;
+                        }
                     };
-                    taint = union(taint, t);
+                    taint = union(taint, t.map(Origin::boxed));
                 }
                 taint
             }
@@ -820,7 +911,8 @@ impl Walker<'_> {
                 // `new StreamableHTTPServerTransport(..)`: lifts a pack's local cap repo-wide.
                 if !self.summarize
                     && let Some(name) = callee_name(&new.callee)
-                    && m().local_caps.iter().any(|c| has(&c.unless_new, &name))
+                    && (m().local_caps.iter().any(|c| has(&c.unless_new, &name))
+                        || m().servers.iter().any(|s| has(&s.new, &name)))
                 {
                     self.facts.constructed.insert(name);
                 }
@@ -884,6 +976,9 @@ impl Walker<'_> {
                         env,
                     );
                 }
+                if !self.summarize && !self.record_only {
+                    self.note_handed(&new.callee, &new.arguments, env);
+                }
                 // `new Executor(config)`: what the constructor's fields reach in any method;
                 // `new this(basic)` in a static factory: the class's own constructor.
                 let class = match (&callee, new.callee.get_inner_expression()) {
@@ -907,11 +1002,19 @@ impl Walker<'_> {
                 // text form is percent-encoded (what `.get()` reads back is not).
                 match &callee {
                     Callee::Global(name) if has(&m().pass_globals, name) => {
-                        taints.iter().flatten().next().cloned().map(|mut o| {
+                        // `new URL('/login', request.url)`: of the base only its host is left.
+                        if has(&m().url_classes, name)
+                            && let Some(Some(base)) = taints.get_mut(1)
+                        {
+                            base.inputs = base.inputs.below(&Step::Host);
+                        }
+                        let parts = taints.iter().fold(None, |all, t| union(all, t.clone()));
+                        parts.map(|mut o| {
                             if has(&m().encoding_constructors, name) {
                                 o.escaped |= ENCODED;
                             }
-                            o.step(new.span.start, format!("through new {name}()"))
+                            o.into_text()
+                                .step(new.span.start, format!("through new {name}()"))
                         })
                     }
                     _ => None,
@@ -981,6 +1084,63 @@ impl Walker<'_> {
         }
     }
 
+    /// `test ? a : b`. Apart from [`Self::expr_inner`], whose frame every level of nested expressions
+    /// holds: it keeps the state of both paths.
+    #[inline(never)]
+    fn conditional(
+        &mut self,
+        c: &oxc_ast::ast::ConditionalExpression<'_>,
+        env: &mut Env,
+    ) -> Option<Origin> {
+        self.expr(&c.test, env);
+        // `['jpg', 'png'].includes(ext(u)) ? ext(u) : 'jpg'`: the branch that repeats the
+        // checked expression is one of the listed values, even when that expression has
+        // no access path for a fact to hold on.
+        let echoed = self.allowlisted_echo(c);
+        let mask = |a: Option<Origin>, b: Option<Origin>| {
+            union(
+                a.filter(|_| echoed != Some(true)),
+                b.filter(|_| echoed != Some(false)),
+            )
+        };
+        // `ALLOWED.includes(x) ? x : 'id'`, `isInsideDir(home, p) ? p : null`: what the
+        // test establishes holds in its branch.
+        let held = self.facts_of(&c.test, true, env);
+        let failed = self.facts_of(&c.test, false, env);
+        // `flag ? (x = 'ls') : 0`, `flag ? check(x) : 0`: each branch on its own path,
+        // joined after.
+        if may_assign(&c.consequent)
+            || may_assign(&c.alternate)
+            || has_call(&c.consequent)
+            || has_call(&c.alternate)
+        {
+            let before = env.save();
+            env.learn(held);
+            let a = self.expr(&c.consequent, env);
+            let then_path = env.save();
+            env.restore(before);
+            env.learn(failed);
+            let b = self.expr(&c.alternate, env);
+            env.join_with(&then_path);
+            return mask(a, b);
+        }
+        let a = if held.is_empty() {
+            self.expr(&c.consequent, env)
+        } else {
+            let mut probe = env.clone();
+            probe.learn(held);
+            self.expr(&c.consequent, &mut probe)
+        };
+        let b = if failed.is_empty() {
+            self.expr(&c.alternate, env)
+        } else {
+            let mut probe = env.clone();
+            probe.learn(failed);
+            self.expr(&c.alternate, &mut probe)
+        };
+        mask(a, b)
+    }
+
     /// Walks a JSX element: raw-HTML props are sinks; expressions and children are walked.
     pub(super) fn jsx_element(&mut self, element: &oxc_ast::ast::JSXElement<'_>, env: &mut Env) {
         use oxc_ast::ast::{JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXElementName};
@@ -1011,7 +1171,9 @@ impl Walker<'_> {
                                 tag.and_then(|t| m().url_attribute(t, name).map(|s| (t, s)))
                             {
                                 // `<a href={url}>`, `<embed src={href}>`
-                                if let Some(origin) = self.expr(expr, env) {
+                                if let Some(origin) = self.expr(expr, env)
+                                    && !self.linking.jsx_urls_checked
+                                {
                                     self.url_sink(
                                         sink,
                                         format!("<{tag} {name}>"),
@@ -1106,8 +1268,11 @@ impl Walker<'_> {
     }
 
     /// A NoSQL query argument that JSON or qs can turn into `{ "$ne": null }`: the value itself
-    /// (`find(req.body.filter)`), or a value written in a literal query
-    /// (`find({ email: req.body.email })`).
+    /// (`find(req.body.filter)`), a value written in a literal query
+    /// (`find({ email: req.body.email })`), or in one that is put together step by step
+    /// (`query.email = req.body.email; find(query)`). Not a field that is only set when the client
+    /// sends the parameter (`if (status) query.status = status`): without the parameter the query
+    /// gives everything that an operator could.
     pub(super) fn object_query(
         &mut self,
         index: usize,
@@ -1122,13 +1287,119 @@ impl Walker<'_> {
         );
         let from_fields = arg
             .filter(|_| literal)
-            .and_then(|arg| self.query_values(arg, env, 0));
+            .and_then(|arg| self.query_values(arg, env, 0))
+            .or_else(|| {
+                let Expression::Identifier(id) = arg?.get_inner_expression() else {
+                    return None;
+                };
+                let fields = env.fields.get(id.name.as_str())?.iter();
+                let optional = env.optional.get(id.name.as_str());
+                fields
+                    .filter(|(key, _)| key.as_str() != REST_FIELD && !is_no_filter(key))
+                    .filter(|(key, _)| !optional.is_some_and(|names| names.contains(*key)))
+                    .map(|(_, origin)| origin)
+                    .find(|o| !o.built && o.object)
+                    .cloned()
+            });
         let direct = taints
             .get(index)
             .cloned()
             .flatten()
             .filter(|o| !o.built && o.object && !literal);
         from_fields.or(direct)
+    }
+
+    /// The request data behind an id that was made a number or passed a check: `Number(req.params.id)`,
+    /// `new ObjectId(id)`, `id` after `if (!isUUID(id)) return`. Whoever asks still chooses the record.
+    pub(super) fn id_behind(&mut self, expr: &Expression<'_>, env: &Env) -> Option<Origin> {
+        let last = |name: String| name.rsplit('.').next().unwrap_or_default().to_owned();
+        let mut inner = expr.get_inner_expression();
+        for _ in 0..3 {
+            let Some(converted) = converted(inner) else {
+                break;
+            };
+            inner = converted;
+        }
+        let read = match inner {
+            // `c.req.param('id')`
+            Expression::CallExpression(call) => {
+                guards::path_key(&call.callee).is_some_and(|name| last(name) == "param")
+            }
+            other => guards::path_key(other).is_some(),
+        };
+        if !read {
+            return None;
+        }
+        let mut probe = env.clone();
+        probe.clean.clear();
+        for (name, origin) in &env.ids {
+            let held = probe.vars.entry(name.clone());
+            held.or_insert_with(|| origin.clone());
+        }
+        self.expr(inner, &mut probe)
+    }
+
+    /// The id in a filter that names a record by it and says nothing of an owner (see
+    /// [`ArgRule::Record`]).
+    pub(super) fn record_by_id(
+        &mut self,
+        index: usize,
+        arguments: &[Argument<'_>],
+        taints: &[Option<Origin>],
+        env: &Env,
+    ) -> Option<Origin> {
+        let argument = arguments.get(index)?.as_expression()?;
+        match argument.get_inner_expression() {
+            Expression::ObjectExpression(_) => {
+                let filter = object_prop(argument, &["where"]).unwrap_or(argument);
+                let Expression::ObjectExpression(filter) = filter.get_inner_expression() else {
+                    return None;
+                };
+                let mut id = None;
+                for property in &filter.properties {
+                    let ObjectPropertyKind::ObjectProperty(property) = property else {
+                        return None;
+                    };
+                    let name = prop_name(&property.key)?;
+                    if crate::access::owner_name(&name) {
+                        return None;
+                    }
+                    if crate::access::id_name(&name) {
+                        let value = object_prop(&property.value, &["equals", "$eq"]);
+                        let value = value.unwrap_or(&property.value);
+                        let mut probe = env.clone();
+                        let taint = self.expr(value, &mut probe);
+                        id = id.or(taint).or_else(|| self.id_behind(value, env));
+                    }
+                }
+                id
+            }
+            // Drizzle: `.where(eq(notes.id, id))`.
+            Expression::CallExpression(call) => {
+                let named = |expr: &Expression<'_>| guards::path_key(expr);
+                let equals = named(&call.callee).is_some_and(|name| name == "eq");
+                let column = call.arguments.first().and_then(Argument::as_expression);
+                let column = column.and_then(named)?;
+                let column = column.rsplit_once('.').map(|(_, column)| column)?;
+                let value = call.arguments.get(1).and_then(Argument::as_expression)?;
+                (equals && crate::access::id_name(column)).then(|| {
+                    let mut probe = env.clone();
+                    let taint = self.expr(value, &mut probe);
+                    taint.or_else(|| self.id_behind(value, env))
+                })?
+            }
+            // Knex: `.where('id', id)`.
+            Expression::StringLiteral(column) => {
+                let column = column.value.as_str()?;
+                let column = column.rsplit('.').next().unwrap_or(column);
+                let value = arguments.get(index + 1)?.as_expression()?;
+                crate::access::id_name(column).then(|| {
+                    let taint = taints.get(index + 1).cloned().flatten();
+                    taint.or_else(|| self.id_behind(value, env))
+                })?
+            }
+            _ => None,
+        }
     }
 
     /// The first value of a query written as a literal (`{ email: x }`, an aggregation
@@ -1151,7 +1422,7 @@ impl Walker<'_> {
                     .iter()
                     .find_map(|property| match property {
                         ObjectPropertyKind::ObjectProperty(p)
-                            if prop_name(&p.key).is_some_and(|k| has(&m().orm_options, &k))
+                            if prop_name(&p.key).is_some_and(|k| is_no_filter(&k))
                                 || literal_comparison(&p.value) =>
                         {
                             None
@@ -1258,16 +1529,23 @@ impl Walker<'_> {
                     // A method value (`{ list: async (req) => {...} }`) carries no data taint,
                     // and the object's own walk already analyzes it under its property name;
                     // re-walking it here as an anonymous function would only duplicate its
-                    // findings under the enclosing scope's owner.
-                    if is_function_value(&p.value) {
+                    // findings under the enclosing scope's owner. The same for one in a wrapper.
+                    if is_function_value(&p.value) || named_by_wrapper(&p.value).is_some() {
                         continue;
                     }
                     let mut probe = env.clone();
                     let Some(origin) = self.expr(&p.value, &mut probe) else {
+                        // Written behind what a spread brought, it takes its place.
+                        if let Some(key) = prop_name(&p.key) {
+                            fields.remove(&key);
+                        }
                         continue;
                     };
-                    let key = prop_name(&p.key).unwrap_or_else(|| REST_FIELD.to_owned());
-                    add(&mut fields, key, origin);
+                    match prop_name(&p.key) {
+                        Some(key) => add(&mut fields, key, origin),
+                        // Read under any name, it is the value itself.
+                        None => add(&mut fields, REST_FIELD.to_owned(), origin.boxed()),
+                    }
                 }
                 ObjectPropertyKind::SpreadProperty(spread) => {
                     for (key, origin) in self.spread_fields(&spread.argument, env) {
@@ -1353,11 +1631,12 @@ impl Walker<'_> {
                 self.ctor_params.insert(at, class);
             }
             self.field_of.insert(at, KEYS_FIELD.to_owned());
-            let mut keyed = keys;
+            let mut keyed = keys.with_inputs(Inputs::default());
             keyed.span = expr.span();
             return Some(keyed);
         }
-        Some(keys)
+        // The value would have to be a name in the request.
+        Some(keys.with_inputs(Inputs::default()))
     }
 
     /// Stores `value` in what `target` names, as a weak update (`args.push(x)`,
@@ -1391,6 +1670,7 @@ impl Walker<'_> {
                         let Some(class) = self.current_class.clone() else {
                             return;
                         };
+                        self.land(&class, &field, &value);
                         let value = value.step(at, format!("stored in `this.{field}`"));
                         let fields = self.class_fields.entry(class).or_default();
                         let merged = union(fields.get(&field).cloned(), Some(value));
@@ -1415,6 +1695,107 @@ impl Walker<'_> {
         }
     }
 
+    /// A plain object's inherited `__proto__` makes `if (!map[key])` skip initialization.
+    /// Both `map[key][field] = value` and `map[key].field = value` then write to the global
+    /// prototype. This structural candidate does not require the source to be a known HTTP
+    /// request, so its origin says `dynamic-key` when the outer key has no known taint.
+    fn inherited_plain_map_write(
+        &mut self,
+        member: &oxc_ast::ast::MemberExpression<'_>,
+        env: &Env,
+    ) {
+        if self.summarize || self.record_only {
+            return;
+        }
+        let Expression::ComputedMemberExpression(first) = member.object().get_inner_expression()
+        else {
+            return;
+        };
+        let Expression::Identifier(map) = first.object.get_inner_expression() else {
+            return;
+        };
+        if !env.plain_maps.contains(map.name.as_str()) {
+            return;
+        }
+        let Some(key) = guards::path_key(&first.expression) else {
+            return;
+        };
+        if env.clean.contains(&key)
+            || self.walks.checks_inherited()
+            || self.counts(&key)
+            || self.constants.contains_key(&key)
+            || !env
+                .inherited_map_keys
+                .contains(&(map.name.as_str().to_owned(), key))
+        {
+            return;
+        }
+        let mut probe = env.clone();
+        let outer_key = self.expr(&first.expression, &mut probe);
+        // The ordinary nested-write rule already reports two tainted computed keys.
+        if let oxc_ast::ast::MemberExpression::ComputedMemberExpression(second) = member
+            && outer_key.is_some()
+            && self.expr(&second.expression, &mut probe).is_some()
+        {
+            return;
+        }
+        let severity = if outer_key.is_some() {
+            Severity::Medium
+        } else {
+            Severity::Low
+        };
+        let origin =
+            outer_key.unwrap_or_else(|| Origin::source("dynamic-key", first.expression.span()));
+        self.emit(
+            RawFinding {
+                class: VulnClass::PrototypePollution,
+                severity,
+                api: format!("{}[key][property] =", map.name.as_str()),
+                arg: first.expression.span(),
+                call: member.span(),
+                function: env.owner.clone(),
+                origin,
+                ext: None,
+                auth: Auth::NoneDetected,
+                start: false,
+            },
+            env,
+        );
+    }
+
+    /// `this.request = request` in a class: the field keeps the request object for the class's
+    /// other methods, which read it as the request.
+    fn keep_request(&mut self, target: &AssignmentTarget<'_>, value: &Expression<'_>, env: &Env) {
+        let Some(member) = target
+            .as_simple_assignment_target()
+            .and_then(SimpleAssignmentTarget::as_member_expression)
+        else {
+            return;
+        };
+        if let Expression::ThisExpression(_) = member.object().get_inner_expression()
+            && let (Some(class), Some(field)) = (self.current_class.clone(), own_field(member))
+            && let Some(kind) = self.request_kind(value.get_inner_expression(), env)
+        {
+            self.class_requests
+                .entry(class)
+                .or_default()
+                .insert(field, kind);
+        }
+    }
+
+    /// The request a field of this class keeps (`this.request`, `this.#request`).
+    pub(super) fn kept_request(&self, expr: &Expression<'_>) -> Option<&'static str> {
+        let member = expr.get_inner_expression().as_member_expression()?;
+        if !matches!(
+            member.object().get_inner_expression(),
+            Expression::ThisExpression(_)
+        ) {
+            return None;
+        }
+        let fields = self.class_requests.get(self.current_class.as_ref()?)?;
+        fields.get(&own_field(member)?).copied()
+    }
+
     pub(super) fn assign_target(
         &mut self,
         target: &AssignmentTarget<'_>,
@@ -1426,6 +1807,7 @@ impl Walker<'_> {
                 let taint =
                     taint.map(|o| o.step(id.span.start, format!("assigned to `{}`", id.name)));
                 env.fields.remove(id.name.as_str());
+                env.optional.remove(id.name.as_str());
                 env.bind(id.name.as_str(), taint);
                 // `file = other`: no longer built from what it was.
                 env.derived.remove(id.name.as_str());
@@ -1438,11 +1820,13 @@ impl Walker<'_> {
             AssignmentTarget::ObjectAssignmentTarget(_)
             | AssignmentTarget::ArrayAssignmentTarget(_) => {
                 let mut names = Vec::new();
-                assignment_target_names(target, &mut names);
-                for name in names {
-                    let taint = taint
-                        .clone()
-                        .map(|o| o.step(target.span().start, format!("assigned to `{name}`")));
+                assignment_target_names(target, &[], &mut names);
+                for (name, way) in names {
+                    let taint = taint.clone().map(|o| {
+                        way.iter()
+                            .fold(o, |o, step| o.below(step))
+                            .step(target.span().start, format!("assigned to `{name}`"))
+                    });
                     env.fields.remove(&name);
                     env.bind(&name, taint);
                     env.derived.remove(&name);
@@ -1456,16 +1840,21 @@ impl Walker<'_> {
                     .as_simple_assignment_target()
                     .and_then(SimpleAssignmentTarget::as_member_expression)
                 {
+                    self.inherited_plain_map_write(member, env);
                     // `job.name = req.body.name`: what a guard said about `job.name` is gone.
                     // `properties["post-type"] = type` (server data, on every path): that field
                     // of the object is clean now, whatever the rest of it holds.
                     if let Some(key) = guards::member_key(member) {
                         env.forget(&key);
+                        env.unrelate(&key);
                         if taint.is_none()
-                            && env.branch == 0
                             && let Some((root, _)) = key.split_once('.')
-                            && env.vars.contains_key(root)
-                            && !env.requests.contains_key(root)
+                            // `req.body.userId = token.id`: on this path, whatever the client sent.
+                            // Not `req.body = parse(text)`.
+                            && (env.of_request(&key).is_some_and(|at| at.contains('.'))
+                                || env.branch == 0
+                                    && env.vars.contains_key(root)
+                                    && !env.requests.contains_key(root))
                         {
                             env.clean.insert(key);
                         }
@@ -1537,10 +1926,11 @@ impl Walker<'_> {
                     if let (Expression::ThisExpression(_), Some(class), Some(field)) = (
                         member.object().get_inner_expression(),
                         self.current_class.clone(),
-                        member
-                            .static_property_name()
-                            .and_then(|p| p.as_str().map(str::to_owned)),
+                        own_field(member),
                     ) {
+                        if let Some(origin) = &taint {
+                            self.land(&class, &field, origin);
+                        }
                         let fields = self.class_fields.entry(class).or_default();
                         match taint {
                             Some(origin) => {
@@ -1554,6 +1944,14 @@ impl Walker<'_> {
                             None => {}
                         }
                         return;
+                    }
+                    // `this.result.html = html`: a part of what the class holds as `result`.
+                    if let (Some(origin), Some(class), Some(field)) = (
+                        &taint,
+                        self.current_class.clone(),
+                        held_by_this(member.object()),
+                    ) {
+                        self.land(&class, &field, origin);
                     }
                     // `properties["post-type"] = type` on an object we do not track field by
                     // field: track it from here, the rest of it as it was.
@@ -1588,7 +1986,7 @@ impl Walker<'_> {
                         env.fields.insert(name.clone(), BTreeMap::new());
                         env.vars.insert(
                             name,
-                            origin.clone().step(
+                            origin.clone().boxed().step(
                                 member.span().start,
                                 format!("stored in a field of `{}`", root.name),
                             ),
@@ -1614,7 +2012,7 @@ impl Walker<'_> {
                                     .get(root.name.as_str())
                                     .is_some_and(|f| f.contains_key(REST_FIELD)))
                         {
-                            let origin = origin.clone().step(
+                            let origin = origin.clone().boxed().step(
                                 member.span().start,
                                 format!("stored in a field of `{}`", root.name),
                             );
@@ -1624,6 +2022,9 @@ impl Walker<'_> {
                         }
                         let clean = format!("{}.{property}", root.name.as_str());
                         let cleared = taint.is_none() && strong;
+                        if let Some(optional) = env.optional.get_mut(root.name.as_str()) {
+                            optional.remove(&property);
+                        }
                         if let Some(fields) = env.fields.get_mut(root.name.as_str()) {
                             match taint {
                                 Some(origin) => {
@@ -1659,7 +2060,7 @@ impl Walker<'_> {
                                     fields.insert(KEYED_FIELD.to_owned(), merged);
                                 }
                             }
-                            if let Some(value) = taint {
+                            if let Some(value) = taint.map(Origin::boxed) {
                                 let merged = union(fields.remove(VALUES_FIELD), Some(value));
                                 if let Some(merged) = merged {
                                     fields.insert(VALUES_FIELD.to_owned(), merged);
@@ -1674,7 +2075,7 @@ impl Walker<'_> {
                     if let (Some(origin), Expression::Identifier(root)) =
                         (taint, member.object().get_inner_expression())
                     {
-                        let origin = origin.step(
+                        let origin = origin.boxed().step(
                             member.span().start,
                             format!("stored in a field of `{}`", root.name),
                         );
@@ -1722,12 +2123,16 @@ impl Walker<'_> {
         let escaped = prefixes()
             .filter_map(|p| env.partial.get(p))
             .fold(0, |classes, c| classes | c);
+        let passed = key.as_ref().and_then(|k| env.passed.get(k)).cloned();
         self.member_of_inner(member, env).map(|mut o| {
             if scalar {
                 o.object = false;
             }
             o.escaped |= escaped;
-            o
+            match passed {
+                Some((at, note)) => o.step(at, note),
+                None => o,
+            }
         })
     }
 
@@ -1770,6 +2175,11 @@ impl Walker<'_> {
                 dash_free: false,
                 response: false,
                 primary_escaped: 0,
+                inputs: match kind {
+                    "http" => Inputs::part(property.as_deref().and_then(Part::of_property)),
+                    _ => Inputs::part(Some(Part::Message))
+                        .named(property.as_deref().unwrap_or_default()),
+                },
             });
         }
         // `user.name` of a record loaded from a store, where a request stored that field.
@@ -1783,7 +2193,8 @@ impl Walker<'_> {
             // A value the write site already proved scalar (`check(x, String)`, a validator) can
             // never carry an operator object here either; only a write whose value could still be
             // an object keeps that possibility open on the read side.
-            origin.object = write.object;
+            // The store takes no operator in the `_id` of a record.
+            origin.object = write.object && field != "_id";
             return Some(origin.step(
                 at.start,
                 format!(
@@ -1794,8 +2205,8 @@ impl Walker<'_> {
         }
         // `this.url` in a class method: what another method stored there.
         if let (Expression::ThisExpression(_), Some(field), Some(class)) =
-            (object, property.as_deref(), self.current_class.as_ref())
-            && let Some(origin) = self.class_fields.get(class).and_then(|f| f.get(field))
+            (object, own_field(member), self.current_class.as_ref())
+            && let Some(origin) = self.class_fields.get(class).and_then(|f| f.get(&field))
         {
             return Some(origin.clone());
         }
@@ -1808,14 +2219,18 @@ impl Walker<'_> {
         }
         // Pack member sources: `process.argv`, `window.location.hash`.
         if let Some(property) = property.as_deref()
-            && let Some(path) = guards::path_key(object)
-            && let Some(source) = m()
-                .member_sources
-                .iter()
-                .find(|s| s.object == path && s.property == property)
+            && m().member_sources.iter().any(|s| s.property == property)
+            && let Some(path) = guards::path_key(object).or_else(|| path_of_this(object))
+            && let Some(source) = m().member_sources.iter().find(|s| {
+                let imported = |family: &String| self.modules.values().any(|i| i.family == family);
+                s.reads(&path, property) && s.needs.as_ref().is_none_or(imported)
+            })
         {
             let mut origin = Origin::source(source.kind.as_str(), member.span());
             origin.prefix = !source.fixed_start;
+            if let Some(part) = &source.part {
+                origin = origin.with_inputs(Inputs::part(Part::of_property(part)));
+            }
             return Some(origin);
         }
         // multer: the server chooses where an upload is stored (`req.file.path`,
@@ -1910,6 +2325,8 @@ impl Walker<'_> {
             && let Some(origin) = &whole
             && origin.param.is_some()
             && !self.field_of.contains_key(&origin.span.start)
+            // Not `entry.path` with `entry` an element of the parameter, nor `new URL(param).href`.
+            && origin.inputs.is_param(origin.span.start)
         {
             // Every read of the same field of the same parameter is one contributor (the first
             // read's position), so a value built from many reads of one field still has room
@@ -1919,6 +2336,10 @@ impl Walker<'_> {
                 .entry((origin.span.start, property.to_owned()))
                 .or_insert(member.span().start);
             let mut field = origin.clone();
+            field.inputs = origin
+                .inputs
+                .moved(origin.span.start, start)
+                .named(property);
             field.span = if start == member.span().start {
                 member.span()
             } else {
@@ -1936,7 +2357,12 @@ impl Walker<'_> {
             }
             return Some(field);
         }
-        whole
+        let step = match (property, member) {
+            (Some(property), _) => Step::Name(property),
+            (None, M::ComputedMemberExpression(c)) => self.step_named(Some(&c.expression), env),
+            _ => Step::Unknown,
+        };
+        whole.map(|o| o.below(&step))
     }
 
     /// `!req.user`, `!req.session.userId`, `!req.isAuthenticated()`, `!isAdmin(req)`, or `!user`
@@ -1985,6 +2411,9 @@ impl Walker<'_> {
 
     /// The source kind when `expr` is a request object: a request parameter, or `ctx.request`.
     pub(super) fn request_kind(&self, expr: &Expression<'_>, env: &Env) -> Option<&'static str> {
+        if let Some(kind) = self.kept_request(expr) {
+            return Some(kind);
+        }
         match expr {
             Expression::Identifier(id) => env
                 .requests
@@ -1999,7 +2428,7 @@ impl Walker<'_> {
                         .requests
                         .get(id.name.as_str())
                         .map(|kind| if *kind == CONTEXT { "http" } else { kind }),
-                    _ => None,
+                    kept => self.kept_request(kept),
                 }
             }
             _ => None,
@@ -2126,4 +2555,36 @@ impl Walker<'_> {
             }
         }
     }
+}
+
+/// Whether what a query has under `key` is no part of its filter: an option of an ORM, or code that a check of
+/// its own looks at (`$where`).
+fn is_no_filter(key: &str) -> bool {
+    has(&m().orm_options, key) || m().key_sinks.contains_key(key)
+}
+
+/// What an expression makes a number or another form of an id from: `x` of `Number(x)`, `parseInt(x, 10)`,
+/// `+x`, `new ObjectId(x)`.
+pub(super) fn converted<'a, 'e>(expr: &'e Expression<'a>) -> Option<&'e Expression<'a>> {
+    let named = |callee: &Expression<'_>, names: &[&str]| {
+        guards::path_key(callee).is_some_and(|name| {
+            let last = name.rsplit('.').next().unwrap_or_default();
+            names.contains(&last)
+        })
+    };
+    let argument = match expr.get_inner_expression() {
+        Expression::CallExpression(call)
+            if named(&call.callee, &["Number", "parseInt", "BigInt", "String"]) =>
+        {
+            call.arguments.first()?.as_expression()?
+        }
+        Expression::NewExpression(new) if named(&new.callee, &["ObjectId", "ObjectID"]) => {
+            new.arguments.first()?.as_expression()?
+        }
+        Expression::UnaryExpression(unary) if unary.operator == UnaryOperator::UnaryPlus => {
+            &unary.argument
+        }
+        _ => return None,
+    };
+    Some(argument.get_inner_expression())
 }

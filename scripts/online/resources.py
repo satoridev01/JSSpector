@@ -13,10 +13,12 @@ when part of it lands on a slower core.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -24,7 +26,7 @@ import threading
 import time
 from collections import Counter, deque
 from dataclasses import asdict, dataclass, field, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from statistics import median
 from typing import Any, Callable
@@ -1992,3 +1994,385 @@ class Monitor(threading.Thread):
                 )
             )
         return sample
+
+
+# -- what the three scanners do alike ------------------------------------------------------------
+# JSSpector, PySpector and the CodeQL adapter run side by side on one computer for weeks. From here
+# to the end of the file the text is the same in the `online/resources.py` of each: they keep the
+# same rules and share files, so a change belongs in all three.
+
+#: A pause longer than the model's longest limit, a week, is a damaged file and not a limit, and a record that ran out
+#: longer ago than that is forgotten.
+MODEL_PAUSE_MAX_S = 8 * 86400.0
+#: A service that is only busy (HTTP 429, no time named) is asked again after this long: it is no limit of the account.
+MODEL_BUSY_PAUSE_S = 600.0
+#: A limit of the account that names no time that can be read.
+MODEL_LIMIT_PAUSE_S = 5 * 3600.0
+#: Why the model gave no answer, one word each, the same in all three scanners and in their pause file: at its limit,
+#: the login refused, no money (402), no way to it or no answer in time, the program cannot be run. A run without a
+#: model (`off`) writes no pause.
+MODEL_REASONS = ("limit", "login", "budget", "network", "program")
+#: What only an answer ends: after its pause one process asks a tiny question while the others wait.
+MODEL_PROBED = ("login", "budget", "network", "program")
+#: How long such a trouble pauses the model; how long the others leave the question to the process that asks it, and
+#: how long that question may take.
+MODEL_TROUBLE_PAUSE_S = 600.0
+MODEL_HOLD_S = 150.0
+MODEL_QUESTION_S = 120
+#: The exit status with which the command of `--repos-next` says that no list will follow.
+NO_MORE_LISTS = 3
+
+
+def shared_dir() -> Path | None:
+    """The folder that the scanners of this computer share (`SPECTOR_SHARED`). Without one, each
+    works as if it were alone."""
+    value = os.environ.get("SPECTOR_SHARED", "").strip()
+    return Path(value).expanduser() if value else None
+
+
+class ModelPause:
+    """`model-pause.json` in the shared folder, `{"until", "reason", "by", "since"}`: the first scanner whose question
+    gets no answer writes it, all of them read it before every call. A limit ends at `until`. A trouble of
+    `MODEL_PROBED` ends only with an answer: past `until` one process asks a tiny question while the others wait
+    (`claim`), an answer removes the file (`end`), another failure prolongs it, and `since` stays. A file without
+    `since` or with a word that is not known here is read as well and ends at `until`. Without a shared folder nothing
+    is read or written; with `keep` the record is then this process's own."""
+
+    def __init__(self, by: str, directory: Path | None = None, keep: bool = False) -> None:
+        self.by = by
+        self.directory = directory
+        self.keep = keep
+        self._own: dict[str, Any] = {}                  # without a folder, or when the folder could not be written
+        self._claiming = threading.Lock()
+
+    def path(self) -> Path | None:
+        directory = self.directory or shared_dir()
+        return directory / "model-pause.json" if directory else None
+
+    def record(self) -> dict[str, Any]:
+        """The pause on record, also one whose time has run out; {} when there is none."""
+        value: Any = self._own
+        path = self.path()
+        if path is not None:
+            try:
+                read = json.loads(path.read_text(encoding="utf-8"))
+                # What could not be written holds here while the file says nothing later.
+                if not value or float(read["until"]) >= float(value["until"]):
+                    value = read
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        try:
+            until = float(value["until"])
+        except (ValueError, KeyError, TypeError):
+            return {}
+        if not abs(until - time.time()) <= MODEL_PAUSE_MAX_S:          # damaged, or long forgotten
+            return {}
+        since = value.get("since")
+        return {"until": until, "reason": str(value.get("reason") or ""), "by": str(value.get("by") or ""),
+                "since": float(since) if isinstance(since, (int, float)) and since > 0 else None}
+
+    def until(self) -> float:
+        """When the pause ends (epoch seconds); 0 when its time has run out or there is none."""
+        until = self.record().get("until", 0.0)
+        return until if until > time.time() else 0.0
+
+    def due(self) -> dict[str, Any]:
+        """A trouble whose pause ran out and that only an answer ends; {} otherwise."""
+        record = self.record()
+        return record if record and record["reason"] in MODEL_PROBED and record["until"] <= time.time() else {}
+
+    def set(self, until: float, reason: str) -> float:
+        """Record a pause and return when it ends; a later one that is known already stays. `since` stays that of a
+        trouble that has not ended."""
+        now = time.time()
+        until = min(until, now + MODEL_PAUSE_MAX_S)
+        known = self.record()
+        if known and known["until"] >= until and known["until"] > now:
+            return known["until"]
+        holds = bool(known) and (known["until"] > now or known["reason"] in MODEL_PROBED)
+        since = known.get("since") if holds else None
+        self._write({"until": int(until), "reason": reason, "by": self.by, "since": int(since or now)})
+        return until
+
+    def claim(self) -> dict[str, Any]:
+        """The record of a trouble for which this process now asks the tiny question for all; {} when none is due or
+        another one asks. The lock is held only while the hold is written: the others then see the pause go on."""
+        if not self.due():
+            return {}
+        with self._claiming:
+            handle = None
+            try:
+                path = self.path()
+                if path is not None:
+                    try:
+                        import fcntl
+                        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                        handle = os.open(str(path.with_name("model-pause.lock")), os.O_RDWR | os.O_CREAT, 0o600)
+                        fcntl.flock(handle, fcntl.LOCK_EX)
+                    except (ImportError, OSError):
+                        pass                            # no lock here: the hold itself keeps the others away
+                record = self.due()
+                if record:
+                    self._write({"until": int(time.time() + MODEL_HOLD_S), "reason": record["reason"],
+                                 "by": self.by, "since": int(record["since"] or time.time())})
+                return record
+            finally:
+                if handle is not None:
+                    os.close(handle)
+
+    def prolong(self, reason: str, until: float) -> None:
+        """The tiny question got no answer: the trouble goes on until `until`, not as long as the hold, since the
+        same time. A limit that lasts longer stays."""
+        record = self.record()
+        if record and record["reason"] == "limit" and record["until"] > until:
+            return
+        self._write({"until": int(until), "reason": reason, "by": self.by,
+                     "since": int(record.get("since") or time.time())})
+
+    def end(self) -> None:
+        """The model answers: a trouble is over for all. A limit that another scanner has just met stays."""
+        if self.record().get("reason") not in MODEL_PROBED:
+            return
+        self._own = {}
+        path = self.path()
+        if path is not None:
+            with contextlib.suppress(OSError):
+                path.unlink()
+
+    def _write(self, record: dict[str, Any]) -> None:
+        path = self.path()
+        if path is None:
+            self._own = record if self.keep else {}
+            return
+        temporary = path.with_name("%s.%d.%d" % (path.name, os.getpid(), threading.get_ident()))
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            temporary.write_text(json.dumps(record) + "\n", encoding="utf-8")
+            os.replace(temporary, path)
+            self._own = {}
+        except OSError:
+            self._own = record                          # this process still keeps its own pause
+
+
+# What a failed call says about the account, in the words that were seen so far.
+_MODEL_LIMIT_RE = re.compile(
+    r"\b(?:usage|session|weekly|rate)[ _-]?limit|\blimit reached|quota exceeded|hit your (?:[\w-]+ ){0,4}limit|\bout of (?:extra )?usage",
+    re.IGNORECASE)
+_MODEL_BUSY_RE = re.compile(r"overloaded|api error:? (?:429|529)|rate_limit_error", re.IGNORECASE)
+_MODEL_RESET_RE = re.compile(
+    r"\bresets?\s+(?:(?:at|on)\s+)?"
+    r"(?:(?P<iso>\d{4}-\d{2}-\d{2})[ T]"
+    r"|(?P<month>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\.?\s+(?P<day>\d{1,2})(?:,?\s+(?P<year>\d{4}))?,?\s+(?:at\s+)?)?"
+    r"(?P<hour>\d{1,2})(?::(?P<minute>\d{2}))?\s*(?P<half>[ap]m)?\b", re.IGNORECASE)
+_MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+# What a failed call prints, by reason, looked at in this order.
+_MODEL_REASON_RES = (
+    ("program", re.compile(r"claude could not be run", re.IGNORECASE)),
+    ("budget", re.compile(r"api error:? 402\b|payment required|budget_exhausted|credit balance|insufficient_quota", re.IGNORECASE)),
+    ("login", re.compile(r"failed to authenticate|run /login|invalid (?:x-)?api[ -]?key|oauth token|authentication_error"
+                         r"|permission_error|not logged in|api error:? 40[13]\b", re.IGNORECASE)),
+    ("network", re.compile(r"overloaded|api error:? 5\d\d\b|api error:?\s*(?:connection|request timed out)"
+                           r"|connection (?:error|refused|reset|closed)|econn(?:refused|reset|aborted)|enotfound|eai_again"
+                           r"|etimedout|fetch failed|network is unreachable|socket hang up|unable to connect|no answer within|did not answer within", re.IGNORECASE)),
+    ("limit", re.compile(_MODEL_LIMIT_RE.pattern + r"|usage_limit_reached|api error:? 429\b|rate_limit_error", re.IGNORECASE)),
+)
+
+
+def model_reason(text: str, returncode: int | None = None) -> str:
+    """Why a failed call of the model got no answer, by what it printed and its exit status (124 is a time limit);
+    "" when it failed for a cause of its own, which pauses nobody. An answer may speak of any of these: only what a
+    failed call printed is looked at."""
+    for reason, pattern in _MODEL_REASON_RES:
+        if pattern.search(text or ""):
+            return reason
+    if returncode == 124:
+        return "network"
+    crashed = returncode is not None and returncode < 0 and not (text or "").strip()
+    return "program" if returncode in (126, 127) or crashed else ""
+
+
+def model_limit_ends(text: str, now: datetime | None = None) -> float | None:
+    """When the limit is over that a failed call of the model names (epoch seconds, a minute added);
+    None when the text names none. A time that says UTC is read in UTC, another one in the zone of
+    `now` or of this computer. Without a time that can be read, a busy service means ten minutes and
+    a limit of the account five hours."""
+    busy = _MODEL_BUSY_RE.search(text or "")
+    if not busy and not _MODEL_LIMIT_RE.search(text or ""):
+        return None
+    if now is None:
+        now = datetime.now(timezone.utc) if re.search(r"\bUTC\b", text) else datetime.now(timezone.utc).astimezone()
+    unknown = now.timestamp() + (MODEL_BUSY_PAUSE_S if busy else MODEL_LIMIT_PAUSE_S)
+    told = _MODEL_RESET_RE.search(text)
+    if not told:
+        return unknown
+    hour, half = int(told["hour"]), (told["half"] or "").lower()
+    if half:
+        hour = hour % 12 + (12 if half == "pm" else 0)
+    try:
+        day = now
+        if told["iso"]:
+            day = datetime.strptime(told["iso"], "%Y-%m-%d")
+        elif told["month"]:
+            day = datetime(int(told["year"] or now.year), _MONTHS.index(told["month"].lower()) + 1, int(told["day"]))
+        ends = now.replace(year=day.year, month=day.month, day=day.day, hour=hour, minute=int(told["minute"] or 0),
+                           second=0, microsecond=0)
+        if ends <= now and told["month"] and not told["year"]:
+            ends = ends.replace(year=ends.year + 1)     # told in December, and it ends in January
+        elif ends <= now and not told["iso"] and not told["month"]:
+            ends += timedelta(days=1)
+    except ValueError:
+        return unknown
+    return max(ends.timestamp(), now.timestamp()) + 60.0
+
+
+class ListFeed:
+    """The lists of a pass without an end (`--repos-next COMMAND`).
+
+    The command is run when fewer than `below` repositories wait. It prints the file of the next
+    list, or nothing when there is none yet, and is then asked again after `pause_s`: the pass waits
+    instead of ending. It ends after its work when the halt file exists, or when the command exits
+    with `NO_MORE_LISTS`."""
+
+    def __init__(self, command: str | None, below: int, halt: Path, pause_s: float = 60.0) -> None:
+        self.argv = shlex.split(command or "")
+        self.below = max(1, below)
+        self.halt = halt
+        self.pause_s = pause_s
+        self.error = ""
+        self._over = False
+        self._ask_at = 0.0
+
+    @property
+    def open(self) -> bool:
+        """Whether another list may still come."""
+        return bool(self.argv) and not self._over and not self.halt.exists()
+
+    def take(self, waiting: int) -> Path | None:
+        """The next list, when it is time to ask for one and the command has one."""
+        if waiting >= self.below or time.monotonic() < self._ask_at or not self.open:
+            return None
+        self.error = ""
+        try:
+            done = subprocess.run(self.argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+                                  timeout=600, check=False)
+        except (OSError, subprocess.SubprocessError) as error:
+            self.error = type(error).__name__
+            self._ask_at = time.monotonic() + self.pause_s
+            return None
+        self._over = done.returncode == NO_MORE_LISTS
+        printed = [line.strip() for line in done.stdout.splitlines() if line.strip()]
+        if done.returncode == 0 and printed:
+            try:
+                # Read here, so that a broken list ends no pass: it is told, and the next one is asked for later.
+                Path(printed[-1]).read_text(encoding="utf-8")
+                return Path(printed[-1])
+            except FileNotFoundError:
+                self.error = "it named a file that does not exist"
+            except (OSError, ValueError):
+                self.error = "it named a file that cannot be read"
+        self._ask_at = time.monotonic() + self.pause_s
+        return None
+
+
+def newest_commit(repository: str, timeout_s: float = 30.0) -> str:
+    """The commit that a clone of `owner/repo` would get now, "" when GitHub did not say. One small
+    request of git, without credentials, which costs nothing of the API's budget."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        return ""
+    kept = ("PATH", "HOME", "LANG", "HTTPS_PROXY", "https_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR")
+    environment = {name: os.environ[name] for name in kept if name in os.environ}
+    environment.update(GIT_TERMINAL_PROMPT="0", GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
+    argv = ["git", "ls-remote", "https://github.com/%s.git" % repository, "HEAD"]
+    try:
+        done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              text=True, timeout=timeout_s, env=environment, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    commit = done.stdout.split("\t", 1)[0].strip()
+    return commit if done.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit) else ""
+
+
+def repository_key(name: Any) -> str:
+    """`owner/repo` in one spelling: without the GitHub URL around it or a `.git` suffix, in lower
+    case (GitHub compares names without regard to case)."""
+    value = re.sub(r"^(?:https?://)?(?:www\.)?github\.com/", "", str(name or "").strip(), flags=re.I).rstrip("/")
+    return re.sub(r"\.git$", "", value).lower()
+
+
+class KnownFindings:
+    """The findings that are neither attacked nor reviewed again: `filed` for the owner, `refuted`
+    or `rejected` by the peer review. A repository is never closed by its name: what is known of it
+    are these findings.
+
+    What this state folder decided is known by the scanner's own fingerprint. Satori numbers its
+    issues itself, so what it holds from other folders is recognized by repository, class and file,
+    and by the function (by the line, where the issue names no function)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._lock = threading.Lock()
+        self._held: set[tuple[str, ...]] = set()
+        try:
+            value = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            value = {}
+        self._decided: dict[str, str] = value if isinstance(value, dict) else {}
+
+    def add(self, repository: str, fingerprint: str, decision: str) -> None:
+        """Remember what became of a finding. `filed` stays, whatever comes after it."""
+        key = "%s|%s" % (repository_key(repository), fingerprint)
+        with self._lock:
+            if self._decided.get(key) in (decision, "filed"):
+                return
+            self._decided[key] = decision
+            temporary = self.path.with_name(self.path.name + ".tmp")
+            temporary.write_text(json.dumps(self._decided, sort_keys=True, indent=0) + "\n", encoding="utf-8")
+            os.replace(temporary, self.path)
+
+    def hold(self, issues: Any) -> int:
+        """Take over the issues that Satori lists; how many of them name a place."""
+        held = set()
+        for issue in issues:
+            seen = issue.get("snapshot") if isinstance(issue.get("snapshot"), dict) else {}
+            identity = issue.get("identity") if isinstance(issue.get("identity"), dict) else {}
+            kind = seen.get("ruleId") or identity.get("check_id")
+            file = seen.get("filePath") or identity.get("path")
+            if not (issue.get("repository") and kind and file):
+                continue
+            place = str(seen.get("function") or "") or "line %s" % (seen.get("lineNumber") or identity.get("start_line"))
+            held.add((repository_key(issue["repository"]), str(kind), str(file), place))
+        with self._lock:
+            self._held = held
+        return len(held)
+
+    def keep_held(self, path: Path) -> None:
+        """Write down what Satori holds: the next pass begins with it."""
+        with self._lock:
+            rows = sorted(self._held)
+        temporary = path.with_name(path.name + ".tmp")
+        temporary.write_text(json.dumps(rows, indent=0) + "\n", encoding="utf-8")
+        os.replace(temporary, path)
+
+    def held_before(self, path: Path, most_s: float = 86400.0) -> int | None:
+        """Take over what was written down; None when that is nothing, or older than `most_s`."""
+        try:
+            if time.time() - path.stat().st_mtime > most_s:
+                return None
+            held = {tuple(str(word) for word in row) for row in json.loads(path.read_text(encoding="utf-8"))}
+        except (OSError, ValueError, TypeError):
+            return None
+        with self._lock:
+            self._held = held
+        return len(held)
+
+    def decision(self, repository: str, finding: Any) -> str:
+        """What became of `finding` (a mapping of the scanner's report) before; "" when it is new."""
+        name = repository_key(repository)
+        sink = finding.get("sink") if isinstance(finding.get("sink"), dict) else {}
+        place = (name, str(finding.get("class")), str(finding.get("file")))
+        with self._lock:
+            decided = self._decided.get("%s|%s" % (name, finding.get("fingerprint")), "")
+            if decided:
+                return decided
+            by_place = (place + (str(finding.get("function") or ""),), place + ("line %s" % sink.get("line"),))
+            return "filed" if any(key in self._held for key in by_place) else ""

@@ -2,7 +2,7 @@
 """Adversarially review one anonymous compiled recipe and write a SHA-bound receipt.
 
 This is deliberately separate from finding adjudication.  The trusted dynamic verifier supplies
-positive proof events and compiled fixtures supply negative evidence; one tool-free Opus pass then
+positive proof events and compiled fixtures supply negative evidence; one tool-free pass of a model then
 reviews whether the public abstraction, its Rust implementation and its proof contract are safe to
 make executable.  The controller, not the model, binds the receipt to canonical recipe bytes and
 observed reviewer telemetry.
@@ -97,7 +97,9 @@ def relevant_evidence(value: Any, recipe_id: str) -> list[dict[str, Any]]:
 
 def review_artifact(recipe: Mapping[str, Any], evidence: list[dict[str, Any]]) -> dict[str, Any]:
     runtime = ROOT / "crates/jsspector/src/verify/recipe_runtime.rs"
-    runtime_text = runtime.read_text(encoding="utf-8")
+    whole = runtime.read_text(encoding="utf-8")
+    # The tests of the operators are as long as the operators, and no part of what a recipe runs.
+    runtime_text = whole.partition("\n#[cfg(test)]\n")[0]
     if len(runtime_text.encode("utf-8")) > 300_000:
         raise ValueError("compiled recipe runtime exceeds bounded review size")
     evaluation = governance.evaluate_promotion(recipe, evidence, None)
@@ -111,7 +113,7 @@ def review_artifact(recipe: Mapping[str, Any], evidence: list[dict[str, Any]]) -
         "evidence_summary_without_review": evaluation.get("evidence", {}),
         "compiled_runtime": {
             "file": "crates/jsspector/src/verify/recipe_runtime.rs",
-            "sha256": hashlib.sha256(runtime_text.encode()).hexdigest(),
+            "sha256": hashlib.sha256(whole.encode()).hexdigest(),
             "content": runtime_text,
         },
     }
@@ -348,7 +350,7 @@ def main() -> int:
     parser.add_argument("--evidence", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--claude-cli", default="claude")
-    parser.add_argument("--model", default="claude-opus-5-5")
+    parser.add_argument("--model", default="claude-sonnet-5-6")
     parser.add_argument("--effort", default="medium")
     parser.add_argument("--timeout", type=int, default=600)
     args = parser.parse_args()

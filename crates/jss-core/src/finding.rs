@@ -44,6 +44,8 @@ pub enum VulnClass {
     /// A regular expression built from request data, whose backtracking the attacker makes take
     /// as long as they want.
     Redos,
+    /// A record of another account, read, changed or deleted by its id: nothing asks whose it is.
+    BrokenAccessControl,
 }
 
 impl VulnClass {
@@ -66,11 +68,12 @@ impl VulnClass {
             Self::OpenRedirect => "open-redirect",
             Self::UnsafeReflection => "unsafe-reflection",
             Self::Redos => "redos",
+            Self::BrokenAccessControl => "broken-access-control",
         }
     }
 
     /// Every class, in declaration order.
-    pub const ALL: [VulnClass; 17] = [
+    pub const ALL: [VulnClass; 18] = [
         Self::CommandInjection,
         Self::CodeInjection,
         Self::SqlInjection,
@@ -88,6 +91,7 @@ impl VulnClass {
         Self::OpenRedirect,
         Self::UnsafeReflection,
         Self::Redos,
+        Self::BrokenAccessControl,
     ];
 }
 
@@ -133,6 +137,23 @@ pub struct SourceLoc {
     pub expr: String,
     pub line: u32,
     pub col: u32,
+    /// Where a request carries the value, as far as the code says it: the likeliest place first, more
+    /// than one for a value that is put together (`req.query.q || req.body.q`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub inputs: Vec<InputLoc>,
+}
+
+/// A place in a request: `body` and `options`, `dir` for `req.body.options.dir`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct InputLoc {
+    /// `query`, `body`, `params`, `headers`, `cookies`, `files`, `url`, `request` (the whole request
+    /// object) or `message` (the data of a socket event).
+    pub part: &'static str,
+    /// The names from there: `[]` is an element of a list, `{}` the object that a text spells out
+    /// (`JSON.parse(req.query.filter)`), `*` a name that the code works out. `url` has a `host` (what
+    /// is left of `new URL('/login', request.url)`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
 }
 
 /// The dangerous call.
@@ -318,6 +339,7 @@ mod tests {
                 expr: "req.params.name".to_owned(),
                 line: 12,
                 col: 4,
+                inputs: Vec::new(),
             },
             stored_by: None,
             trace: Vec::new(),

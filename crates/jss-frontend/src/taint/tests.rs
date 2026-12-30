@@ -1098,6 +1098,73 @@ fn captures_of_named_regexes_keep_their_charset() {
 }
 
 #[test]
+fn a_check_held_in_a_constant_holds_where_the_constant_is_tested() {
+    let serve = |body: &str| {
+        one(&format!(
+            "app.get('/f', (req, res) => {{ let file = path.resolve(ROOT, req.query.name); {body} }});"
+        ))
+    };
+    let inside = "const inside = file.startsWith(ROOT + path.sep);";
+    let safe = [
+        format!("{inside} if (!inside) return res.sendStatus(403); fs.unlinkSync(file);"),
+        format!("{inside} if (inside && ready) {{ fs.unlinkSync(file); }}"),
+        format!("{inside} fs.unlinkSync(inside && ready ? file : FALLBACK);"),
+        "const outside = !file.startsWith(ROOT + path.sep); if (outside || !ready) return; fs.unlinkSync(file);".to_owned(),
+        format!("{inside} const ok = inside && ready; if (ok) fs.unlinkSync(file);"),
+    ];
+    for body in &safe {
+        assert!(serve(body).is_empty(), "{body}: {:?}", serve(body));
+    }
+    // A function that returns such a constant checks what its caller passes.
+    let helper = one(
+        "function under(p) { const inside = p.startsWith(ROOT + path.sep); return inside; }
+         app.get('/f', (req, res) => { const file = path.resolve(ROOT, req.query.name);
+             if (!under(file)) return; fs.unlinkSync(file); });",
+    );
+    assert!(helper.is_empty(), "{helper:?}");
+    let open = [
+        // The check was of the value before the write.
+        format!("{inside} file = req.query.other; if (inside) fs.unlinkSync(file);"),
+        format!("{inside} file += req.query.other; if (inside) fs.unlinkSync(file);"),
+        format!(
+            "{inside} if (ready) {{ file = req.query.other; }} if (inside) fs.unlinkSync(file);"
+        ),
+        // The other branch, a check that need not hold, and one that may be another's.
+        format!("{inside} if (!inside) fs.unlinkSync(file);"),
+        format!("{inside} if (inside || ready) fs.unlinkSync(file);"),
+        "let ok = file.startsWith(ROOT + path.sep); ok = ready; if (ok) fs.unlinkSync(file);"
+            .to_owned(),
+        format!("if (ready) {{ {inside} }} if (inside) fs.unlinkSync(file);"),
+        format!("{inside} list.forEach((inside) => {{ if (inside) fs.unlinkSync(file); }});"),
+        format!("{inside} for (const inside of list) {{ if (inside) fs.unlinkSync(file); }}"),
+        format!("{inside} file ||= req.query.other; if (inside) fs.unlinkSync(file);"),
+        format!(
+            "{inside} list.forEach(() => {{ file = req.query.other; }}); if (inside) fs.unlinkSync(file);"
+        ),
+    ];
+    // What can be written into after the check: an object or an array is not a string.
+    let written = [
+        "o.cmd = req.query.other;",
+        "o[key] = req.query.other;",
+        "o.push(req.query.other);",
+        "Object.assign(o, req.query);",
+        "fill(o, req.query);",
+    ]
+    .map(|write| {
+        format!(
+            "const o = [req.query.name]; const ok = isSafe(o); {write} if (ok) fs.unlinkSync(o.cmd || o[0]);"
+        )
+    });
+    for body in open.iter().chain(&written) {
+        let found = serve(body);
+        assert!(
+            found.iter().any(|f| f.0 == VulnClass::PathTraversal),
+            "{body}: {found:?}"
+        );
+    }
+}
+
+#[test]
 fn a_field_written_on_a_clean_object_taints_that_field() {
     // An app: `settings.map` from the URL is not `settings.wpnMode`.
     assert!(scan("const settings = load(); if (!x) { settings.map = location.hash; } el.innerHTML = settings.wpnMode;").is_empty());
@@ -1827,13 +1894,23 @@ fn a_ternary_that_repeats_an_allowlisted_expression_yields_a_listed_value() {
 }
 
 #[test]
-fn a_nested_write_in_a_helper_needs_both_keys_from_the_caller() {
+fn an_inherited_plain_map_key_pollutes_even_with_a_fixed_second_key() {
     let helper = "const solves = {};\n\
             function store(key, phase, value) { if (!solves[key]) { solves[key] = {}; } solves[key][phase] = value; }\n\
             function storeFound(key, value) { store(key, 'find it', value); }\n";
-    // A constant second key, directly or one helper up: nothing to pollute with.
-    assert!(one(&format!("{helper}app.post('/a', (req, res) => {{ store(req.body.key, 'find it', true); res.end(); }});")).is_empty());
-    assert!(one(&format!("{helper}app.post('/b', (req, res) => {{ storeFound(req.body.key, true); res.end(); }});")).is_empty());
+    // A constant second key is enough when `__proto__` skips the plain map initializer.
+    for caller in [
+        "store(req.body.key, 'find it', true)",
+        "storeFound(req.body.key, true)",
+    ] {
+        let found = one(&format!(
+            "{helper}app.post('/a', (req, res) => {{ {caller}; res.end(); }});"
+        ));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].0, VulnClass::PrototypePollution);
+        assert_eq!(found[0].1, Severity::Low);
+        assert_eq!(found[0].3, "dynamic-key");
+    }
     // Both keys from the request: `__proto__` then any property.
     let both = one(&format!(
         "{helper}app.post('/c', (req, res) => {{ store(req.body.key, req.body.phase, req.body.v); res.end(); }});"
@@ -1859,6 +1936,28 @@ fn helper_sinks_recheck_the_callers_value() {
     let open = "async function get(url) { return fetch(url); }\n\
                     app.get('/i', async (req, res) => { await get(req.query.u); });";
     assert_eq!(one(open).len(), 1);
+}
+
+/// `({ body }, res)` is `(req, res)` with the request taken apart, also in a handler that a function
+/// makes.
+#[test]
+fn a_handler_may_take_the_request_apart_in_its_parameters() {
+    for handler in [
+        "export function run() { return ({ body }, res, next) => { exec(body.cmd); }; }",
+        "export const run = () => ({ query, user }, response) => { exec(query.cmd); };",
+        "export function run() { return async ({ body: { cmd } }, res) => { exec(cmd); }; }",
+    ] {
+        let found = one(handler);
+        assert_eq!(found.len(), 1, "{handler}: {found:?}");
+        assert_eq!(found[0].3, "http", "{handler}");
+    }
+    for other in [
+        "export function run() { return ({ body }, next) => { exec(body.cmd); }; }",
+        "export function run() { return ({ command }, res) => { exec(command); }; }",
+        "export function run() { return ({ user }, res) => { exec(user.shell); }; }",
+    ] {
+        assert_eq!(one(other), [], "{other}");
+    }
 }
 
 #[test]
@@ -1917,7 +2016,8 @@ fn nosql_operator_injection_needs_an_object_capable_value() {
     // Route params are always strings.
     assert!(
         one("app.get('/u/:id', async (req, res) => { await User.findById(req.params.id); });")
-            .is_empty()
+            .iter()
+            .all(|found| found.0 != VulnClass::NosqlInjection)
     );
     // Wrappers that take the collection's name first; aggregation pipelines.
     for found in [
@@ -1937,6 +2037,257 @@ fn nosql_operator_injection_needs_an_object_capable_value() {
         "app.get('/t', async (req, res) => { await cache.find('k', { limit: 10 }); });",
         "app.get('/t', async (req, res) => { await db.find(name, { token: req.query.t }); });",
         "app.post('/a', async (req, res) => { await posts.aggregate([{ $match: { url: { $ne: req.body.url } } }]); });",
+    ] {
+        assert!(one(quiet).is_empty(), "{quiet}: {:?}", one(quiet));
+    }
+}
+
+/// `$where` is JavaScript: text in it runs in the store, whatever holds the query.
+#[test]
+fn text_in_the_code_of_a_query_is_code_injection() {
+    for (found, api) in [
+        (
+            "Order.find({ $where: `this.orderId === '${req.params.id}'` })",
+            "Order.find",
+        ),
+        (
+            "Order.find({ $where: 'this.product == ' + req.params.id })",
+            "Order.find",
+        ),
+        (
+            "db.orders.findOne({ open: true, $where: req.query.filter })",
+            ".findOne",
+        ),
+        (
+            "db.collection('orders').find({ '$where': 'this.a == ' + req.query.a }).toArray()",
+            ".find",
+        ),
+        (
+            "Order.count({ $and: [{ open: true }, { $where: 'this.a == ' + req.query.a }] })",
+            "Order.count",
+        ),
+        (
+            "const id = req.params.id; const js = 'this.a == ' + id; Order.find({ $where: js })",
+            "Order.find",
+        ),
+        (
+            "const filter = { $where: 'this.a == ' + req.query.a }; Order.find(filter)",
+            "Order.find",
+        ),
+        (
+            "const filter = {}; filter.$where = 'this.a == ' + req.query.a; Order.find(filter)",
+            "Order.find",
+        ),
+        (
+            "const id = strict ? Number(req.params.id) : req.params.id; Order.find({ $where: 'this.a == ' + id })",
+            "Order.find",
+        ),
+        ("Order.find().$where('this.a == ' + req.query.a)", ".$where"),
+    ] {
+        let tp = one(&format!(
+            "app.get('/o/:id', async (req, res) => {{ {found}; res.end(); }});"
+        ));
+        let tp: Vec<_> = tp.iter().map(|f| (f.0, f.1, f.2.as_str())).collect();
+        assert_eq!(
+            tp,
+            [(VulnClass::CodeInjection, Severity::High, api)],
+            "{found}"
+        );
+    }
+    let helper = one(
+        "function byId(id) { return Order.find({ $where: `this.id === '${id}'` }); }\n\
+         app.get('/o/:id', async (req, res) => { res.json(await byId(req.params.id)); });",
+    );
+    assert_eq!(helper.len(), 1, "{helper:?}");
+    for quiet in [
+        "Order.find({ $where: 'this.a == ' + Number(req.query.a) })",
+        "Order.find({ $where: 'this.total > this.paid' })",
+        "Order.find({ $where: function () { return this.total > this.paid; } })",
+        "Order.find({ a: String(req.query.a) })",
+        "Order.find({ $where: 'this.a == ' + parseInt(req.query.a, 10), b: String(req.query.b) })",
+        // Not given to a store.
+        "console.log({ $where: 'this.a == ' + req.query.a })",
+        "const filter = { $where: 'this.a == ' + req.query.a }; log.info(filter)",
+        "const id = req.query.id.replace(/[^\\w-]+/g, ''); Order.find({ $where: `this.id === '${id}'` })",
+    ] {
+        let code = format!("app.get('/o/:id', async (req, res) => {{ {quiet}; res.end(); }});");
+        assert_eq!(one(&code), [], "{quiet}");
+    }
+}
+
+/// The library checks the arguments of a tool: where its schema asks for text, no operator comes in.
+#[test]
+fn a_tool_whose_schema_asks_for_text_gives_no_operator() {
+    let found = |schema: &str| {
+        let found = one(&format!(
+            "const lookup = tool({{ inputSchema: {schema}, execute: async ({{ id }}) => orders.findOne({{ _id: id }}) }});"
+        ));
+        found
+            .iter()
+            .filter(|f| f.0 == VulnClass::NosqlInjection)
+            .count()
+    };
+    assert_eq!(
+        found("z.object({ id: z.string().describe('The order') })"),
+        0
+    );
+    assert_eq!(
+        found("z.object({ id: z.number(), tags: z.array(z.string()) })"),
+        0
+    );
+    assert_eq!(found("z.object({ id: z.any() })"), 1);
+    assert_eq!(found("z.object({ id: z.object({ a: z.string() }) })"), 1);
+    assert_eq!(found("z.object({ id: z.string() }).passthrough()"), 1);
+    assert_eq!(
+        found("{ type: 'object', properties: { id: { type: 'string' } } }"),
+        1
+    );
+}
+
+/// `update`, `remove` and `count` are words of a hash, a cache and an ORM too: only a collection takes a filter.
+#[test]
+fn the_older_methods_of_a_collection_take_a_filter() {
+    let on = |head: &str, call: &str| {
+        let found = one(&format!(
+            "{head}\napp.post('/r', async (req, res) => {{ {call}; res.end(); }});"
+        ));
+        found
+            .iter()
+            .filter(|f| f.0 == VulnClass::NosqlInjection)
+            .count()
+    };
+    let model = "const User = mongoose.model('User', schema);";
+    for (head, call) in [
+        (
+            "",
+            "db.collection('r').update({ _id: req.body.id }, { $set: { a: 1 } }, { multi: true })",
+        ),
+        ("", "db.collection('r').remove({ _id: req.body.id })"),
+        (
+            "const r = db.collection('r');",
+            "const n = await r.count({ owner: req.body.owner })",
+        ),
+        (
+            model,
+            "User.update({ mail: req.body.mail }, { $set: { a: 1 } })",
+        ),
+        (model, "User.remove({ mail: req.body.mail })"),
+        (
+            model,
+            "const q = {}; q.mail = req.body.mail; User.remove(q)",
+        ),
+        (model, "User.where({ mail: req.body.mail }).findOne()"),
+        (
+            "const r = new MarsDB.Collection('r');",
+            "r.update({ _id: req.body.id }, { $set: { a: 1 } })",
+        ),
+        (
+            "const r = new Datastore({ filename: 'r' });",
+            "r.remove({ _id: req.body.id }, { multi: true })",
+        ),
+        (
+            "let r; r = new Datastore({ filename: 'r' });",
+            "r.remove({ _id: req.body.id }, { multi: true })",
+        ),
+        // Known by the methods that the file calls on it.
+        (
+            "const load = () => User.findByIdAndUpdate(1, {});",
+            "User.remove({ mail: req.body.mail })",
+        ),
+        (
+            "function drop(r, id) { return r.remove({ _id: id }); }",
+            "drop(db.collection('r'), req.body.id)",
+        ),
+        ("", "User.findOneAndRemove({ mail: req.body.mail })"),
+        ("", "User.findByIdAndUpdate(req.body.id, { a: 1 })"),
+        ("", "User.findByIdAndDelete(req.body.id)"),
+        ("", "User.findByIdAndRemove(req.body.id)"),
+        (
+            "",
+            "r.findAndModify({ _id: req.body.id }, [], { $set: { a: 1 } })",
+        ),
+        (
+            "",
+            "r.findAndModify({ query: { _id: req.body.id }, update: { $set: { a: 1 } } })",
+        ),
+    ] {
+        assert_eq!(on(head, call), 1, "{head} {call}");
+    }
+    for (head, call) in [
+        (
+            model,
+            "User.update({ mail: String(req.body.mail) }, { $set: { a: 1 } })",
+        ),
+        (
+            model,
+            "User.update({ _id: { $eq: req.body.id } }, { $set: { a: 1 } })",
+        ),
+        (
+            model,
+            "User.update({ _id: req.params.id }, { $set: { a: req.body.a } })",
+        ),
+        (model, "User.where('mail').equals(req.body.mail)"),
+        (
+            "",
+            "User.findByIdAndUpdate(req.params.id, { name: req.body.name })",
+        ),
+        (
+            "",
+            "r.findAndModify({ query: { _id: 1 }, update: { $set: { a: req.body.a } } })",
+        ),
+        ("", "crypto.createHash('sha256').update(req.body.text)"),
+        ("", "cache.remove({ key: req.body.key })"),
+        ("", "list.count({ key: req.body.key })"),
+        ("", "knex('users').where({ mail: req.body.mail })"),
+        (
+            "",
+            "User.update({ name: req.body.name }, { where: { id: 1 } })",
+        ),
+        (
+            "const r = new Collection();\nclass Collection { remove(o) { return o.a; } }",
+            "r.remove({ a: req.body.a })",
+        ),
+        (
+            "function drop(r, id) { return r.remove({ _id: id }); }",
+            "drop(cache, req.body.id)",
+        ),
+    ] {
+        assert_eq!(on(head, call), 0, "{head} {call}");
+    }
+}
+
+#[test]
+fn a_filter_that_is_put_together_step_by_step_takes_an_operator_as_well() {
+    for found in [
+        "app.post('/s', async (req, res) => { const q = {}; q.name = req.body.name; res.json(await User.findOne(q)); });",
+        "app.post('/s', async (req, res) => { const { mail } = req.body; if (!mail) return res.end(); const q = { active: true }; q.mail = mail; res.json(await User.find(q)); });",
+        "app.post('/s', async (req, res) => { const q = {}; if (req.body.state) { q.state = req.body.state; } else { q.state = req.body.old; } res.json(await User.find(q)); });",
+        "app.post('/s', async (req, res) => { if (req.body.mail) { const q = {}; q.mail = req.body.mail; res.json(await User.findOne(q)); } });",
+        "app.post('/s', async (req, res) => { const q = {}; if (req.body.a) { q.a = req.body.a; } q.owner = req.body.owner; res.json(await User.find(q)); });",
+        "app.post('/s', async (req, res) => { const q = {}; q['name'] = req.body.name; await User.deleteOne(q); res.end(); });",
+        "app.post('/s', async (req, res) => { const q = { name: req.body.name }; res.json(await User.findOne(q)); });",
+    ] {
+        let tp = one(found);
+        assert_eq!(
+            tp.iter().map(|f| f.0).collect::<Vec<_>>(),
+            vec![VulnClass::NosqlInjection],
+            "{found}"
+        );
+    }
+    for quiet in [
+        // Text, or a value of the route's path, is never an operator.
+        "app.post('/s', async (req, res) => { const q = {}; q.name = String(req.body.name); res.json(await User.findOne(q)); });",
+        "app.get('/s/:id', async (req, res) => { const q = {}; q.owner = req.params.id; res.json(await User.findOne(q)); });",
+        "app.post('/s', async (req, res) => { const q = {}; q.name = 'x-' + req.body.name; res.json(await User.findOne(q)); });",
+        // Another variable's field, one that is written after the query, one that is overwritten before it.
+        "app.post('/s', async (req, res) => { const q = {}; const log = {}; log.name = req.body.name; res.json(await User.findOne(q)); });",
+        "app.post('/s', async (req, res) => { const q = {}; const user = await User.findOne(q); q.name = req.body.name; res.json(user); });",
+        "app.post('/s', async (req, res) => { const q = {}; q.name = req.body.name; q.name = 'fixed'; res.json(await User.findOne(q)); });",
+        // Without the parameter the query gives everything already.
+        "app.get('/s', async (req, res) => { const q = {}; if (req.query.state) { q.state = req.query.state; } res.json(await User.find(q)); });",
+        "app.get('/s', async (req, res) => { const { state, search } = req.query; const q = { active: true }; if (state && state !== 'all') q.state = state; if (search) { q.$or = [{ name: { $regex: search } }]; } res.json(await User.find(q)); });",
+        // An ORM's own options: their operators do not come from JSON.
+        "app.post('/s', async (req, res) => { const options = {}; options.where = { name: req.body.name }; res.json(await User.findOne(options)); });",
     ] {
         assert!(one(quiet).is_empty(), "{quiet}: {:?}", one(quiet));
     }
@@ -2176,6 +2527,61 @@ fn scan_jsx(src: &str) -> Vec<(VulnClass, Severity, String, &'static str)> {
 }
 
 #[test]
+fn a_helper_that_returns_a_lookup_checks_its_argument() {
+    let route = |helper: &str| {
+        one(&format!(
+            "{helper} app.get('/a', (req, res) => {{ const k = String(req.query.k); if (!kindOf(k)) return res.end(); fs.openSync(path.resolve(DIR, k), 'r'); }});"
+        ))
+        .len()
+    };
+    for returned in [
+        "KINDS.find((e) => e.id === id)",
+        "KINDS.find((e) => e.id === id) || null",
+        "KINDS.find((e) => id === e.id) ?? undefined",
+        "!!KINDS.find((e) => e.id === id)",
+        "KINDS.some((e) => e.id === id)",
+    ] {
+        assert_eq!(
+            route(&format!("function kindOf(id) {{ return {returned}; }}")),
+            0,
+            "{returned}"
+        );
+        assert_eq!(
+            route(&format!("const kindOf = (id) => {returned};")),
+            0,
+            "{returned}"
+        );
+    }
+    // Truthy whatever the list holds, another test than equality, or a list the caller gives.
+    for returned in [
+        "KINDS.find((e) => e.id === id) || DEFAULT",
+        "KINDS.find((e) => e.id === id) || true",
+        "!KINDS.find((e) => e.id === id)",
+        "KINDS.find((e) => e.id !== id)",
+        "KINDS.find((e) => id.startsWith(e.id))",
+    ] {
+        assert_eq!(
+            route(&format!("function kindOf(id) {{ return {returned}; }}")),
+            1,
+            "{returned}"
+        );
+    }
+    // A promise, or a generator, is truthy whatever the list holds.
+    for helper in [
+        "async function kindOf(id) { return KINDS.find((e) => e.id === id); }",
+        "const kindOf = async (id) => KINDS.find((e) => e.id === id);",
+        "const kindOf = async (id) => { return KINDS.some((e) => e.id === id); };",
+        "function* kindOf(id) { return KINDS.find((e) => e.id === id); }",
+    ] {
+        assert_eq!(route(helper), 1, "{helper}");
+    }
+    assert_eq!(
+        one("function kindOf(id, list) { return list.find((e) => e.id === id); } app.post('/a', (req, res) => { const k = String(req.body.k); if (!kindOf(k, req.body.list)) return res.end(); fs.openSync(path.resolve(DIR, k), 'r'); });").len(),
+        1
+    );
+}
+
+#[test]
 fn responses_of_attacker_chosen_urls_are_attacker_data() {
     use VulnClass::*;
     let helper = "async function doFetch(url) { const r = await fetch(url); return r.json(); }\n";
@@ -2387,6 +2793,47 @@ fn a_request_value_built_into_an_html_response_is_reflected_xss() {
 }
 
 #[test]
+fn an_object_given_to_send_is_json_and_no_xss() {
+    let xss = |body: &str| -> usize {
+        scan(&format!("app.get('/x', (req, res) => {{ {body} }});"))
+            .into_iter()
+            .filter(|f| f.0 == VulnClass::Xss)
+            .count()
+    };
+    // Answered as JSON, whatever text is built into it.
+    assert_eq!(
+        xss("res.status(404).send({ url: req.originalUrl + ' not found' });"),
+        0
+    );
+    assert_eq!(xss("res.send({ html: `<b>${req.query.q}</b>` });"), 0);
+    // The same text sent as a string is a page.
+    assert_eq!(xss("res.send(req.originalUrl + ' not found');"), 1);
+    // A type the response already has stays: under an HTML one the JSON text is a page.
+    let object = "send({ q: '<b>' + req.query.q });";
+    for typed in [
+        "res.type('html').",
+        "res.status(400).contentType('text/html').",
+        "res.set('Content-Type', 'text/html'); res.",
+        "res.setHeader('content-type', 'text/html; charset=utf-8'); res.",
+        "res.header({ 'Content-Type': 'text/html' }); res.",
+        "res.writeHead(200, { 'Content-Type': 'text/html' }); res.",
+        "if (req.query.page) { res.type('html'); } res.",
+        "res.type(settings.kind); res.",
+        "res.set(settings.headers); res.",
+    ] {
+        assert_eq!(xss(&format!("{typed}{object}")), 1, "{typed}");
+    }
+    for typed in [
+        "res.type('json').",
+        "res.set('Cache-Control', 'no-store'); res.",
+        "res.set({ 'X-Id': req.id }); res.",
+        "res.writeHead(200, { 'Content-Type': 'application/json' }); res.",
+    ] {
+        assert_eq!(xss(&format!("{typed}{object}")), 0, "{typed}");
+    }
+}
+
+#[test]
 fn electron_sinks_and_bullmq_workers() {
     // A critical sink, capped: what the app's own renderer sends is hardening.
     assert_eq!(
@@ -2448,6 +2895,111 @@ fn deep_set_helpers_with_tainted_paths() {
     assert!(scan("const _ = require('lodash');\napp.post('/s', (req, res) => { _.set(settings, 'theme', req.body.value); });").is_empty());
     // Map.set is not a deep write
     assert!(scan("app.post('/s', (req, res) => { cache.set(req.body.k, 1); });").is_empty());
+}
+
+#[test]
+fn inherited_plain_map_key_reaches_nested_write() {
+    let code = "function collect(rows) {\n\
+        const buckets = {};\n\
+        for (const row of rows) {\n\
+          if (!buckets[row.group]) buckets[row.group] = {};\n\
+          buckets[row.group][row.field] = 1;\n\
+        }\n\
+      }";
+    let found = scan(code);
+    assert_eq!(
+        found,
+        vec![(
+            VulnClass::PrototypePollution,
+            Severity::Low,
+            "buckets[key][property] =".to_owned(),
+            "dynamic-key",
+        )]
+    );
+    // The second key can be fixed: `__proto__` at the first lookup is enough.
+    assert_eq!(
+        scan(&code.replace("[row.field]", ".value"))
+            .into_iter()
+            .filter(|f| f.0 == VulnClass::PrototypePollution)
+            .count(),
+        1
+    );
+    assert_eq!(
+        scan(&code.replace("[row.field]", "['value']"))
+            .into_iter()
+            .filter(|f| f.0 == VulnClass::PrototypePollution)
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn inherited_map_detector_requires_plain_map_truthy_guard_and_matching_key() {
+    let code = "function collect(rows) {\n\
+        const buckets = {};\n\
+        for (const row of rows) {\n\
+          if (!buckets[row.group]) buckets[row.group] = {};\n\
+          buckets[row.group][row.field] = 1;\n\
+        }\n\
+      }";
+    for safe in [
+        code.replace(
+            "const buckets = {};",
+            "const buckets = Object.create(null);",
+        ),
+        code.replace("!buckets[row.group]", "!Object.hasOwn(buckets, row.group)"),
+        code.replace(
+            "if (!buckets[row.group]) buckets[row.group] = {};",
+            "buckets[row.group] = {};",
+        ),
+        code.replace(
+            "buckets[row.group][row.field]",
+            "buckets[row.other][row.field]",
+        ),
+        code.replace("row.group", "'trusted'"),
+    ] {
+        assert!(scan(&safe).is_empty(), "{safe}");
+    }
+}
+
+#[test]
+fn inherited_map_detector_handles_typed_nested_iteration() {
+    let found = scan_ts(
+        "function group(entries: { category: string; fields: Record<string, string> }[]) {\n\
+           const grouped: Record<string, Record<string, string>> = {};\n\
+           for (const entry of entries) {\n\
+             for (const field in entry.fields) {\n\
+               if (!grouped[entry.category]) { grouped[entry.category] = {}; }\n\
+               grouped[entry.category][field] = entry.fields[field];\n\
+             }\n\
+           }\n\
+         }",
+    );
+    assert_eq!(
+        found,
+        vec![(
+            VulnClass::PrototypePollution,
+            Severity::Low,
+            "grouped[key][property] =".to_owned(),
+            "dynamic-key",
+        )]
+    );
+}
+
+#[test]
+fn inherited_map_detector_keeps_plain_object_branch() {
+    let found = scan(
+        "function collect(rows, useNullMap) {\n\
+           let buckets = {};\n\
+           if (useNullMap) buckets = Object.create(null);\n\
+           for (const row of rows) {\n\
+             if (!buckets[row.group]) buckets[row.group] = {};\n\
+             buckets[row.group].value = 1;\n\
+           }\n\
+         }",
+    );
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, VulnClass::PrototypePollution);
 }
 
 #[test]
@@ -3091,7 +3643,48 @@ fn nest_parameters_follow_their_decorators_and_pipes() {
         "@Controller('items')\nexport class ItemsController {\n\
              @Get(':id') find(@Param('id') id) { return this.model.findOne({ _id: id }); }\n}\n",
     );
-    assert!(nosql.is_empty(), "{nosql:?}");
+    let mut classes = nosql.iter().map(|found| found.0);
+    assert!(
+        classes.all(|class| class != VulnClass::NosqlInjection),
+        "{nosql:?}"
+    );
+}
+
+#[test]
+fn a_record_is_looked_up_by_an_id_alone_and_by_nobody_who_asks_whose_it_is() {
+    let lookups = |body: &str| {
+        let source = format!("app.get('/n/:id', async (req, res) => {{ {body} }});");
+        let found = scan(&source);
+        found
+            .iter()
+            .filter(|found| found.0 == VulnClass::BrokenAccessControl)
+            .count()
+    };
+    for one in [
+        "res.json(await Note.findById(req.params.id));",
+        "res.json(await Note.findOne({ _id: req.params.id }));",
+        "res.json(await prisma.note.findUnique({ where: { id: Number(req.params.id) } }));",
+        "res.json(await db.select().from(notes).where(eq(notes.id, req.params.id)));",
+        "await knex('notes').where('id', req.params.id).del();",
+        "await prisma.note.delete({ where: { id: req.params.id } });",
+        "const id = Number(req.params.id); res.json(await Note.findById(id));",
+        "const id = Number(req.params.id); res.json(await prisma.note.findUnique({ where: { id } }));",
+        "const id = parseInt(req.params.id, 10); if (isNaN(id)) return res.sendStatus(400); res.json(await prisma.note.findUnique({ where: { id } }));",
+        "const { id } = req.params; if (!isValidObjectId(id)) return res.sendStatus(400); res.json(await Note.findById(id));",
+        "if (!isUUID(req.params.id)) return res.sendStatus(400); res.json(await Note.findById(req.params.id));",
+        "res.json(await notes.findOne({ _id: new ObjectId(req.params.id) }));",
+    ] {
+        assert_eq!(lookups(one), 1, "{one}");
+    }
+    for none in [
+        "res.json(await Note.findOne({ _id: req.params.id, user: req.user.id }));",
+        "const note = await Note.findById(req.params.id); if (note.userId !== req.user.id) return res.sendStatus(404); res.json(note);",
+        "res.json(await Note.findOne({ slug: req.params.id }));",
+        "res.json(await Note.findOne({ ...filter, _id: req.params.id }));",
+        "const id = Number(process.env.FIRST); res.json(await Note.findById(id));",
+    ] {
+        assert_eq!(lookups(none), 0, "{none}");
+    }
 }
 
 #[test]
@@ -3167,6 +3760,8 @@ fn deep_nesting_is_capped_not_overflowed() {
         // The parser needs its bounded stack (never a default thread); the walker's own
         // recursion is capped.
         let stack = crate::process::parser_stack_bound(src.as_bytes());
+        // A file is never walked on less than a worker has.
+        let stack = stack.max(crate::process::WORKER_STACK_BYTES);
         let truncated = std::thread::Builder::new()
             .stack_size(stack)
             .spawn(move || {
@@ -3187,6 +3782,29 @@ fn deep_nesting_is_capped_not_overflowed() {
             .unwrap();
         assert!(truncated);
     }
+}
+
+#[test]
+fn long_addition_chain_scans_early_taint_without_truncation() {
+    // Generated JavaScript often builds a long string with `+`. The first operand must
+    // still reach the sink even when more than MAX_DEPTH additions follow it.
+    let src = format!(
+        "{HEAD}app.get('/p', (req, res) => {{ exec(req.query.host{}); }});",
+        " + 'x'".repeat(450)
+    );
+    let allocator = Allocator::default();
+    let ret = Parser::new(
+        &allocator,
+        &src,
+        source_type(SourceKind::Js, PackageType::CommonJs),
+    )
+    .with_options(parse_options())
+    .parse();
+    assert!(!ret.fatal_error, "{:?}", ret.diagnostics);
+    let result = scan_program(&ret.program, &src);
+    assert!(!result.truncated);
+    assert_eq!(result.findings.len(), 1, "{:?}", result.findings);
+    assert_eq!(result.findings[0].class, VulnClass::CommandInjection);
 }
 
 /// The XXE findings of `src`: (severity, sink api).
@@ -3606,6 +4224,78 @@ fn a_whole_request_object_written_into_a_model_is_mass_assignment() {
 }
 
 #[test]
+fn a_whole_request_object_behind_an_update_operator_is_mass_assignment() {
+    let found = of_class(
+        r"
+        app.put('/a/:id', async (req, res) => { await users.updateOne({ _id: req.params.id }, { $set: req.body }); res.end(); });
+        app.put('/b/:id', async (req, res) => { const changes = req.body; res.json(await User.findByIdAndUpdate(req.params.id, { $set: changes }, { new: true })); });
+        app.put('/c/:id', async (req, res) => { await users.updateMany({}, { $set: { ...req.body, seen: true } }); res.end(); });
+        app.put('/d/:id', async (req, res) => { await users.updateOne({ _id: req.params.id }, { $setOnInsert: req.body }, { upsert: true }); res.end(); });
+    ",
+        VulnClass::MassAssignment,
+    );
+    assert_eq!(
+        found,
+        vec![
+            (Severity::High, "users.updateOne".to_owned()),
+            (Severity::High, "User.findByIdAndUpdate".to_owned()),
+            (Severity::High, "users.updateMany".to_owned()),
+            (Severity::High, "users.updateOne".to_owned()),
+        ]
+    );
+    let quiet = of_class(
+        r"
+        app.put('/a/:id', async (req, res) => { await users.updateOne({ _id: req.params.id }, { $set: { name: req.body.name } }); res.end(); });
+        app.put('/b/:id', async (req, res) => { const { name } = req.body; await users.updateOne({ _id: req.params.id }, { $set: { name } }); res.end(); });
+        app.put('/c/:id', async (req, res) => { await users.updateOne({ _id: req.params.id }, { $set: schema.parse(req.body) }); res.end(); });
+        app.put('/d/:id', async (req, res) => { await users.updateOne({ _id: req.params.id }, { $inc: { visits: 1 } }); res.end(); });
+    ",
+        VulnClass::MassAssignment,
+    );
+    assert_eq!(quiet, vec![]);
+}
+
+#[test]
+fn a_body_that_is_read_with_a_call_or_taken_apart_is_still_a_whole_one() {
+    let found = of_class(
+        r"
+        export async function POST(req) { const body = await req.json(); return Response.json(await prisma.user.create({ data: body })); }
+        export async function PUT(request) { return Response.json(await prisma.user.update({ where: { id }, data: await request.json() })); }
+        export async function PATCH(req) { const { id, ...rest } = await req.json(); return Response.json(await prisma.user.update({ where: { id }, data: rest })); }
+        app.put('/a/:id', async (req, res) => { const { _id, ...changes } = req.body; res.json(await User.findByIdAndUpdate(req.params.id, changes)); });
+        app.put('/b/:id', async (req, res) => { const { _id, ...changes } = req.body; res.json(await User.findByIdAndUpdate(req.params.id, { $set: changes })); });
+        app.put('/c/:id', async (req, res) => { const changes = { ...req.body, seen: true }; res.json(await User.findByIdAndUpdate(req.params.id, changes)); });
+        app.put('/d/:id', async (req, res) => { let changes = {}; if (req.body) { changes = req.body; res.json(await User.findByIdAndUpdate(req.params.id, changes)); } });
+    ",
+        VulnClass::MassAssignment,
+    );
+    assert_eq!(
+        found.iter().map(|f| f.1.as_str()).collect::<Vec<_>>(),
+        [
+            ".create",
+            ".update",
+            ".update",
+            "User.findByIdAndUpdate",
+            "User.findByIdAndUpdate",
+            "User.findByIdAndUpdate",
+            "User.findByIdAndUpdate"
+        ]
+    );
+    let quiet = of_class(
+        r"
+        export async function POST(req) { const { name } = await req.json(); return Response.json(await prisma.user.create({ data: { name } })); }
+        export async function PUT(req) { const body = schema.parse(await req.json()); return Response.json(await prisma.user.update({ where: { id }, data: body })); }
+        export async function PATCH(req) { const answer = await fetch('https://api.example.com/me'); const body = await answer.json(); return Response.json(await prisma.user.create({ data: body })); }
+        app.put('/a/:id', async (req, res) => { const { role, isAdmin, ...changes } = req.body; res.json(await User.findByIdAndUpdate(req.params.id, changes)); });
+        app.put('/b/:id', async (req, res) => { const { _id, ...changes } = await load(req.params.id); res.json(await User.findByIdAndUpdate(req.params.id, changes)); });
+        app.put('/c/:id', async (req, res) => { let changes = req.body; changes = { name: changes.name }; res.json(await User.findByIdAndUpdate(req.params.id, changes)); });
+    ",
+        VulnClass::MassAssignment,
+    );
+    assert_eq!(quiet, vec![]);
+}
+
+#[test]
 fn named_fields_or_a_validated_copy_written_into_a_model_are_not_mass_assignment() {
     let found = of_class(
         r"
@@ -3646,6 +4336,115 @@ fn an_upload_stored_under_the_client_s_name_is_unrestricted() {
             (Severity::High, "multer.diskStorage".to_owned()),
             (Severity::High, "file.mv".to_owned()),
         ]
+    );
+}
+
+#[test]
+fn an_upload_named_by_a_helper_that_answers_with_listed_values_is_restricted() {
+    let stored = |helper: &str, name: &str| {
+        of_class(
+            &format!(
+                r"
+                const multer = require('multer');
+                const path = require('path');
+                const IMAGES = {{ image: ['png', 'jpg'] }};
+                {helper}
+                const storage = multer.diskStorage({{
+                    filename: (req, file, cb) => cb(null, {name}),
+                }});
+            "
+            ),
+            VulnClass::UnrestrictedUpload,
+        )
+        .len()
+    };
+    let listed = r"function extension(kind, name) {
+        const own = path.extname(name).toLowerCase();
+        if (IMAGES[kind]?.includes(own)) return `.${own}`;
+        return '.bin';
+    }";
+    let call = "Date.now() + extension(file.fieldname, file.originalname)";
+    assert_eq!(stored(listed, call), 0);
+    for helper in [
+        "const EXT = { 'image/png': '.png' }; const extension = (kind, name) => EXT[kind] || '.bin';",
+        "const extension = (kind, name) => ['.png'].includes(path.extname(name)) ? '.png' : '.bin';",
+        "function extension(kind, name) { const own = path.extname(name); if (!IMAGES.image.includes(own)) { return '.bin'; } return own; }",
+    ] {
+        assert_eq!(stored(helper, call), 0, "{helper}");
+    }
+    // The name is used beside the helper too.
+    assert_eq!(
+        stored(
+            listed,
+            "extension(file.fieldname, file.originalname) + file.originalname"
+        ),
+        1
+    );
+    // Helpers that give the name back, checked against a list or not, or hand it on.
+    for helper in [
+        "function extension(kind, name) { return path.extname(name); }",
+        "function extension(kind, name) { if (IMAGES[kind]?.includes(kind)) return path.extname(name); return '.bin'; }",
+        "function extension(kind, name) { if (!IMAGES.image.includes(kind)) throw new Error(); return name; }",
+        "function extension(kind, name) { if (IMAGES.image.includes(path.extname(name))) throw new Error(); return path.extname(name); }",
+        "const slug = require('slug'); function extension(kind, name) { if (IMAGES.image.includes(kind)) return slug(name); return '.bin'; }",
+        "function extension(kind, name) { const parts = name.split('.'); if (parts.includes('png')) return parts.pop(); return '.bin'; }",
+        "function extension(kind, name) { if (IMAGES.image.includes(kind)) return [Date.now(), name].join('-'); return '.bin'; }",
+        "function extension(kind, name) { if (IMAGES.image.includes(kind)) cb(null, name); }",
+        // A list the caller gives, and a way out that no check holds.
+        "function extension(allowed, name) { return allowed.includes(name) ? name : '.bin'; }",
+        "function extension(kind, name) { switch (kind) { case 'a': return name; } return '.bin'; }",
+        "function extension(kind, name) { if (IMAGES.image.includes(name) || kind) return name; return '.bin'; }",
+        // A table or a list that the file writes to, or lets another do.
+        "const T = { a: '.png' }; function extension(kind, name) { T[kind] = name; return T[kind]; }",
+        "const T = { a: '.png' }; const keep = (k, v) => { T[k] ||= v; }; function extension(kind, name) { return T[kind]; }",
+        "const T = { a: '.png' }; function extension(kind, name) { [T[kind]] = [name]; return T[kind]; }",
+        "const T = { a: '.png' }; Object.assign(T, settings); function extension(kind, name) { return T[kind]; }",
+        "const L = ['.png']; function extension(kind, name) { L.push(name); const own = path.extname(name); return L.includes(own) ? own : '.bin'; }",
+        "function extension(kind, name) { IMAGES[kind].push(name); const own = path.extname(name); if (IMAGES[kind].includes(own)) return own; return '.bin'; }",
+        // A value that may change after the list was asked.
+        "function extension(kind, name) { let own = kind; if (!IMAGES.image.includes(own)) return '.bin'; own = path.extname(name); return own; }",
+        "function extension(own, name) { if (!IMAGES.image.includes(own)) return '.bin'; own = path.extname(name); return own; }",
+        "function extension(kind, name) { const own = kind; if (IMAGES.image.includes(own)) { const own = path.extname(name); return own; } return '.bin'; }",
+        // What it does before it returns may carry the name off.
+        "function extension(cb, name) { cb(null, name); return '.png'; }",
+        "function extension(cb, name) { const done = cb(null, name); return '.png'; }",
+        "function extension(cb, name) { if (cb(null, name)) return '.png'; return '.bin'; }",
+        "function extension(cb, name) { return cb(null, name) ? '.png' : '.bin'; }",
+        "function extension(cb, name) { name.replace(/x/, cb); return '.png'; }",
+        "function extension(cb, name) { const done = name.replace(/x/, cb); return '.png'; }",
+        "function extension(file, name) { if (name) file.ext = name; return '.bin'; }",
+        "function extension(kind, name, done = kind(name)) { return '.bin'; }",
+        // A method that shares the name is not the function called, nor need a `let` be.
+        "const other = { extension(kind) { return '.png'; } };",
+        "let extension = () => '.png'; extension = (kind, name) => name;",
+        // Every place a table's entry is written from.
+        "const T = { a: '.png' }; function extension(kind, name) { [T[kind], kind] = [name, 1]; return T[kind]; }",
+        "const T = { a: '.png' }; function extension(kind, name) { [kind, T[kind]] = [1, name]; return T[kind]; }",
+        "const T = { a: '.png' }; function extension(kind, name) { ({ x: T[kind], y: kind } = { x: name }); return T[kind]; }",
+        "const T = { a: '.png' }; function extension(kind, name) { for (T[kind] of [name]) ; return T[kind]; }",
+        "const T = { a: '.png' }; function extension(kind, name) { ++T[kind]; (T[kind]) = name; return T[kind]; }",
+    ] {
+        assert_eq!(stored(helper, call), 1, "{helper}");
+    }
+    // What is given to the helper may itself hand the name on.
+    assert_eq!(
+        stored(listed, "extension(cb(null, file.originalname), 'a')"),
+        1
+    );
+    // A parenthesis in what the helper is given swallows nothing that follows.
+    assert_eq!(
+        stored(
+            listed,
+            "extension('(', file.originalname) + file.originalname"
+        ),
+        1
+    );
+    assert_eq!(
+        stored(
+            listed,
+            "extension(file.originalname.split('(')[0], 'a') + path.extname(file.originalname)"
+        ),
+        1
     );
 }
 
@@ -3742,4 +4541,1651 @@ fn a_helper_that_dispatches_on_a_component_s_props_is_not_flagged() {
         VulnClass::UnsafeReflection,
     );
     assert_eq!(found, vec![]);
+}
+
+#[test]
+fn a_development_server_open_to_every_origin() {
+    let found = |options: &str| {
+        scan(&format!(
+            "const cors = require('cors');\n\
+             module.exports = {{ configureServer(server) {{ server.middlewares.use(cors({options})); }} }};\n"
+        ))
+    };
+    let open = vec![(
+        VulnClass::CrossOriginAccess,
+        Severity::Medium,
+        DEVELOPMENT_SERVER_CORS.to_owned(),
+        "http",
+    )];
+    assert_eq!(found(""), open);
+    assert_eq!(found("{ origin: true, maxAge: 1 }"), open);
+    assert_eq!(found("{ origin: '*' }"), open);
+    assert_eq!(found("{ methods: ['GET'] }"), open);
+    // With credentials it is the finding of the rule for credentialed grants, once.
+    assert_eq!(found("{ origin: true, credentials: true }").len(), 1);
+    assert_ne!(
+        found("{ origin: true, credentials: true }")[0].2,
+        DEVELOPMENT_SERVER_CORS
+    );
+    // An allowlist, or options that are not all written here.
+    assert_eq!(found("{ origin: ['http://localhost:3000'] }"), vec![]);
+    assert_eq!(found("{ origin: 'http://localhost:4000' }"), vec![]);
+    assert_eq!(
+        found("{ origin: /^http:\\/\\/localhost(:\\d+)?$/ }"),
+        vec![]
+    );
+    assert_eq!(found("{ origin: false }"), vec![]);
+    assert_eq!(found("{ ...defaults }"), vec![]);
+    assert_eq!(found("options"), vec![]);
+    // A server of its own is judged by the rules for servers with credentials.
+    assert_eq!(
+        scan(
+            "const cors = require('cors');\nconst app = require('express')();\napp.use(cors());\n"
+        ),
+        vec![]
+    );
+    // Another `cors` than the package's.
+    assert_eq!(
+        scan(
+            "const cors = require('./cors');\nmodule.exports = { configureServer(server) { server.middlewares.use(cors()); } };\n"
+        ),
+        vec![]
+    );
+}
+
+/// The api of each prototype-pollution finding.
+fn pollutions(src: &str) -> Vec<String> {
+    scan(src)
+        .into_iter()
+        .filter(|(class, ..)| *class == VulnClass::PrototypePollution)
+        .map(|(_, _, api, _)| api)
+        .collect()
+}
+
+#[test]
+fn a_write_at_the_end_of_a_walk_along_keys() {
+    // Keys of a text, walked in a loop.
+    assert_eq!(
+        pollutions(
+            "function set(target, path, value) { const keys = path.split('.'); let at = target;\n\
+             for (let i = 0; i < keys.length - 1; i++) { at[keys[i]] = at[keys[i]] || {}; at = at[keys[i]]; }\n\
+             at[keys[keys.length - 1]] = value; }"
+        ),
+        ["at[key] ="]
+    );
+    // Keys of a parameter's property, a node made on the way, the last key in a local.
+    assert_eq!(
+        pollutions(
+            "function assign(node, root) { var keys = node.key; var at = root;\n\
+             for (var i = 0; i < keys.length - 1; i++) { var k = keys[i]; if (at[k] === undefined) at[k] = table(); at = at[k]; }\n\
+             var last = keys[keys.length - 1]; at[last] = node.value; }"
+        ),
+        ["at[key] ="]
+    );
+    // A delete there, too.
+    assert_eq!(
+        pollutions(
+            "function remove(input, name) { const parts = name.split(/\\./).filter(Boolean); let at = input;\n\
+             for (let i = 0; i < parts.length - 1; i++) { if (at[parts[i]] == null) return; at = at[parts[i]]; }\n\
+             delete at[parts[parts.length - 1]]; }"
+        ),
+        ["delete at[key]"]
+    );
+    // In a callback, where the last key sets and the others walk; and through reduce.
+    assert_eq!(
+        pollutions(
+            "function deepSet(obj, keys, value) { keys.forEach((key, i) => {\n\
+             if (i === keys.length - 1) obj[key] = value; else obj = obj[key] = obj[key] || {}; }); }\n\
+             function byReduce(root, path, value) { const parts = path.split('.'); const last = parts.pop();\n\
+             const parent = parts.reduce((acc, part) => acc[part] || (acc[part] = {}), root); parent[last] = value; }"
+        ),
+        ["obj[key] =", "parent[key] ="]
+    );
+}
+
+#[test]
+fn a_walk_that_names_its_keys_or_reads_only_is_no_write() {
+    for body in [
+        // A check of the keys.
+        "function set(t, path, v) { const keys = path.split('.'); let at = t;\n\
+         for (let i = 0; i < keys.length - 1; i++) { if (keys[i] === '__proto__') return; at = at[keys[i]] ||= {}; }\n\
+         at[keys[keys.length - 1]] = v; }",
+        "function set(t, keys, v) { for (let i = 0; i < keys.length - 1; i++) {\n\
+         if (!Object.hasOwn(t, keys[i])) t[keys[i]] = {}; t = t[keys[i]]; } t[keys[keys.length - 1]] = v; }",
+        // A read, a walk through `children`, a number of a grid, a path written in the program.
+        "function get(o, path) { let at = o; for (const k of path.split('.')) at = at[k]; return at; }",
+        "function count(tree, words) { let node = tree; for (const w of words.split(' ')) node = node.children[w]; node.n += 1; }",
+        "function cell(grid, v) { let row = grid; for (let d = 0; d < 1; d++) row = row[d]; row[0] = v; }",
+        "const config = {};\nfunction init(v) { let at = config; for (const p of 'a.b'.split('.')) at = at[p] ||= {}; at.port = v; }",
+        // A path of the file's own, and keys held against a list.
+        "const PATH = 'a.b';\nfunction set(t, v) { const keys = PATH.split('.').filter(Boolean); let at = t;\n\
+         for (let i = 0; i < keys.length - 1; i++) at = at[keys[i]] ||= {}; at[keys[keys.length - 1]] = v; }",
+        "function set(t, path, v) { const keys = path.split('.'); if (!keys.every((k) => ALLOWED.has(k))) return;\n\
+         const last = keys.pop(); let at = t; for (const k of keys) at = at[k] ||= {}; at[last] = v; }",
+        "function set(t, path, v) { const keys = path.split('.'); let at = t; if (keys.some((k) => !names.includes(k))) return;\n\
+         for (let i = 0; i < keys.length - 1; i++) at = at[keys[i]] ||= {}; at[keys[keys.length - 1]] = v; }",
+        "function set(t, path, v) { const keys = path.split('.'); let at = t;\n\
+         for (let i = 0; i < keys.length - 1; i++) { if (!ALLOWED.includes(keys[i])) return; at = at[keys[i]] ||= {}; }\n\
+         at[keys[keys.length - 1]] = v; }",
+        // A record looked up and written, and a copy.
+        "function visit(nodes, ids) { for (const id of ids) { const node = nodes[id]; node.seen = true; } }",
+        "function copy(value) { const out = {}; for (const key of Object.keys(value)) out[key] = value[key]; return out; }",
+    ] {
+        assert_eq!(pollutions(body), Vec::<String>::new(), "{body}");
+    }
+}
+
+#[test]
+fn a_dictionary_filled_with_or_assignment_skips_the_inherited_key() {
+    for filled in [
+        "columns[key] ||= new Array(n);",
+        "columns[key] ??= [];",
+        "columns[key] = columns[key] || {};",
+        "columns[key] || (columns[key] = {});",
+    ] {
+        let found = pollutions(&format!(
+            "function f(row, n) {{ const columns = {{}}; for (const key of Object.keys(row)) {{ {filled} columns[key][0] = row[key]; }} }}"
+        ));
+        assert_eq!(found, ["columns[key][property] ="], "{filled}");
+    }
+    for walked in [
+        "for (const key in row) { columns[key] ||= {}; columns[key].first = row[key]; }",
+        "Object.entries(row).forEach(([key, value]) => { columns[key] ??= {}; columns[key].first = value; });",
+        "for (const key of n.split(',')) { columns[key] ||= {}; columns[key].first = 1; }",
+    ] {
+        let found = pollutions(&format!(
+            "function f(row, n) {{ const columns = {{}}; {walked} }}"
+        ));
+        assert_eq!(found, ["columns[key][property] ="], "{walked}");
+    }
+    // The program's own names: of a list it was given, or a property of a record of its own.
+    for named in [
+        "n.forEach((key) => { columns[key] ||= {}; columns[key].first = 1; });",
+        "for (const item of n) { const key = item.kind; columns[key] = columns[key] || {}; columns[key].first = 1; }",
+    ] {
+        let found = pollutions(&format!(
+            "function f(row, n) {{ const columns = {{}}; {named} }}"
+        ));
+        assert_eq!(found, Vec::<String>::new(), "{named}");
+    }
+    for safe in [
+        // A list that is pushed to, a counter, a dictionary without a prototype, a Map.
+        "const columns = {}; for (const key of Object.keys(row)) { columns[key] ||= []; columns[key].push(row[key]); }",
+        "const columns = {}; for (let i = 0; i < n; i++) { columns[i] ||= {}; columns[i].row = row[i]; }",
+        "const columns = Object.create(null); for (const key of Object.keys(row)) { columns[key] ||= []; columns[key][0] = 1; }",
+        "const columns = {}; for (const key of Object.keys(row)) { if (key === '__proto__') continue; columns[key] ||= []; columns[key][0] = 1; }",
+    ] {
+        let found = pollutions(&format!("function f(row, n) {{ {safe} }}"));
+        assert_eq!(found, Vec::<String>::new(), "{safe}");
+    }
+}
+
+#[test]
+fn a_request_object_kept_in_a_field_is_still_the_request() {
+    let found = |body: &str| {
+        scan(&format!(
+            "const http = require('http'), {{ exec }} = require('child_process');\n{body}\n\
+             http.createServer((req, res) => {{ new Lister(req).list(); res.end(); }}).listen(4000);"
+        ))
+        .into_iter()
+        .filter(|(class, ..)| *class == VulnClass::CommandInjection)
+        .count()
+    };
+    for unsafe_class in [
+        "class Lister { constructor(request) { this.request = request; } list() { exec('ls ' + this.request.headers['x-folder']); } }",
+        "class Lister { #request; constructor(request) { this.#request = request; } list() { exec('ls ' + this.#request.url); } }",
+        "class Lister { constructor(req) { this.ctx = req; } list() { const request = this.ctx; exec('ls ' + request.url); } }",
+        "class Lister { constructor(folder) {} list() {} }\nclass Other { #dir; constructor(req) { this.#dir = req.url; } run() { exec('ls ' + this.#dir); } }\nhttp.createServer((req) => new Other(req).run());",
+    ] {
+        assert_eq!(found(unsafe_class), 1, "{unsafe_class}");
+    }
+    for safe in [
+        // What a handler before the request put there, a number, options of the program's own.
+        "class Lister { constructor(request) { this.request = request; } list() { exec('ls ' + this.request.user.home); exec('du ' + parseInt(this.request.url, 10)); } }",
+        "class Lister { #dir = 'files'; constructor(request) { this.request = request; } list() { exec('ls ' + this.#dir); } }",
+        "class Lister { constructor(options) { this.request = options; } list() { exec('ls ' + this.request.url); } }",
+    ] {
+        assert_eq!(found(safe), 0, "{safe}");
+    }
+}
+
+#[test]
+fn a_whole_body_copied_or_handed_to_a_service_is_still_mass_assignment() {
+    let found = |routes: &str| {
+        scan(&format!(
+            "const express = require('express'), {{ Model }} = require('sequelize'), app = express();\n\
+             async function create(data) {{ return Model.create(data); }}\n\
+             async function store(values) {{ const row = new Model(); Object.assign(row, values); return Model.create(row); }}\n\
+             {routes}"
+        ))
+        .into_iter()
+        .filter(|(class, ..)| *class == VulnClass::MassAssignment)
+        .count()
+    };
+    for (routes, reports) in [
+        ("app.post('/a', (req, res) => create(req.body));", 1),
+        (
+            "app.post('/a', (req, res) => { const body = req.body; store(body); });",
+            1,
+        ),
+        (
+            "app.post('/a', (req, res) => Model.create(Object.assign({}, req.body)));",
+            1,
+        ),
+        (
+            "app.post('/a', (req, res) => { const row = {}; Object.assign(row, req.body); Model.create(row); });",
+            1,
+        ),
+        // A cache, not a model.
+        (
+            "const cache = new Map(); const keep = (id, value) => cache.set(id, value);\n\
+          app.post('/a', (req, res) => keep(req.user.id, req.body));",
+            0,
+        ),
+        // Another program's `set`, and a digest: no model, though the file imports one.
+        (
+            "const keep = (store, value) => store.set('session', value);\n\
+          app.post('/a', (req, res) => keep(app.locals.store, req.body));",
+            0,
+        ),
+        (
+            "const crypto = require('crypto'); const sign = (body) => crypto.createHmac('sha256', 'k').update(body).digest('hex');\n\
+          app.post('/a', (req, res) => res.send(sign(req.body)));",
+            0,
+        ),
+        (
+            "app.post('/a', (req, res) => res.send(require('crypto').createHash('sha1').update(req.body).digest('hex')));",
+            0,
+        ),
+        // The fields are named by the program, checked, or picked before the service sees them.
+        (
+            "app.post('/a', (req, res) => create({ name: req.body.name }));",
+            0,
+        ),
+        (
+            "app.post('/a', (req, res) => store(schema.parse(req.body)));",
+            0,
+        ),
+        (
+            "app.post('/a', (req, res) => create(pick(req.body, ['name'])));",
+            0,
+        ),
+        (
+            "app.post('/a', (req, res) => { const row = {}; Object.assign(row, { name: req.body.name }); Model.create(row); });",
+            0,
+        ),
+        // A service's own method is followed, not taken for a model's of the same name.
+        (
+            "class Items { change(data) { return this.update([1], data); }\n\
+          update(keys, data) { return Model.create(pickAllowed(data)); } }\n\
+          app.patch('/a', (req, res) => new Items().change(req.body));",
+            0,
+        ),
+        (
+            "class Items { change(data) { return this.update([1], data); }\n\
+          update(keys, data) { return Model.create(data); } }\n\
+          app.patch('/a', (req, res) => new Items().change(req.body));",
+            1,
+        ),
+    ] {
+        assert_eq!(found(routes), reports, "{routes}");
+    }
+}
+
+#[test]
+fn a_path_checked_with_index_of_the_base_is_contained() {
+    let found = |check: &str| {
+        scan(&format!(
+            "const http = require('http'), fs = require('fs'), path = require('path');\n\
+             http.createServer((request, response) => {{\n\
+             const filename = path.resolve(path.join(base, request.url));\n\
+             {check}\n\
+             fs.readFile(filename, (err, file) => response.end(file)); }});"
+        ))
+        .into_iter()
+        .filter(|(class, ..)| *class == VulnClass::PathTraversal)
+        .count()
+    };
+    assert_eq!(found(""), 1);
+    // Found anywhere in the path, or a sibling that shares the base's name.
+    assert_eq!(
+        found("if (filename.indexOf(base) === -1) return response.end();"),
+        1
+    );
+    assert_eq!(
+        found("if (filename.indexOf(base) !== 0) return response.end();"),
+        1
+    );
+    for check in [
+        "if (filename.indexOf(base + path.sep) !== 0) return response.end();",
+        "if (filename !== base && filename.indexOf(base + path.sep) !== 0) return response.end();",
+        "if (0 !== filename.indexOf(`${base}/`)) return response.end();",
+    ] {
+        assert_eq!(found(check), 0, "{check}");
+    }
+}
+
+#[test]
+fn a_fetch_response_is_a_page_only_when_its_headers_say_html() {
+    let found = |response: &str| {
+        scan(&format!(
+            "const http = require('http'), escapeHtml = require('escape-html');\n\
+             http.createServer((request) => {{ const title = new URL(request.url).searchParams.get('t');\n\
+             return {response}; }});"
+        ))
+        .into_iter()
+        .filter(|(class, ..)| *class == VulnClass::Xss)
+        .count()
+    };
+    for html in [
+        "new Response(`<h1>${title}</h1>`, { headers: { 'content-type': 'text/html' } })",
+        "new NextResponse('<p>' + title + '</p>', { status: 200, headers: { 'Content-Type': `text/html; charset=utf-8` } })",
+    ] {
+        assert_eq!(found(html), 1, "{html}");
+    }
+    for other in [
+        "new Response(`<h1>${title}</h1>`, { headers: { 'content-type': 'text/plain' } })",
+        "new Response(`<h1>${title}</h1>`)",
+        "new Response(JSON.stringify({ title }), { headers: { 'content-type': 'application/json' } })",
+        "new Response('<h1>Title</h1>', { headers: { 'content-type': 'text/html' } })",
+        "new Response(`<h1>${escapeHtml(title)}</h1>`, { headers: { 'content-type': 'text/html' } })",
+    ] {
+        assert_eq!(found(other), 0, "{other}");
+    }
+}
+
+#[test]
+fn a_render_helper_takes_the_whole_request_only_when_the_caller_passes_it() {
+    let found = |routes: &str| {
+        scan(&format!(
+            "const express = require('express'), ejs = require('ejs'), app = express();\n\
+             function page(res, locals) {{ res.render('hello', locals); }}\n{routes}"
+        ))
+        .into_iter()
+        .filter(|(class, ..)| *class == VulnClass::TemplateInjection)
+        .count()
+    };
+    assert_eq!(
+        found("app.get('/a', (req, res) => page(res, req.query));"),
+        1
+    );
+    for named in [
+        "app.get('/a', (req, res) => page(res, { name: req.query.name }));",
+        "app.get('/a', (req, res) => page(res, { name: String(req.query.name) }));",
+        "app.get('/a', (req, res) => page(res, req.query.name));",
+    ] {
+        assert_eq!(found(named), 0, "{named}");
+    }
+}
+
+/// Handlebars takes `layout` from the locals of a page, and reads the file that it names.
+#[test]
+fn the_layout_that_a_client_can_set_is_a_path() {
+    let found = |routes: &str| {
+        let source = format!(
+            "const LAYOUTS = ['main', 'print'];\n\
+             function page(res, locals) {{ res.render('hello', locals); }}\n{routes}"
+        );
+        let all = raw_findings(&source).into_iter();
+        all.filter(|f| f.class == VulnClass::PathTraversal && f.api == "res.render")
+            .map(|f| {
+                let input = f.origin.inputs.located().into_iter().next();
+                input.map_or_else(String::new, |i| format!("{}.{}", i.part, i.path.join(".")))
+            })
+            .collect::<Vec<_>>()
+    };
+    for (route, input) in [
+        (
+            "app.get('/', (req, res) => { res.render('a', req.query); });",
+            "query.layout",
+        ),
+        (
+            "app.post('/', (req, res) => { res.render('a', { ...req.body }); });",
+            "body.layout",
+        ),
+        (
+            "app.post('/', (req, res) => { res.render('a', { layout: 'main', ...req.body }); });",
+            "body.layout",
+        ),
+        (
+            "app.post('/', (req, res) => { const l = { ...req.body, title: 'x' }; res.render('a', l); });",
+            "body.layout",
+        ),
+        (
+            "app.get('/', (req, res) => { res.render('a', { layout: req.query.theme }); });",
+            "query.theme",
+        ),
+        (
+            "app.post('/', (req, res) => { page(res, req.body); });",
+            "body.layout",
+        ),
+        (
+            "app.post('/', (req, res) => { page(res, { ...req.body, title: 'x' }); });",
+            "body.layout",
+        ),
+        (
+            "app.get('/', (req, res) => { page(res, { layout: req.query.theme }); });",
+            "query.theme",
+        ),
+        // A router of its own, a function called at once, others behind the client's, a callback.
+        (
+            "router.post('/', (req, res, next) => {\n\
+             void (async () => {\n\
+             const vars = { title: await title(), color: theme.color };\n\
+             if (req.body.layout && isOn(req.body.layout)) {\n\
+             res.render('a', { ...req.body, ...vars }, (error, html) => { if (error) next(error); else res.send(html); });\n\
+             }\n})();\n});\nexport default router;",
+            "body.layout",
+        ),
+    ] {
+        assert_eq!(found(route), [input], "{route}");
+    }
+    for route in [
+        "app.get('/', (req, res) => { res.render('a', { title: req.query.title }); });",
+        "app.post('/', (req, res) => { res.render('a', { form: req.body }); });",
+        "app.post('/', (req, res) => { res.render('a', { ...req.body, layout: 'main' }); });",
+        "app.post('/', (req, res) => { res.render('a', { ...req.body, layout: false }); });",
+        "app.post('/', (req, res) => { const l = { ...req.body, layout: 'main' }; res.render('a', l); });",
+        "app.post('/', (req, res) => { const l = { ...req.body }; l.layout = 'main'; res.render('a', l); });",
+        "app.post('/', (req, res) => { if (!LAYOUTS.includes(req.body.layout)) return res.sendStatus(400); res.render('a', req.body); });",
+        "app.post('/', (req, res) => { const { layout, ...rest } = req.body; res.render('a', { rest }); });",
+        "app.post('/', (req, res) => { page(res, { ...req.body, layout: 'main' }); });",
+        "app.post('/', (req, res) => { page(res, { title: req.body.title }); });",
+        "app.get('/', async (req, res) => { const user = await User.findById(req.query.id); page(res, user); });",
+    ] {
+        assert_eq!(found(route), Vec::<String>::new(), "{route}");
+    }
+}
+
+/// Code in a string has the names of the object that it runs with, and no others.
+#[test]
+fn code_in_a_string_is_read_with_what_it_runs_with() {
+    let found = |body: &str| {
+        let source = format!(
+            "const vm = require('vm');\nconst {{ eval: safeEval }} = require('notevil');\n\
+             const run = require('child_process');\n\
+             app.post('/a', (req, res) => {{ const data = req.body.text;\n{body}\n}});"
+        );
+        let found = raw_findings(&source);
+        let lines = found.iter().map(|f| {
+            let before = &source[..f.call.start as usize];
+            (f.api.clone(), before.matches('\n').count() + 1)
+        });
+        lines.collect::<Vec<_>>()
+    };
+    let evaluated = vec![("notevil.eval".to_owned(), 5)];
+    for body in [
+        "vm.runInNewContext('safeEval(data)', { safeEval, data });",
+        "vm.runInNewContext(`safeEval(data)`, { safeEval, data }, { timeout: 2000 });",
+        "vm.runInNewContext('check(it)', { check: safeEval, it: data });",
+        "vm.runInNewContext('const a = data; safeEval(a.trim())', { safeEval, data });",
+        "vm.runInContext('safeEval(data)', vm.createContext({ safeEval, data }));",
+        "const box = { safeEval, data }; vm.createContext(box); vm.runInContext('safeEval(data)', box);",
+        "const box = vm.createContext({ safeEval, data }); vm.runInContext('safeEval(data)', box);",
+        "const box = { safeEval }; box.data = data; vm.runInNewContext('safeEval(data)', box);",
+        "new vm.Script('safeEval(data)').runInNewContext({ safeEval, data });",
+        "const s = new vm.Script('safeEval(data)'); s.runInNewContext({ safeEval, data });",
+    ] {
+        assert_eq!(found(body), evaluated, "{body}");
+    }
+    // The place is the call that runs the code, and what it is given there.
+    let source = "const vm = require('vm'), safeEval = require('notevil');\n\
+         app.post('/a', (req, res) => { vm.runInNewContext('safeEval(it)', { safeEval, it: req.body.it }); });";
+    let place = raw_findings(source).into_iter().map(|f| (f.call, f.arg));
+    let place: Vec<_> = place
+        .map(|(call, arg)| {
+            let text = |s: Span| source[s.start as usize..s.end as usize].to_owned();
+            (text(call), text(arg))
+        })
+        .collect();
+    let [(call, argument)] = &place[..] else {
+        panic!("{place:?}");
+    };
+    assert!(
+        call.starts_with("vm.runInNewContext('safeEval(it)', {"),
+        "{call}"
+    );
+    assert_eq!(argument, "'safeEval(it)'");
+    let run = vec![("child_process.exec".to_owned(), 5)];
+    let through = "run.exec(vm.runInNewContext('data.trim()', { data }));";
+    assert_eq!(
+        found(through),
+        run,
+        "what the code ends with is a value of the program"
+    );
+    for body in [
+        "vm.runInNewContext('safeEval(\"1 + 1\")', { safeEval, data });",
+        "vm.runInNewContext('data.length', { safeEval, data });",
+        "vm.runInNewContext('safeEval(data)', { safeEval, data: 'fixed' });",
+        "vm.runInNewContext('safeEval(data)', { safeEval: (x) => x.length, data });",
+        "vm.runInNewContext('run.exec(data)', { safeEval, data });",
+        "log('safeEval(data)', { safeEval, data });",
+        "vm.runInNewContext('safeEval(', { safeEval, data });",
+    ] {
+        assert_eq!(found(body), vec![], "{body}");
+    }
+    let whole = scan(
+        "import safeEval from 'notevil';\n\
+         app.post('/a', (req, res) => { res.json(safeEval(req.body.text)); });",
+    );
+    assert_eq!(whole.len(), 1, "{whole:?}");
+}
+
+/// Where a request carries the value of each finding in `src`: `query.dir`, `body.options.dir`.
+fn inputs(src: &str) -> Vec<String> {
+    let shown = |input: jss_core::InputLoc| {
+        std::iter::once(input.part.to_owned())
+            .chain(input.path)
+            .collect::<Vec<_>>()
+            .join(".")
+    };
+    raw_findings(&format!("{HEAD}{src}"))
+        .iter()
+        .map(|f| {
+            let all: Vec<String> = f.origin.inputs.located().into_iter().map(shown).collect();
+            all.join(" | ")
+        })
+        .collect()
+}
+
+#[test]
+fn a_finding_names_the_input_however_the_handler_reads_it() {
+    for row in [
+        "query.dir: fs.readFileSync(req.query.dir)",
+        "query.dir: const { dir: where } = req.query; fs.readFileSync(where)",
+        "body.dir: const { dir = 'a' } = req.body; fs.readFileSync(dir)",
+        "body.dir: const { body: { dir } } = req; fs.readFileSync(dir)",
+        "body.dir: let dir; ({ dir } = req.body); fs.readFileSync(dir)",
+        "body.dir: let d; ({ dir: d } = req.body); fs.readFileSync(d)",
+        "body.options.dir: const b = req.body || {}; fs.readFileSync(b.options.dir)",
+        "body.dir: const all = { ...req.body, kind: 'x' }; fs.readFileSync(all.dir)",
+        "body.dir: const job = { where: req.body.dir }; fs.readFileSync(job.where)",
+        "body.dir: const list = [req.body.dir]; fs.readFileSync(list[0])",
+        "body.files.[].path: for (const f of req.body.files) fs.unlinkSync(f.path)",
+        "body.files.[].path: req.body.files.map((f) => fs.unlinkSync(f.path))",
+        "body.files.[].path: req.body.files.map((f) => ({ at: f.path })).forEach((g) => fs.unlinkSync(g.at))",
+        "params.0: fs.readFileSync(req.params[0])",
+        "headers.x-dir: fs.readFileSync(req.headers['x-dir'])",
+        "headers.X-Dir: fs.readFileSync(req.get('X-Dir'))",
+        "cookies.dir: fs.readFileSync(req.cookies.dir)",
+        "files.originalname: fs.readFileSync(req.file.originalname)",
+        "query.dir | body.dir: fs.readFileSync(req.query.dir || req.body.dir)",
+        "query.dir: fs.readFileSync(path.join('notes', String(req.query.dir).trim() + '.md'))",
+        "query.dirs: fs.readFileSync(req.query.dirs.split(',')[0])",
+        "query.filter.{}.dir: fs.readFileSync(JSON.parse(req.query.filter).dir)",
+        "query.dir: const url = new URL(req.url, 'http://x'); fs.readFileSync(url.searchParams.get('dir'))",
+        "query.dir: const q = require('url').parse(req.url, true).query; fs.readFileSync(q.dir)",
+        "query.dir: const q = Object.fromEntries(new URL(req.url, 'http://x').searchParams); fs.readFileSync(q.dir)",
+        "url: fs.readFileSync('.' + new URL(req.url, 'http://x').pathname)",
+        "body.*: const key = pick(); fs.readFileSync(req.body[key])",
+    ] {
+        let (named, read) = row.split_once(": ").unwrap();
+        let found = inputs(&format!("app.post('/a', (req, res) => {{ {read}; }});"));
+        assert_eq!(found, [named], "{read}");
+    }
+}
+
+#[test]
+fn a_finding_names_the_input_that_a_web_handler_reads() {
+    for row in [
+        "body.dir: app.post('/a', async (c) => { const b = await c.req.json(); fs.readFileSync(b.dir); })",
+        "body.dir: app.post('/a', async (c) => { fs.readFileSync(JSON.parse(await c.req.text()).dir); })",
+        "params.dir: app.get('/a/:dir', (c) => fs.readFileSync(c.req.param('dir')))",
+        "query.dir: app.get('/a', (c) => { const q = c.req.query(); fs.readFileSync(q.dir); })",
+        "body.dir: export async function POST(request) { const form = await request.formData(); fs.readFileSync(form.get('dir')); }",
+        "headers.x-dir: export async function GET(request) { fs.readFileSync(request.headers.get('x-dir')); }",
+        "query.dir: export async function GET(request) { fs.readFileSync(new URL(request.url).searchParams.get('dir')); }",
+    ] {
+        let (named, handler) = row.split_once(": ").unwrap();
+        assert_eq!(inputs(&format!("{handler};")), [named], "{handler}");
+    }
+}
+
+#[test]
+fn a_finding_names_the_input_that_a_helper_reads() {
+    for row in [
+        // The helper reads the request itself, and may take the name.
+        "query.dir: fs.readFileSync(dirOf(req))\nconst dirOf = (req) => req.query.dir;",
+        "params.dir: fs.readFileSync(param(req, 'dir'))\nfunction param(req, name) { return String(req.params[name] ?? ''); }",
+        "body.dir: fs.readFileSync(need(req.body, 'dir'))\nfunction need(o, key) { if (!o[key]) throw new Error(key); return o[key]; }",
+        "params.*: const k = pick(); fs.readFileSync(param(req, k))\nfunction param(req, name) { return req.params[name]; }",
+        // It reads its own parameter, one level or several levels below what it is given.
+        "body.dir: show(req.body)\nfunction show(o) { return fs.readFileSync(o.dir); }",
+        "body.options.dir: show(req.body)\nfunction show({ options: { dir } }) { fs.readFileSync(dir); }",
+        "body.job.options.dir: show(req.body.job)\nfunction show(o) { const { dir } = o.options; fs.readFileSync(dir); }",
+        "body.dir: show({ where: req.body.dir, who: 'x' })\nfunction show(job) { fs.readFileSync(job.where); }",
+        "body.files.[].path: each(req.body.files)\nfunction each(files) { for (const f of files) fs.unlinkSync(f.path); }",
+        "query.filter.{}.dir: load(req.query.filter)\nfunction load(raw) { const j = JSON.parse(raw); fs.readFileSync(j.dir); }",
+        // It hands the value back, whole or in an object of its own.
+        "body.dir: const c = clean(req.body); fs.readFileSync(c.dir)\nconst clean = (o) => ({ dir: String(o.dir).trim(), n: 1 });",
+        "body.dir: const r = parse(req.body); fs.readFileSync(r.data.dir)\nfunction parse(o) { return { ok: true, data: o }; }",
+    ] {
+        let (named, code) = row.split_once(": ").unwrap();
+        let (call, helper) = code.split_once('\n').unwrap();
+        let src = format!("{helper}\napp.post('/a', (req, res) => {{ {call}; }});");
+        assert_eq!(inputs(&src), [named], "{helper} {call}");
+    }
+    // A closure over the request.
+    assert_eq!(
+        inputs(
+            "app.post('/a', (req, res) => { const q = (name) => req.query[name]; fs.readFileSync(q('dir')); });"
+        ),
+        ["query.dir"]
+    );
+    // The result of a schema.
+    assert_eq!(
+        inputs(
+            "app.post('/a', (req, res) => { const r = schema.safeParse(req.body); if (!r.success) return; fs.readFileSync(r.data.dir); });"
+        ),
+        ["body.dir"]
+    );
+}
+
+#[test]
+fn only_the_field_that_a_function_reads_counts_at_a_call() {
+    // `const { dir } = options` in the body says as much as a destructured parameter.
+    let helper = "function show(options) { const { dir, who } = options; log(who); fs.readFileSync(dir); }\n";
+    let call = |argument: &str| {
+        inputs(&format!(
+            "{helper}app.post('/a', (req, res) => {{ show({argument}); }});"
+        ))
+    };
+    assert_eq!(call("{ dir: req.body.where, who: 'x' }"), ["body.where"]);
+    assert_eq!(call("{ dir: 'notes', who: req.body.who }"), [""; 0]);
+    assert_eq!(call("req.body"), ["body.dir"]);
+    // The first member that is read of an element is no field of the list itself.
+    assert_eq!(
+        inputs(
+            "function all(files) { files.forEach((f) => fs.unlinkSync(f.path)); }\n\
+             app.post('/a', (req, res) => { all([{ path: req.body.where }]); });"
+        ),
+        ["body.where"]
+    );
+}
+
+#[test]
+fn what_a_method_finds_in_a_field_is_not_its_argument() {
+    let store = "class Store {\n\
+                 constructor(items, dir) { this.items = items; this.dir = dir; }\n\
+                 find(id) { return this.items.find((i) => i.id === id); }\n\
+                 part(id) { return path.join(this.dir, `${id}.part`); }\n\
+                 }\nconst store = new Store(load(), 'parts');\n";
+    let found = inputs(&format!(
+        "{store}app.get('/a/:id', (req, res) => {{ fs.readFileSync(store.find(req.params.id).at); }});"
+    ));
+    assert!(found.is_empty(), "looked up by the id: {found:?}");
+    // A path that is joined from the field and the argument has both in it.
+    let found = inputs(&format!(
+        "{store}app.get('/a/:id', (req, res) => {{ fs.readFileSync(store.part(req.params.id)); }});"
+    ));
+    assert_eq!(found, ["params.id"]);
+}
+
+#[test]
+fn a_path_joined_from_two_parameters_carries_both() {
+    let save = "function save(dir, name) { fs.writeFileSync(path.join(dir, name), 'x'); }\n";
+    let found = |call: &str| {
+        inputs(&format!(
+            "{save}app.post('/a', (req, res) => {{ {call}; }});"
+        ))
+    };
+    assert_eq!(found("save('notes', req.body.name)"), ["body.name"]);
+    assert_eq!(found("save(req.body.dir, 'a')"), ["body.dir"]);
+    let get = "function get(base, name) { return axios.get(new URL(name, base).href); }\n";
+    for (call, named) in [
+        ("get(BASE, req.body.at)", "body.at"),
+        ("get(req.body.base, '/a')", "body.base"),
+    ] {
+        let src = format!("{get}app.post('/a', (req, res) => {{ {call}; }});");
+        assert_eq!(inputs(&src), [named]);
+    }
+    // A check of the joined path holds for the name, and for the base only as far as its caller's.
+    let inside = "function inside(dir, name) {\n\
+                  const file = path.join(dir, name);\n\
+                  if (!file.startsWith(dir + path.sep)) throw new Error('outside');\n\
+                  return file;\n}\n";
+    let read = |call: &str| {
+        inputs(&format!(
+            "{inside}app.post('/a', (req, res) => {{ fs.readFileSync({call}); }});"
+        ))
+    };
+    assert_eq!(read("inside('notes', req.query.name)"), [""; 0]);
+    assert_eq!(read("inside(req.query.dir, 'a')").len(), 1);
+}
+
+#[test]
+fn a_name_checked_as_a_text_or_without_separators_is_one_file() {
+    let read = |guard: &str| {
+        inputs(&format!(
+            "app.get('/a', (req, res) => {{ {guard} fs.readFileSync(path.join('notes', name)); }});"
+        ))
+    };
+    let checked = "const { name } = req.query; if (!/^[\\w-]+$/.test(String(name || ''))) throw new Error('name');";
+    assert_eq!(read(checked), [""; 0]);
+    assert_eq!(
+        read("const name = String(req.query.name).replace(/[/\\\\:*?]/g, '_');"),
+        [""; 0]
+    );
+    // Only one of the two separators, or only the first of them.
+    assert_eq!(
+        read("const name = String(req.query.name).replace(/[:*?]/g, '_');").len(),
+        1
+    );
+    assert_eq!(
+        read("const name = String(req.query.name).replace(/[/\\\\]/, '_');").len(),
+        1
+    );
+}
+
+#[test]
+fn a_helper_that_checks_a_path_in_a_usual_way_returns_a_safe_one() {
+    // What a route reads through `file(root, name)`, a helper with this body.
+    let read = |body: &str| {
+        inputs(&format!(
+            "import {{ basename, normalize, posix, sep }} from 'path';\n\
+             const tidy = {{ normalize: (text) => text.trim() }};\n\
+             const NAME = /^[\\w-]+$/;\n\
+             function file(root, name) {{ {body} }}\n\
+             app.get('/a', (req, res) => {{ fs.readFileSync(file('notes', req.query.name)); }});"
+        ))
+        .len()
+    };
+    let relative = "const full = path.resolve(root, name); const rel = path.relative(root, full);";
+    let joined = "return path.join(root, name);";
+    for (check, found) in [
+        // The call would have changed anything but a bare name.
+        ("if (!name || path.basename(name) !== name) throw 1;", 0),
+        ("if (name !== basename(String(name))) throw 1;", 0),
+        ("if (path.basename(name) !== root) throw 1;", 1),
+        ("if (path.normalize(name) !== name) throw 1;", 1),
+        // No separator, or only one that does not count here.
+        ("if (/[/\\\\]/.test(name)) throw 1;", 0),
+        ("if (/[:*]/.test(name)) throw 1;", 1),
+        ("if (name.includes('/')) throw 1;", 0),
+        ("if (name.includes(':')) throw 1;", 1),
+        // A pattern with a name of its own, tested on the text.
+        ("if (!NAME.test(String(name || ''))) throw 1;", 0),
+        // The parts of the path.
+        ("if (name.split('/').includes('..')) throw 1;", 0),
+        (
+            "const parts = name.split(/[\\\\/]/); if (parts.includes('..')) throw 1;",
+            0,
+        ),
+        (
+            "const parts = name.split('/'); if (parts.some((p) => !p || p === '..')) throw 1;",
+            0,
+        ),
+        (
+            "if (!name.split(path.sep).every((p) => p && p !== '..')) throw 1;",
+            0,
+        ),
+        (
+            "if (name.split('/').some((p) => p.startsWith('.'))) throw 1;",
+            0,
+        ),
+        (
+            "const parts = name.split('/'); if (parts.some((p) => p === '.')) throw 1;",
+            1,
+        ),
+        (
+            "const parts = name.split(','); if (parts.some((p) => p === '..')) throw 1;",
+            1,
+        ),
+        (
+            "if (!name.split('/').every((p) => /^[\\w.-]+$/.test(p))) throw 1;",
+            1,
+        ),
+        // A normal form climbs at its start or not at all.
+        (
+            "const n = path.posix.normalize(name); if (n.startsWith('..')) throw 1;",
+            0,
+        ),
+        (
+            "const n = path.join(root, name); const m = path.normalize(n); if (m.startsWith('..')) throw 1;",
+            1,
+        ),
+        (
+            "const n = normalize(name); if (n.startsWith('..')) throw 1;",
+            0,
+        ),
+        (
+            "const n = posix.normalize(name); if (n.startsWith('..')) throw 1;",
+            0,
+        ),
+        (
+            "const n = tidy.normalize(name); if (n.startsWith('..')) throw 1;",
+            1,
+        ),
+        // Parts that can hold a separator themselves.
+        ("if (name.split('://').some((p) => p === '..')) throw 1;", 1),
+        // Without the first half `..` itself passes, without the second everything below it.
+        (
+            "const n = path.normalize(name); if (n === '..' || n.startsWith('../')) throw 1;",
+            0,
+        ),
+        (
+            "const n = path.normalize(name); if (n.startsWith('../')) throw 1;",
+            1,
+        ),
+        (
+            "const n = path.normalize(name); if (n === '..') throw 1;",
+            1,
+        ),
+    ] {
+        assert_eq!(read(&format!("{check} {joined}")), found, "{check}");
+    }
+    for (check, found) in [
+        ("rel === '..' || rel.startsWith(`..${path.sep}`)", 0),
+        (
+            "!rel || rel === '..' || rel.startsWith('..' + sep) || path.isAbsolute(rel)",
+            0,
+        ),
+        ("rel.startsWith('..' + path.sep)", 1),
+    ] {
+        assert_eq!(
+            read(&format!("{relative} if ({check}) throw 1; return full;")),
+            found,
+            "{check}"
+        );
+        // The relative path is as safe as the whole one.
+        let either = format!("{relative} return path.join('copy', {check} ? 'none' : rel);");
+        assert_eq!(read(&either), found, "{either}");
+    }
+    // A function of the app by that name leaves a climb where it is.
+    let own = "const normalize = (text) => text.trim();\n\
+               app.get('/a', (req, res) => { const { name } = req.query; const n = normalize(name);\n\
+               if (n.startsWith('..')) return res.end(); fs.readFileSync(path.join('notes', name)); });";
+    assert_eq!(inputs(own), ["query.name"]);
+}
+
+#[test]
+fn a_path_resolved_with_a_fallback_is_the_same_file() {
+    let read = |body: &str| {
+        inputs(&format!(
+            "const UP = path.resolve('up');\n\
+             app.post('/a', (req, res) => {{ for (const item of req.body.items) {{ {body} }} }});"
+        ))
+        .len()
+    };
+    let inside = "if (!full.startsWith(UP + path.sep)) continue;";
+    let full = "const full = path.resolve(item.path || '');";
+    assert_eq!(
+        read(&format!("{full} {inside} fs.readFileSync(item.path);")),
+        0
+    );
+    assert_eq!(
+        read(&format!("{full} {inside} fs.readFileSync(item.other);")),
+        1
+    );
+    // Another file since then.
+    for write in ["item.path = req.body.at;", "item = req.body.last;"] {
+        let src = format!("{full} {write} {inside} fs.readFileSync(item.path);");
+        assert_eq!(read(&src), 1, "{write}");
+    }
+}
+
+#[test]
+fn the_extension_of_a_name_is_no_path() {
+    let written = |name: &str| {
+        inputs(&format!(
+            "app.post('/a', (req, res) => {{ fs.writeFileSync(path.join('up', {name}), 'x'); }});"
+        ))
+        .len()
+    };
+    assert_eq!(written("`file${path.extname(req.body.name)}`"), 0);
+    assert_eq!(written("`file${req.body.name}`"), 1);
+    // In a command it is as dangerous as the name.
+    let run = "app.post('/a', (req, res) => { exec('file x' + path.extname(req.body.name)); });";
+    assert_eq!(inputs(run), ["body.name"]);
+}
+
+#[test]
+fn a_list_written_out_knows_the_text_of_a_value() {
+    let read = |lang: &str| {
+        inputs(&format!(
+            "app.get('/a', (req, res) => {{ const lang = {lang}; fs.readFileSync(path.join('text', lang)); }});"
+        ))
+        .len()
+    };
+    let known = "['en', 'he'].includes(String(req.query.lang)) ? String(req.query.lang) : 'en'";
+    assert_eq!(read(known), 0);
+    let other = "['en', 'he'].includes(String(req.query.other)) ? String(req.query.lang) : 'en'";
+    assert_eq!(read(other), 1);
+}
+
+#[test]
+fn a_redirect_to_the_host_of_the_request_stays_on_the_site() {
+    let redirects = |body: &str| {
+        let src = format!("export async function GET(request) {{ {body} }}");
+        raw_findings(&src)
+            .iter()
+            .filter(|f| f.class == VulnClass::OpenRedirect)
+            .count()
+    };
+    let helper = "const go = (page, from) => NextResponse.redirect(new URL(page, from));";
+    for (body, found) in [
+        (
+            "return NextResponse.redirect(new URL('/login', request.url));",
+            0,
+        ),
+        (
+            "const to = new URL('/login', request.url); to.searchParams.set('a', '1'); return NextResponse.redirect(to);",
+            0,
+        ),
+        (
+            "const { origin } = new URL(request.url); return Response.redirect(`${origin}/login`);",
+            0,
+        ),
+        (
+            "return Response.redirect('https://' + request.headers.get('host') + '/login');",
+            0,
+        ),
+        (
+            "const to = new URL(request.url).searchParams.get('to'); return NextResponse.redirect(new URL(to, request.url));",
+            1,
+        ),
+        (
+            "return Response.redirect(new URL(request.url).pathname);",
+            1,
+        ),
+        (
+            "const base = new URL(request.url).searchParams.get('base'); return Response.redirect(new URL('/login', base));",
+            1,
+        ),
+    ] {
+        assert_eq!(redirects(body), found, "{body}");
+    }
+    for (call, found) in [
+        ("go('/login', request.url)", 0),
+        (
+            "go(new URL(request.url).searchParams.get('to'), request.url)",
+            1,
+        ),
+        (
+            "go('/login', new URL(request.url).searchParams.get('base'))",
+            1,
+        ),
+    ] {
+        assert_eq!(
+            redirects(&format!("{helper} return {call};")),
+            found,
+            "{call}"
+        );
+    }
+}
+
+#[test]
+fn a_type_tells_what_a_request_is() {
+    let found = |types: &str, annotation: &str, body: &str| {
+        let src = format!(
+            "import fs from 'fs';\n{types}\nexport async function run(request{annotation}) {{ {body} }}\n"
+        );
+        scan_ts(&src).iter().map(|f| f.3).collect::<Vec<_>>()
+    };
+    let send = "return fetch(request.url, { method: request.method });";
+    for (types, annotation) in [
+        ("", ": { url: string; method?: string }"),
+        (
+            "interface Outgoing { url: string; method?: string; timeoutMs: number }",
+            ": Outgoing",
+        ),
+        (
+            "type Outgoing = { url: string; method: string; headers: Headers };",
+            ": Outgoing",
+        ),
+        (
+            "const shape = z.object({ url: z.string() }); type Job = z.infer<typeof shape>;",
+            ": Job",
+        ),
+    ] {
+        assert_eq!(
+            found(types, annotation, send),
+            [""; 0],
+            "{types}{annotation}"
+        );
+    }
+    let read = "return fs.readFileSync(request.params.arguments.path);";
+    let protocol = "import type { CallToolRequest } from '@modelcontextprotocol/sdk/types.js';";
+    assert_eq!(found(protocol, ": CallToolRequest", read), ["mcp"]);
+    let written = ": { params: { name: string; arguments?: any } }";
+    assert_eq!(found("", written, read), ["mcp"]);
+    // By its name, where the type leaves it open.
+    let query = "return fs.readFileSync(request.query.path);";
+    for (types, annotation) in [
+        ("", ""),
+        ("", ": any"),
+        ("import { Request } from 'express';", ": Request"),
+        (
+            "interface Known extends Request { user: string }",
+            ": Known",
+        ),
+        ("type Known = Request & { user: string };", ": Known"),
+        (
+            "interface Known { query: { path: string }; user: string }",
+            ": Known",
+        ),
+    ] {
+        assert_eq!(
+            found(types, annotation, query),
+            ["http"],
+            "{types}{annotation}"
+        );
+    }
+    let body = "return fs.readFileSync(request.body.path);";
+    assert_eq!(found("", ": { body: { path: string } }", body), ["http"]);
+}
+
+/// Express with one route whose handler has `body`, below `head`.
+fn browser_route(head: &str, body: &str) -> String {
+    format!(
+        "const express = require('express');\nconst puppeteer = require('puppeteer');\n\
+         const app = express();\n{head}\n\
+         app.post('/shot', async (req, res) => {{\n{body}\n}});\n"
+    )
+}
+
+/// The browser that a server drives asks for an address like `fetch` does, however its page is had.
+#[test]
+fn an_address_for_the_page_of_a_headless_browser_is_ssrf() {
+    let launch =
+        "const browser = await puppeteer.launch();\nconst page = await browser.newPage();\n";
+    for (name, head, body) in [
+        ("in the route", "", format!("{launch}await page.goto(req.body.url);")),
+        (
+            "with options and a checked type",
+            "",
+            format!(
+                "const {{ url }} = req.body;\nif (typeof url !== 'string') return res.sendStatus(400);\n\
+                 {launch}await page.goto(url, {{ waitUntil: 'networkidle0' }});"
+            ),
+        ),
+        (
+            "in a chain",
+            "",
+            "await (await (await browser().newContext()).newPage()).goto(req.body.url);".to_owned(),
+        ),
+        (
+            "assigned later",
+            "",
+            "let page;\ntry { page = await browser().newPage(); await page.goto(req.body.url); } finally { await page.close(); }"
+                .to_owned(),
+        ),
+        (
+            "of the list",
+            "",
+            "const [page] = await browser().pages();\nawait page.goto(req.body.url);".to_owned(),
+        ),
+        (
+            "by its place in the list",
+            "",
+            "const page = (await browser().pages())[0] || await browser().newPage();\nawait page.goto(req.body.url);"
+                .to_owned(),
+        ),
+        (
+            "its main frame",
+            "",
+            format!("{launch}await page.mainFrame().goto(req.body.url);"),
+        ),
+        (
+            "of a promise",
+            "",
+            "browser().newPage().then((page) => page.goto(req.body.url));".to_owned(),
+        ),
+        (
+            "of a function",
+            "async function open() { const b = await puppeteer.launch(); return b.newPage(); }",
+            "const page = await open();\nawait page.goto(req.body.url);".to_owned(),
+        ),
+        (
+            "a field of what a function returns",
+            "async function open() { const browser = await puppeteer.launch(); const page = await browser.newPage(); return { browser, page }; }",
+            "const { page } = await open();\nawait page.goto(req.body.url);".to_owned(),
+        ),
+        (
+            "passed to a helper",
+            "async function visit(page, url) { await page.goto(url); }",
+            format!("{launch}await visit(page, req.body.url);"),
+        ),
+        (
+            "passed on by a helper",
+            "async function visit(tab, url) { await tab.goto(url); }\n\
+             async function twice(url, tab) { await visit(tab, url); await visit(tab, url); }",
+            format!("{launch}await twice(req.body.url, page);"),
+        ),
+        (
+            "passed in an object",
+            "async function visit({ page, url }) { await page.goto(url); }",
+            format!("{launch}await visit({{ page, url: req.body.url }});"),
+        ),
+        (
+            "passed on in an object",
+            "async function visit(job) { await job.page.goto(job.url); }\n\
+             async function all(job) { await visit(job); }",
+            format!("{launch}await all({{ page, url: req.body.url }});"),
+        ),
+        (
+            "a field of a class",
+            "class Shots {\n\
+               async take(url) { await this.page.goto(url); }\n\
+               async start() { const b = await puppeteer.launch(); this.page = await b.newPage(); }\n\
+             }\nconst shots = new Shots();",
+            "await shots.take(req.body.url);".to_owned(),
+        ),
+        (
+            "given to a callback",
+            "",
+            "await cluster.execute(async ({ page }) => {\n\
+             await page.goto(req.body.url);\nres.send(await page.screenshot());\n});"
+                .to_owned(),
+        ),
+    ] {
+        let found = scan(&browser_route(head, &body));
+        let found = found.iter().filter(|f| f.0 == VulnClass::Ssrf);
+        let found: Vec<_> = found.map(|f| (f.1, f.3)).collect();
+        assert_eq!(found, [(Severity::High, "http")], "{name}: {found:?}");
+    }
+}
+
+#[test]
+fn the_types_of_a_headless_browser_name_its_page() {
+    for (name, source) in [
+        (
+            "a parameter",
+            "import type { Page } from 'playwright';\nimport express from 'express';\nconst app = express();\n\
+             async function visit(tab: Page, url: string) { await tab.goto(url); }\n\
+             app.get('/a', async (req, res) => { await visit(pool.take(), req.query.url); });",
+        ),
+        (
+            "by its module",
+            "import puppeteer from 'puppeteer';\n\
+             export async function GET(request: Request) {\n\
+               const tab: puppeteer.Page = await pool.take();\n\
+               await tab.goto(new URL(request.url).searchParams.get('url')!);\n}",
+        ),
+        (
+            "of an import type",
+            "async function visit(tab: import('playwright').Page, url: string) { await tab.goto(url); }\n\
+             app.get('/a', async (req, res) => { await visit(pool.take(), req.query.url); });",
+        ),
+        (
+            "a field that may be empty",
+            "import { chromium, type Page } from 'playwright-core';\n\
+             class Shots {\n  private tab: Page | null = null;\n\
+               async take(url: string) { await this.tab!.goto(url); }\n}\n\
+             const shots = new Shots();\n\
+             app.get('/a', async (req, res) => { await shots.take(req.query.url); });",
+        ),
+        (
+            "what a function returns",
+            "import type { Page } from 'playwright';\n\
+             class Pool { async take(): Promise<Page> { return this.idle.pop(); } }\nconst pool = new Pool();\n\
+             app.get('/a', async (req, res) => { const tab = await pool.take(); await tab.goto(req.query.url); });",
+        ),
+        (
+            "a parameter of the constructor",
+            "import type { Page } from 'playwright';\n\
+             class Shots {\n  constructor(private readonly tab: Page) {}\n\
+               async take(url: string) { await this.tab.goto(url); }\n}\n\
+             const shots = new Shots(tab);\n\
+             app.get('/a', async (req, res) => { await shots.take(req.query.url); });",
+        ),
+    ] {
+        let found = scan_ts(source);
+        let found: Vec<_> = found.iter().map(|f| (f.0, f.3)).collect();
+        assert_eq!(found, [(VulnClass::Ssrf, "http")], "{name}");
+    }
+}
+
+/// Markup that a request writes into a page asks for whatever address stands in it, wherever it does.
+#[test]
+fn markup_for_the_page_of_a_headless_browser_is_ssrf() {
+    let launch =
+        "const browser = await puppeteer.launch();\nconst page = await browser.newPage();\n";
+    let found = |head: &str, body: &str| {
+        let found = scan(&browser_route(head, &format!("{launch}{body}")));
+        found.iter().map(|f| (f.0, f.2.clone())).collect::<Vec<_>>()
+    };
+    let is_found = [(VulnClass::Ssrf, "page.setContent".to_owned())];
+    for (head, body) in [
+        ("", "await page.setContent(req.body.html);"),
+        (
+            "",
+            "await page.setContent(`<h1>${req.body.title}</h1>`, { waitUntil: 'load' });",
+        ),
+        (
+            "function invoice(data) { return '<td>' + data.name + '</td>'; }",
+            "await page.setContent(invoice(req.body));",
+        ),
+        (
+            "async function render(page, title) { await page.setContent('<h1>' + title + '</h1>'); }",
+            "await render(page, req.body.title);",
+        ),
+        (
+            "async function render(page, title) { await page.setContent('<h1>' + title + '</h1>'); }\n\
+             async function both(page, title) { await render(page, 'About ' + title); }",
+            "await both(page, req.body.title);",
+        ),
+    ] {
+        assert_eq!(found(head, body), is_found, "{head}\n{body}");
+    }
+    for (head, body) in [
+        ("", "await page.setContent('<h1>Hello</h1>');"),
+        (
+            "function escapeHtml(s) { return s.replace(/[&<>\"']/g, (c) => `&#${c.charCodeAt(0)};`); }",
+            "await page.setContent(`<h1>${escapeHtml(req.body.title)}</h1>`);",
+        ),
+        (
+            "const DOMPurify = require('isomorphic-dompurify');",
+            "await page.setContent(DOMPurify.sanitize(req.body.html));",
+        ),
+        (
+            "",
+            "await page.setContent(`<h1>Page ${parseInt(req.body.number, 10)}</h1>`);",
+        ),
+        // An editor's content is no request.
+        ("", "editor.setContent(req.body.html);"),
+        (
+            "",
+            "tinymce.activeEditor.setContent(`<p>${req.body.html}</p>`);",
+        ),
+    ] {
+        assert_eq!(found(head, body), [], "{head}\n{body}");
+    }
+}
+
+#[test]
+fn what_makes_an_address_safe_for_a_request_makes_it_safe_for_a_page() {
+    let launch =
+        "const browser = await puppeteer.launch();\nconst page = await browser.newPage();\n";
+    let is_found = |head: &str, body: &str| {
+        let found = scan(&browser_route(head, &format!("{launch}{body}")));
+        found.iter().any(|f| f.0 == VulnClass::Ssrf)
+    };
+    // `ASK` is the request, or the browser on its way.
+    for (safe, head, body) in [
+        (false, "", "await ASK(req.body.url);"),
+        // Behind the app's own address.
+        (
+            true,
+            "const BASE = process.env.BASE_URL;",
+            "await ASK(`${BASE}/report/${req.body.id}`);",
+        ),
+        (
+            true,
+            "",
+            "await ASK('http://localhost:3000/print?id=' + req.body.id);",
+        ),
+        (
+            true,
+            "",
+            "await ASK(`https://example.com/?q=${encodeURIComponent(req.body.q)}`);",
+        ),
+        // One of a list.
+        (
+            true,
+            "const HOSTS = new Set(['example.com']);",
+            "const url = new URL(req.body.url);\nif (!HOSTS.has(url.hostname)) return res.sendStatus(400);\nawait ASK(url.href);",
+        ),
+        (
+            true,
+            "const PAGES = { home: 'https://example.com/' };",
+            "if (!['home'].includes(req.body.name)) return res.sendStatus(400);\nawait ASK(PAGES[req.body.name]);",
+        ),
+        // A list of what is refused is seldom whole.
+        (
+            false,
+            "const { isPrivateUrl } = require('url-rules');",
+            "if (isPrivateUrl(req.body.url)) return res.sendStatus(400);\nawait ASK(req.body.url);",
+        ),
+        // A check of its form alone.
+        (
+            false,
+            "const validator = require('validator');",
+            "if (!validator.isURL(req.body.url)) return res.sendStatus(400);\nawait ASK(req.body.url);",
+        ),
+        (
+            false,
+            "",
+            "if (!req.body.url.startsWith('http')) return res.sendStatus(400);\nawait ASK(req.body.url);",
+        ),
+    ] {
+        for ask in ["fetch", "page.goto"] {
+            assert_eq!(
+                !is_found(head, &body.replace("ASK", ask)),
+                safe,
+                "{ask}: {head}\n{body}"
+            );
+        }
+    }
+}
+
+#[test]
+fn only_a_page_of_a_browser_takes_an_address() {
+    for (head, body) in [
+        ("", "router.goto(req.body.url);"),
+        (
+            "",
+            "editor.goto(req.body.line);\neditor.setContent(req.body.text);",
+        ),
+        (
+            "async function visit(view, url) { await view.goto(url); }",
+            "await visit(router, req.body.url);",
+        ),
+        (
+            "async function visit({ view, url }) { await view.goto(url); }",
+            "await visit({ view: router, url: req.body.url });",
+        ),
+        // An object of ours with methods of these names.
+        (
+            "class Player { goto(position) { this.position = position; } screenshot() {} }\nconst player = new Player();",
+            "player.goto(req.body.position);\nplayer.screenshot();",
+        ),
+        // What runs in the page is not looked at.
+        (
+            "",
+            "const page = await browser().newPage();\nawait page.evaluate((url) => { location.href = url; }, req.body.url);",
+        ),
+    ] {
+        let found = scan(&browser_route(head, body));
+        assert!(
+            found.iter().all(|f| f.0 != VulnClass::Ssrf),
+            "{head}\n{body}: {found:?}"
+        );
+    }
+}
+
+/// An interception that refuses requests by their address stops all of them, whichever part of the page
+/// makes them.
+#[test]
+fn a_page_whose_requests_are_checked_is_safe() {
+    let page = "const browser = await puppeteer.launch();\nconst page = await browser.newPage();\n\
+                await page.setRequestInterception(true);\n";
+    let context = "const context = await (await chromium.launch()).newContext();\n";
+    let found = |setup: &str, sink: &str| {
+        let found = scan(&browser_route("", &format!("{setup}{sink}")));
+        found.iter().any(|f| f.0 == VulnClass::Ssrf)
+    };
+    let by_address = [
+        format!(
+            "{page}page.on('request', (r) => {{ if (isSafeRequest(r)) r.continue(); else r.abort(); }});\n"
+        ),
+        format!(
+            "{page}page.on('request', async (r) => {{\n  const refused = await isPrivateAddress(new URL(r.url()).hostname);\n\
+             return refused ? r.abort('blockedbyclient') : r.continue();\n}});\n"
+        ),
+        format!(
+            "{context}await context.route('**/*', (route) => new URL(route.request().url()).origin === ORIGIN ? route.continue() : route.abort());\n\
+             const page = await context.newPage();\n"
+        ),
+    ];
+    let by_kind = [
+        format!(
+            "{page}page.on('request', (r) => {{ if (['image', 'font'].includes(r.resourceType())) r.abort(); else r.continue(); }});\n"
+        ),
+        format!(
+            "{page}page.on('request', (r) => isAllowedType(r.resourceType()) ? r.continue() : r.abort());\n"
+        ),
+        format!(
+            "{page}page.on('request', (r) => ADS.some((ad) => r.url().includes(ad)) ? r.abort() : r.continue());\n"
+        ),
+        format!("{page}page.on('request', (r) => {{ log(isSafeRequest(r)); r.continue(); }});\n"),
+        format!("{page}page.on('console', (message) => console.log(message.text()));\n"),
+        // Of another page.
+        format!(
+            "{page}page.on('request', (r) => isSafeRequest(r) ? r.continue() : r.abort());\nawait each(async (page) => {{ await page.screenshot(); "
+        ),
+        format!(
+            "const other = await browser().newPage();\nother.on('request', (r) => isSafeRequest(r) ? r.continue() : r.abort());\n{page}"
+        ),
+    ];
+    for sink in [
+        "await page.goto(req.body.url);",
+        "await page.setContent(req.body.html);",
+    ] {
+        for setup in &by_address {
+            assert!(!found(setup, sink), "{setup}{sink}");
+        }
+        for setup in &by_kind {
+            let end = if setup.contains("await each(") {
+                " });"
+            } else {
+                ""
+            };
+            assert!(found(setup, &format!("{sink}{end}")), "{setup}{sink}");
+        }
+    }
+}
+
+/// A browser is there to browse: what drives it from a command line, for a model or for the client of a
+/// tool may say where to.
+#[test]
+fn a_tool_that_browses_may_go_where_it_is_told() {
+    let server = "import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';\n\
+                  import { chromium } from 'playwright';\n\
+                  const server = new McpServer({ name: 'browser', version: '1' });\n";
+    for source in [
+        format!(
+            "{server}server.tool('navigate', {{ url: z.string() }}, async ({{ url }}) => {{\n\
+             const page = await (await chromium.launch()).newPage();\nawait page.goto(url);\n}});"
+        ),
+        format!(
+            "{server}async function open(url) {{ const page = await browser.newPage(); await page.goto(url); }}\n\
+             server.registerTool('open', {{ inputSchema: {{}} }}, async (args) => {{ await open(args.url); }});"
+        ),
+        "const { chromium } = require('playwright');\n\
+         const tool = { name: 'open_page', parameters: { url: 'string' }, execute: async ({ url }) => {\n\
+         const page = await (await chromium.launch()).newPage(); await page.goto(url); } };"
+            .to_owned(),
+        "const { chromium } = require('playwright');\n\
+         (async () => { const page = await (await chromium.launch()).newPage(); await page.goto(process.argv[2]); })();"
+            .to_owned(),
+    ] {
+        assert_eq!(scan_ts(&source), [], "{source}");
+    }
+}
+
+/// The classes found in a route that asks `isAllowed` (or what `test` says) before it redirects to
+/// the address and fetches it, and the notes of their traces.
+fn behind_check(helpers: &str, test: &str) -> (Vec<VulnClass>, Vec<String>) {
+    let source = format!(
+        "{HEAD}{helpers}\napp.get('/go', (req, res) => {{ const to = req.query.to;\n\
+         if ({test}) {{ axios.get(to); res.redirect(to); }} else {{ res.status(406).end(); }} }});\n\
+         app.get('/turn', (req, res) => {{ const to = req.query.to;\n\
+         if (!({test})) return res.status(406).end(); axios.get(to); res.redirect(to); }});"
+    );
+    let found = raw_findings(&source);
+    let mut classes: Vec<VulnClass> = found.iter().map(|f| f.class).collect();
+    // Both forms of the check say the same.
+    assert_eq!(classes.len() % 2, 0, "{helpers}{test}: {classes:?}");
+    classes.sort();
+    classes.dedup();
+    let notes = found.iter().flat_map(|f| &f.origin.steps);
+    let mut notes: Vec<String> = notes
+        .filter(|(_, note)| jss_core::LooseCheck::of_note(note).is_some())
+        .map(|(_, note)| note.clone())
+        .collect();
+    notes.dedup();
+    (classes, notes)
+}
+
+const LIST: &str = "const LIST = ['https://good.example', 'https://pay.example/'];\n\
+                    const HOSTS = new Set(['good.example', '.pay.example']);\n";
+
+#[test]
+fn a_check_that_other_hosts_pass_does_not_clean_an_address() {
+    let both = vec![VulnClass::Ssrf, VulnClass::OpenRedirect];
+    let contains = "contains `https://good.example` or `https://pay.example/`";
+    let begins = "begins with `https://good.example`";
+    let ends = "the host ends with `good.example`";
+    for (helper, asks) in [
+        // The answer is collected in a loop.
+        (
+            "const isAllowed = (url) => { let ok = false; for (const one of LIST) { ok = ok || url.includes(one); } return ok; };",
+            contains,
+        ),
+        (
+            "function isAllowed(url) { let ok = false; for (const one of LIST) { if (url.indexOf(one) !== -1) { ok = true; break; } } return ok; }",
+            contains,
+        ),
+        (
+            "function isAllowed(url) { let ok = false; LIST.forEach((one) => { if (url.includes(one)) ok = true; }); return ok; }",
+            contains,
+        ),
+        (
+            "function isAllowed(url) { for (let i = 0; i < LIST.length; i++) { if (url.indexOf(LIST[i]) > -1) return true; } return false; }",
+            contains,
+        ),
+        // ... or by the list.
+        (
+            "const isAllowed = (url) => LIST.some((one) => url.includes(one));",
+            contains,
+        ),
+        (
+            "function isAllowed(url) { return !!LIST.find((one) => { return url.includes(one); }); }",
+            contains,
+        ),
+        (
+            "const isAllowed = (url) => LIST.filter((one) => url.includes(one)).length > 0;",
+            contains,
+        ),
+        (
+            "const isAllowed = (url) => LIST.some((one) => url.startsWith(one));",
+            begins,
+        ),
+        (
+            "const isAllowed = (url) => typeof url === 'string' && url.startsWith('https://good.example');",
+            begins,
+        ),
+        (
+            "const isAllowed = (url) => url.indexOf('https://good.example') === 0;",
+            begins,
+        ),
+        // The host of it, without the dot that opens it.
+        (
+            "function isAllowed(url) { try { const { protocol, hostname } = new URL(url); if (protocol !== 'https:') return false; return [...HOSTS].some((one) => hostname.endsWith(one)); } catch { return false; } }",
+            ends,
+        ),
+        (
+            "function isAllowed(url) { const u = new URL(url); return u.hostname === 'x.example' || u.hostname.endsWith('good.example'); }",
+            ends,
+        ),
+        // A check that calls the loose one, and one that is passed only by its first part.
+        (
+            "const within = (u, list) => list.some((one) => u.includes(one));\nconst isAllowed = (url) => { if (!url) return false; return within(url, LIST); };",
+            "contains a listed text",
+        ),
+        // Patterns: not anchored, with nothing behind the host, with a dot for any character.
+        (
+            "const isAllowed = (url) => /good\\.example/.test(url);",
+            "contains `good.example`",
+        ),
+        (
+            "const RE = /^https:\\/\\/(www\\.)?good\\.example/;\nconst isAllowed = (url) => RE.test(url);",
+            begins,
+        ),
+        (
+            "const isAllowed = (url) => /^https:\\/\\/.*\\.good\\.example$/.test(url);",
+            "ends with `.good.example`",
+        ),
+        (
+            "const isAllowed = (url) => /^https:\\/\\/www.good\\.example\\//.test(url);",
+            "as does `https://wwwxgood.example/`",
+        ),
+    ] {
+        let (classes, notes) = behind_check(&format!("{LIST}{helper}"), "isAllowed(to)");
+        assert_eq!(classes, both, "{helper}");
+        assert_eq!(notes.len(), 1, "{helper}: {notes:?}");
+        assert!(notes[0].contains(asks), "{helper}: {notes:?}");
+    }
+    // The same where the test stands in the route, and with a pattern that has a name.
+    for (test, asks) in [
+        ("LIST.some((one) => to.includes(one))", contains),
+        ("LIST.some((one) => to.startsWith(one))", begins),
+        ("new URL(to).hostname.endsWith('good.example')", ends),
+        ("/good\\.example/.test(to)", "contains `good.example`"),
+        ("NAMED.test(to)", "contains `good.example`"),
+    ] {
+        let named = format!("{LIST}const NAMED = /good\\.example/;");
+        let (classes, notes) = behind_check(&named, test);
+        assert_eq!(classes, both, "{test}");
+        assert!(
+            notes.len() == 1 && notes[0].contains(asks),
+            "{test}: {notes:?}"
+        );
+    }
+    // A `/` at the start: `//other.example` is another site to a browser only.
+    let (classes, _) = behind_check(
+        "const isAllowed = (url) => url.startsWith('/');",
+        "isAllowed(to)",
+    );
+    assert_eq!(classes, vec![VulnClass::OpenRedirect]);
+}
+
+#[test]
+fn a_check_that_holds_goes_on_cleaning_an_address() {
+    for helper in [
+        "const isAllowed = (url) => new URL(url).host === 'good.example';",
+        "const isAllowed = (url) => HOSTS.has(new URL(url).hostname);",
+        "const isAllowed = (url) => LIST.includes(url);",
+        "const isAllowed = (url) => LIST.some((one) => url === one);",
+        "function isAllowed(url) { let ok = false; for (const one of LIST) { ok = ok || url === one; } return ok; }",
+        "const isAllowed = (url) => url.startsWith('/') && !url.startsWith('//') && !url.startsWith('/\\\\');",
+        "const isAllowed = (url) => url.startsWith('https://good.example/');",
+        "const isAllowed = (url) => ['https://good.example/', 'https://pay.example/a'].some((one) => url.startsWith(one));",
+        "const isAllowed = (url) => LIST.some((one) => url.startsWith(`${one}/`));",
+        "const isAllowed = (url) => LIST.some((one) => url === one || url.startsWith(one + '/'));",
+        "function isAllowed(url) { const { hostname } = new URL(url); return hostname === 'good.example' || hostname.endsWith('.good.example'); }",
+        "function isAllowed(url) { const host = new URL(url).hostname; return [...HOSTS].some((one) => host === one || host.endsWith('.' + one)); }",
+        "const isAllowed = (url) => /^https:\\/\\/good\\.example\\//.test(url);",
+        "const isAllowed = (url) => /^https:\\/\\/([a-z0-9-]+\\.)?good\\.example(\\/|$)/.test(url);",
+        "const isAllowed = (url) => /^https:\\/\\/[^/?#]+\\.good\\.example\\//.test(url);",
+        // Loose, and then held against the list all the same.
+        "function isAllowed(url) { if (!url.includes('good.example')) return false; return HOSTS.has(new URL(url).hostname); }",
+        "function isAllowed(url) { let ok = url.includes('good.example'); ok = ok && HOSTS.has(new URL(url).hostname); return ok; }",
+        // The names of a list that the code does not show: they may begin with a dot, or end with a `/`.
+        "const isAllowed = (url) => config.bases.some((one) => url.startsWith(one));",
+        "const isAllowed = (url) => config.hosts.some((one) => new URL(url).hostname.endsWith(one));",
+        // What it refuses is no list of what it admits.
+        "const isSafe = (url) => !url.includes('internal.example');\nconst isAllowed = isSafe;",
+    ] {
+        let (classes, notes) = behind_check(&format!("{LIST}{helper}"), "isAllowed(to)");
+        assert_eq!((classes, notes), (vec![], vec![]), "{helper}");
+    }
+    // What the check says of other classes stays as it was.
+    let quiet = "const LIST = ['a'];\nconst isAllowed = (url) => LIST.some((one) => url.includes(one));\n\
+                 app.get('/x', (req, res) => { const to = req.query.to; if (isAllowed(to)) exec('run ' + to); });";
+    assert_eq!(one(quiet), []);
+}
+
+/// `const show = () => ({ query }, res) => ...`: a handler that a function returns and that takes its
+/// request apart, as one written in the registration does.
+#[test]
+fn a_returned_handler_may_take_its_request_apart() {
+    let found = |handler: &str| {
+        scan_ts(&format!(
+            "import fs from 'fs';\nexport function show() {{ return {handler} }}\napp.get('/a/:file', show());"
+        ))
+    };
+    for handler in [
+        "({ query }: Request, res: Response) => { res.redirect(query.to as string); }",
+        "({ params }, res) => { fs.readFile('in/' + params.file, done); }",
+        "async ({ body, user }, response, next) => { fs.readFile(body.file, done); }",
+    ] {
+        assert_eq!(found(handler).len(), 1, "{handler}");
+    }
+    for handler in [
+        // Not the request, not an answer to one, and a name that is no path.
+        "({ query }: { query: string }, res) => { res.redirect(query); }",
+        "({ query }, name) => { fs.readFile(query.to, name); }",
+        "({ query, row }, res) => { fs.readFile(query.to, done); }",
+        "({ params }, res) => { if (!params.file.includes('/')) { fs.readFile('in/' + params.file, done); } }",
+    ] {
+        assert_eq!(found(handler), [], "{handler}");
+    }
+}
+
+#[test]
+fn a_page_that_finds_something_asks_no_store() {
+    let page = "const q = new URLSearchParams(location.search).get('q');\nservice.find(q);\nservice.findOne({ id: q });";
+    assert!(scan(page).is_empty(), "{:?}", scan(page));
 }

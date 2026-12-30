@@ -660,7 +660,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, state: &State, started: Instant) {
             state.deterministic_done.to_string(),
         ]),
         Row::new(vec![
-            "Sonnet 5.5".to_owned(),
+            "Sonnet 5.6".to_owned(),
             state.ai_queued.to_string(),
             state.ai_running.to_string(),
             state.ai_done.to_string(),
@@ -1461,7 +1461,7 @@ mod tests {
             "JSSpector Online",
             "Verification",
             "Deterministic",
-            "Sonnet 5.5",
+            "Sonnet 5.6",
             "Outcomes",
             "Verified findings",
             "issues –/h",

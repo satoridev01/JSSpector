@@ -5,7 +5,8 @@
 //! value only appears in the rendered DOM if the reflected input broke out of its context and the
 //! browser executed it — a reflection that is escaped never computes the result.
 
-use super::plan::{Entry, ReflectedXss};
+use super::nested;
+use super::plan::{BrowserSink, Entry, ReflectedXss};
 
 /// One reflected-XSS attempt: the request target to navigate to and how to recognize a hit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +69,39 @@ const BREAKOUTS: &[Breakout] = &[
     ("js-template", |call| format!("${{{call}}}")),
 ];
 
+/// What runs when the page's own code puts the value into the document: markup that is written there
+/// later runs no `<script>`, and an address runs as one of its own. `top`, because the value can end
+/// up in a frame of the page.
+const IN_BROWSER: &[(BrowserSink, Breakout)] = &[
+    (
+        BrowserSink::Html,
+        ("html-img", |call| {
+            format!("<img src=x onerror=\"top.{call}\">")
+        }),
+    ),
+    (
+        BrowserSink::Html,
+        ("html-frame", |call| {
+            format!("<iframe src=\"javascript:top.{call}\"></iframe>")
+        }),
+    ),
+    (
+        BrowserSink::Navigation,
+        ("javascript-url", |call| format!("javascript:top.{call}")),
+    ),
+];
+
+/// The breakouts for the place that `probe` writes to.
+fn breakouts(probe: &ReflectedXss) -> Vec<Breakout> {
+    match probe.in_browser {
+        None => BREAKOUTS.to_vec(),
+        Some(sink) => {
+            let own = IN_BROWSER.iter().filter(|(of, _)| *of == sink);
+            own.map(|(_, breakout)| *breakout).collect()
+        }
+    }
+}
+
 /// The reflected-XSS attempts for a probe: each context breakout, carrying a canary that writes a
 /// per-attempt computed token so one attempt's hit never confirms another's. `seed` (the probe
 /// nonce) makes the tokens unique across findings in one run.
@@ -76,21 +110,24 @@ pub fn reflected_xss_attempts(probe: &ReflectedXss, seed: u32) -> Vec<ReflectedA
         Entry::Body(Some(_)) => &[Some(BODY_ENCODINGS[0]), Some(BODY_ENCODINGS[1])],
         _ => &[None],
     };
+    let breakouts = breakouts(probe);
     let mut out = Vec::new();
     for (variant, encoding) in encodings.iter().enumerate() {
-        for (index, (context, wrap)) in BREAKOUTS.iter().enumerate() {
-            let (a, b) = factors(seed, (variant * BREAKOUTS.len() + index) as u32);
+        for (index, (context, wrap)) in breakouts.iter().enumerate() {
+            let (a, b) = factors(seed, (variant * breakouts.len() + index) as u32);
             let product = u64::from(a) * u64::from(b);
-            // `document.write(a*b)` renders the product into the page when the script runs. The
-            // source reflection holds the literal `a*b`; only execution yields the product.
-            let call = format!("document.write({a}*{b})");
+            // Appending `a*b` renders the product into the page when the script runs. The source
+            // reflection holds the literal `a*b`; only execution yields the product. Not
+            // `document.write`, which throws in an XML document: an SVG image the app answers
+            // with runs its script and would show nothing.
+            let call = format!("document.documentElement.append({a}*{b})");
             let payload = wrap(&call);
             let (request_target, body) = match encoding {
                 Some(content_type) => (
                     fill_slots(&probe.path, None),
-                    place_body(&probe.entry, &payload, content_type),
+                    place_body(probe, Some(&payload), content_type),
                 ),
-                None => (place_payload(&probe.entry, &probe.path, &payload), None),
+                None => (place_in_target(probe, &payload), None),
             };
             out.push(ReflectedAttempt {
                 request_target,
@@ -104,17 +141,54 @@ pub fn reflected_xss_attempts(probe: &ReflectedXss, seed: u32) -> Vec<ReflectedA
     out
 }
 
-/// The body carrying `value` in the probe's body field, in `content_type`.
-fn place_body(entry: &Entry, value: &str, content_type: &'static str) -> Option<ReflectedBody> {
-    let Entry::Body(Some(name)) = entry else {
+/// The body of a body-field probe, in `content_type`: `value` in the probe's field, and the other
+/// fields the handler asks for.
+fn place_body(
+    probe: &ReflectedXss,
+    value: Option<&str>,
+    content_type: &'static str,
+) -> Option<ReflectedBody> {
+    let Entry::Body(Some(name)) = &probe.entry else {
         return None;
     };
+    let fields = value
+        .map(|value| (name.as_str(), value))
+        .into_iter()
+        .chain(others(probe));
     let text = if content_type == "application/json" {
-        serde_json::json!({ name.as_str(): value }).to_string()
+        let members: serde_json::Map<_, _> = fields
+            .map(|(name, value)| (name.to_owned(), value.into()))
+            .collect();
+        nested::in_place(serde_json::Value::Object(members).to_string())
     } else {
-        format!("{}={}", percent_encode(name), percent_encode(value))
+        form_encode(fields)
     };
     Some(ReflectedBody { content_type, text })
+}
+
+/// The request target of a probe that takes `value` in its URL, with the other query fields the
+/// handler asks for.
+fn place_in_target(probe: &ReflectedXss, value: &str) -> String {
+    let target = place_payload(&probe.entry, &probe.path, value);
+    if matches!(probe.entry, Entry::Query(_)) && !probe.others.is_empty() {
+        format!("{target}&{}", form_encode(others(probe)))
+    } else {
+        target
+    }
+}
+
+fn others(probe: &ReflectedXss) -> impl Iterator<Item = (&str, &str)> {
+    probe
+        .others
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+}
+
+fn form_encode<'a>(fields: impl Iterator<Item = (&'a str, &'a str)>) -> String {
+    fields
+        .map(|(name, value)| parameters(name, value))
+        .collect::<Vec<_>>()
+        .join("&")
 }
 
 /// The legitimate request carrying a plain `value` where the payload would ride, which a fix must
@@ -124,10 +198,26 @@ pub fn benign_request(probe: &ReflectedXss, value: &str) -> (String, Option<Refl
     match &probe.entry {
         Entry::Body(Some(_)) => (
             fill_slots(&probe.path, None),
-            place_body(&probe.entry, value, BODY_ENCODINGS[0]),
+            place_body(probe, Some(value), BODY_ENCODINGS[0]),
         ),
-        _ => (place_payload(&probe.entry, &probe.path, value), None),
+        _ => (place_in_target(probe, value), None),
     }
+}
+
+/// The same request without that value; `None` where a request always carries it.
+pub fn request_without_value(probe: &ReflectedXss) -> Option<(String, Option<ReflectedBody>)> {
+    let mut target = fill_slots(&probe.path, None);
+    let body = match &probe.entry {
+        Entry::Query(_) => {
+            if !probe.others.is_empty() {
+                target = format!("{target}?{}", form_encode(others(probe)));
+            }
+            None
+        }
+        Entry::Body(Some(_)) => place_body(probe, None, BODY_ENCODINGS[0]),
+        _ => return None,
+    };
+    Some((target, body))
 }
 
 /// Two distinct ~5-digit factors derived from the seed and attempt index, so every attempt computes a
@@ -156,7 +246,7 @@ fn place_payload(entry: &Entry, path: &str, payload: &str) -> String {
     match entry {
         Entry::Query(name) => {
             let filled = fill_slots(path, None);
-            format!("{filled}?{name}={encoded}")
+            format!("{filled}?{}", parameters(name, payload))
         }
         Entry::PathParam(name) => fill_slots(path, Some((name, &encoded))),
         // The whole path is the input (a catch-all route): append the payload as a final segment.
@@ -166,21 +256,37 @@ fn place_payload(entry: &Entry, path: &str, payload: &str) -> String {
     }
 }
 
-/// Fills `{slot}` segments: the named payload slot with `value`, every other slot with a neutral `1`.
+/// The parameters of a query or a form that carry `value` in the field `name` (see [`nested`]).
+fn parameters(name: &str, value: &str) -> String {
+    let fields = nested::parameters(name, value.into()).into_iter();
+    let pairs = fields.map(|(name, value)| {
+        let name = percent_encode(&name);
+        format!("{name}={}", percent_encode(&value))
+    });
+    pairs.collect::<Vec<_>>().join("&")
+}
+
+/// Fills each `{slot}`, a whole segment or a part of one (`{name}.svg`): the named payload slot
+/// with `value`, every other slot with a neutral `1`.
 fn fill_slots(path: &str, payload_slot: Option<(&str, &str)>) -> String {
-    path.split('/')
-        .map(|segment| {
-            if let Some(name) = segment.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-                match payload_slot {
-                    Some((slot, value)) if slot == name => value.to_owned(),
-                    _ => "1".to_owned(),
-                }
-            } else {
-                segment.to_owned()
+    let mut parts = path.split('{');
+    let mut out = parts.next().unwrap_or_default().to_owned();
+    for part in parts {
+        match part.split_once('}') {
+            Some((name, rest)) => {
+                out.push_str(match payload_slot {
+                    Some((slot, value)) if slot == name => value,
+                    _ => "1",
+                });
+                out.push_str(rest);
             }
-        })
-        .collect::<Vec<_>>()
-        .join("/")
+            None => {
+                out.push('{');
+                out.push_str(part);
+            }
+        }
+    }
+    out
 }
 
 /// Percent-encodes a value for a URL query or path position: everything outside the unreserved set is
@@ -208,8 +314,64 @@ mod tests {
             method: Method::Get,
             path: path.to_owned(),
             entry,
+            others: Vec::new(),
             auth: None,
+            in_browser: None,
         }
+    }
+
+    #[test]
+    fn the_fields_a_handler_asks_for_ride_along_with_every_request() {
+        let mut query = probe(Entry::Query("detail".to_owned()), "/done");
+        query.others = vec![("failed".to_owned(), "a b".to_owned())];
+        for attempt in reflected_xss_attempts(&query, 1) {
+            assert!(attempt.request_target.starts_with("/done?detail="));
+            assert!(attempt.request_target.ends_with("&failed=a%20b"));
+        }
+        assert_eq!(
+            benign_request(&query, "plain1").0,
+            "/done?detail=plain1&failed=a%20b"
+        );
+        let without = request_without_value(&query).unwrap();
+        assert_eq!(without.0, "/done?failed=a%20b");
+
+        let mut posted = probe(Entry::Body(Some("detail".to_owned())), "/done");
+        posted.others = vec![("failed".to_owned(), "yes".to_owned())];
+        let attempts = reflected_xss_attempts(&posted, 1);
+        let json = attempts.last().and_then(|a| a.body.as_ref()).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&json.text).unwrap();
+        assert_eq!(value["failed"], "yes");
+        let (_, body) = benign_request(&posted, "plain1");
+        assert_eq!(
+            body.map(|b| b.text).as_deref(),
+            Some("detail=plain1&failed=yes")
+        );
+        let (_, body) = request_without_value(&posted).unwrap();
+        assert_eq!(body.map(|b| b.text).as_deref(), Some("failed=yes"));
+    }
+
+    #[test]
+    fn what_the_pages_own_code_writes_runs_without_a_script_element() {
+        let mut page = probe(Entry::Query("q".to_owned()), "/#/search");
+        page.in_browser = Some(BrowserSink::Html);
+        let attempts = reflected_xss_attempts(&page, 1);
+        assert_eq!(attempts.len(), 2);
+        for attempt in &attempts {
+            assert!(attempt.request_target.starts_with("/#/search?q=%3C"));
+            assert!(!attempt.payload.contains("<script"));
+            assert!(!attempt.payload.contains(&attempt.exec_token));
+        }
+        page.in_browser = Some(BrowserSink::Navigation);
+        page.entry = Entry::PathParam("id".to_owned());
+        page.path = "/orders/{id}".to_owned();
+        let attempts = reflected_xss_attempts(&page, 1);
+        assert_eq!(attempts.len(), 1);
+        assert!(attempts[0].payload.starts_with("javascript:"));
+        assert!(
+            attempts[0]
+                .request_target
+                .starts_with("/orders/javascript%3A")
+        );
     }
 
     #[test]
@@ -230,7 +392,7 @@ mod tests {
         assert_eq!(form.content_type, "application/x-www-form-urlencoded");
         assert!(
             form.text
-                .starts_with("comment=%3Cscript%3Edocument.write%28"),
+                .starts_with("comment=%3Cscript%3Edocument.documentElement.append%28"),
             "{}",
             form.text
         );
@@ -241,7 +403,7 @@ mod tests {
             value["comment"]
                 .as_str()
                 .unwrap()
-                .contains("document.write(")
+                .contains("document.documentElement.append(")
         );
         // Every attempt computes its own token, across both encodings.
         let mut tokens: Vec<&str> = attempts.iter().map(|a| a.exec_token.as_str()).collect();
@@ -269,9 +431,24 @@ mod tests {
             .iter()
             .find(|a| a.context == "js-single-quote")
             .unwrap();
-        assert!(js.payload.starts_with("'-document.write(") && js.payload.ends_with(")-'"));
+        assert!(
+            js.payload.starts_with("'-document.documentElement.append(")
+                && js.payload.ends_with(")-'")
+        );
         // The percent-encoded single quote precedes the canary in the request target.
-        assert!(js.request_target.contains("%27-document.write"));
+        assert!(js.request_target.contains("%27-document.documentElement"));
+    }
+
+    #[test]
+    fn the_canary_writes_in_an_xml_document_too() {
+        // `document.write` throws in an SVG image: its script would run and nothing would show.
+        for attempt in reflected_xss_attempts(&probe(Entry::Query("q".to_owned()), "/badge"), 1) {
+            assert!(
+                !attempt.payload.contains("document.write"),
+                "{}",
+                attempt.payload
+            );
+        }
     }
 
     #[test]
@@ -303,11 +480,42 @@ mod tests {
     }
 
     #[test]
+    fn a_path_param_that_shares_its_segment_is_filled() {
+        let badge = probe(
+            Entry::PathParam("name".to_owned()),
+            "/cards/{size}x/{name}.svg",
+        );
+        assert_eq!(benign_request(&badge, "plain1").0, "/cards/1x/plain1.svg");
+        let first = &reflected_xss_attempts(&badge, 3)[0];
+        assert!(first.request_target.starts_with("/cards/1x/%3Cscript%3E"));
+        assert!(first.request_target.ends_with(".svg"));
+    }
+
+    #[test]
     fn the_benign_target_carries_the_plain_value_in_the_payload_slot() {
         let query = probe(Entry::Query("q".to_owned()), "/search");
         assert_eq!(benign_request(&query, "plain1").0, "/search?q=plain1");
         let slot = probe(Entry::PathParam("name".to_owned()), "/hello/{name}/{id}");
         assert_eq!(benign_request(&slot, "plain1").0, "/hello/plain1/1");
+    }
+
+    #[test]
+    fn a_page_is_asked_for_without_the_value_where_that_is_possible() {
+        let without = |entry| request_without_value(&probe(entry, "/{lang}/search"));
+        let (target, body) = without(Entry::Query("q".to_owned())).unwrap();
+        assert_eq!((target.as_str(), body.is_none()), ("/1/search", true));
+        let nested = |entry| benign_request(&probe(entry, "/search"), "a b");
+        let form = nested(Entry::Body(Some("/post/text".to_owned())))
+            .1
+            .unwrap();
+        assert_eq!(form.text, "post%5Btext%5D=a%20b");
+        let page = nested(Entry::Query("/post/text".to_owned())).0;
+        assert_eq!(page, "/search?post%5Btext%5D=a%20b");
+        let (target, body) = without(Entry::Body(Some("q".to_owned()))).unwrap();
+        assert_eq!(target, "/1/search");
+        assert_eq!(body.unwrap().text, "");
+        assert!(without(Entry::PathParam("lang".to_owned())).is_none());
+        assert!(without(Entry::Url).is_none());
     }
 
     #[test]

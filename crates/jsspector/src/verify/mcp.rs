@@ -23,6 +23,31 @@ pub struct McpHints {
     /// Names the source reads off the tool's arguments or builds the sink's value from, used to
     /// rank which argument of a tool is the tainted one.
     pub fields: Vec<String>,
+    /// Quoted words of the code on the way to the dangerous call, the telling ones first. Of a
+    /// closed list of values, the one that the code compares there is the one that leads there.
+    pub words: Vec<String>,
+    /// Where the payload stands when the argument is not the text itself.
+    pub within: Option<Within>,
+}
+
+/// An argument that holds the payload inside: `["<payload>"]`, `[{"path": "<payload>", "text": "a"}]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Within {
+    /// A value that the argument's schema accepts.
+    value: Value,
+    /// The place of the payload in it, as a JSON pointer.
+    pointer: String,
+}
+
+impl Within {
+    /// The argument with `payload` in its place, as JSON.
+    pub fn holding(&self, payload: &str) -> String {
+        let mut value = self.value.clone();
+        if let Some(place) = value.pointer_mut(&self.pointer) {
+            *place = Value::String(payload.to_owned());
+        }
+        value.to_string()
+    }
 }
 
 /// One tool a server lists: its name and the JSON Schema of its `arguments`.
@@ -40,6 +65,10 @@ pub struct McpDiscovery {
     pub path: String,
     pub tools: Vec<McpTool>,
 }
+
+/// The driver found nobody: a program that only hands its pipes on to a server in the background listens
+/// for a moment, and ends when nothing comes through them.
+pub(super) const NOTHING_SAID: &str = "the MCP driver returned nothing readable";
 
 /// What a discovery that found no HTTP endpoint says first: the verifier then tries the server as a
 /// stdio one (see [`super::stdio`]).
@@ -80,8 +109,7 @@ pub fn endpoint_paths(mined: &[String]) -> Vec<String> {
 
 /// Reads what the driver's `discover` mode printed, with the status it reported.
 pub fn parse_discovery(stdout: &str, status: Option<u16>) -> Result<McpDiscovery, String> {
-    let value: Value = serde_json::from_str(stdout.trim())
-        .map_err(|_| "the MCP driver returned nothing readable".to_owned())?;
+    let value: Value = serde_json::from_str(stdout.trim()).map_err(|_| NOTHING_SAID.to_owned())?;
     let Some(endpoint) = value.get("endpoint").filter(|endpoint| !endpoint.is_null()) else {
         return Err(match status {
             Some(code @ (401 | 403)) => format!(
@@ -116,9 +144,89 @@ pub fn parse_discovery(stdout: &str, status: Option<u16>) -> Result<McpDiscovery
     })
 }
 
-/// A value valid for `schema`, as JSON.
-fn fill_json(schema: &Value, depth: usize) -> Value {
-    let filler = || Value::String("jsspector".to_owned());
+/// The words of a name, in lower case: `outputDir`, `output_dir` and `output-dir` are the same two.
+fn name_words(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut before = ' ';
+    for c in name.chars() {
+        let starts = !c.is_alphanumeric() || (c.is_uppercase() && !before.is_uppercase());
+        if starts && words.last().is_some_and(|word| !word.is_empty()) {
+            words.push(String::new());
+        }
+        if c.is_alphanumeric()
+            && let Some(word) = words.last_mut()
+        {
+            word.extend(c.to_lowercase());
+        }
+        before = c;
+    }
+    words.retain(|word| !word.is_empty());
+    words
+}
+
+/// Text for the argument `name`. A folder or a file that a tool asks for has to exist, or the tool
+/// ends before the line in question.
+fn text_for(name: &str) -> &'static str {
+    let words = name_words(name);
+    let has = |list: &[&str]| words.iter().any(|word| list.contains(&word.as_str()));
+    let alone = |list: &[&str]| words.len() == 1 && has(list);
+    let folder = has(&["dir", "directory", "folder", "cwd"]) || alone(&["root", "workspace"]);
+    let file = has(&["file", "path", "filepath"]);
+    if has(&["url", "uri", "href", "endpoint", "link"]) {
+        "http://example.com"
+    } else if has(&["email"]) {
+        "jss@example.com"
+    } else if (folder || file) && has(&["output", "out", "dest", "destination", "target", "save"]) {
+        "/tmp/jsspector"
+    } else if folder
+        || (file && has(&["project", "root", "workspace", "repo", "repository", "base"]))
+    {
+        "/app"
+    } else if has(&["filename"]) || (has(&["file"]) && has(&["name"])) {
+        "jsspector.txt"
+    } else if file {
+        "/app/package.json"
+    } else {
+        "jsspector"
+    }
+}
+
+/// `dryRun`, `preview`: the call that only says what it would do.
+fn only_pretends(name: &str) -> bool {
+    const PRETENDS: [&str; 7] = [
+        "dry",
+        "dryrun",
+        "preview",
+        "simulate",
+        "simulation",
+        "whatif",
+        "noop",
+    ];
+    name_words(name)
+        .iter()
+        .any(|word| PRETENDS.contains(&word.as_str()))
+}
+
+/// The value of a closed list that the code before the dangerous call names nearest to it.
+fn nearest<'a>(values: &'a [Value], words: &[String]) -> Option<&'a Value> {
+    values
+        .iter()
+        .filter_map(|value| {
+            let text = value.as_str()?;
+            Some((words.iter().position(|word| word == text)?, value))
+        })
+        .min_by_key(|(at, _)| *at)
+        .map(|(_, value)| value)
+}
+
+fn closed_list(schema: &Value) -> Option<&[Value]> {
+    let values = schema.get("enum")?.as_array()?;
+    (!values.is_empty()).then_some(values.as_slice())
+}
+
+/// A value valid for `schema`, as JSON, for the argument or member `name`.
+fn fill_json(schema: &Value, name: &str, words: &[String], depth: usize) -> Value {
+    let filler = || Value::String(text_for(name).to_owned());
     let Some(object) = schema.as_object() else {
         return filler();
     };
@@ -128,12 +236,11 @@ fn fill_json(schema: &Value, depth: usize) -> Value {
     if let Some(constant) = object.get("const") {
         return constant.clone();
     }
-    if let Some(first) = object
-        .get("enum")
-        .and_then(Value::as_array)
-        .and_then(|values| values.first())
-    {
-        return first.clone();
+    if let Some(values) = closed_list(schema) {
+        return nearest(values, words)
+            .or_else(|| values.first())
+            .cloned()
+            .unwrap_or_else(filler);
     }
     for key in ["anyOf", "oneOf", "allOf"] {
         if let Some(first) = object
@@ -141,7 +248,7 @@ fn fill_json(schema: &Value, depth: usize) -> Value {
             .and_then(Value::as_array)
             .and_then(|branches| branches.first())
         {
-            return fill_json(first, depth + 1);
+            return fill_json(first, name, words, depth + 1);
         }
     }
     let declared = match object.get("type") {
@@ -178,21 +285,24 @@ fn fill_json(schema: &Value, depth: usize) -> Value {
                 Value::from(n)
             }
         }
-        "boolean" => Value::Bool(true),
+        "boolean" => Value::Bool(!only_pretends(name)),
         "null" => Value::Null,
         "array" => {
-            let wanted = object
-                .get("minItems")
-                .and_then(Value::as_u64)
+            // One item where the schema says what it is: what loops over an empty list does nothing.
+            let bound = |key: &str| object.get(key).and_then(Value::as_u64);
+            let least = u64::from(object.contains_key("items"));
+            let wanted = bound("minItems")
                 .unwrap_or(0)
+                .max(least)
+                .min(bound("maxItems").unwrap_or(8))
                 .min(8) as usize;
             let item = object
                 .get("items")
-                .map_or_else(filler, |items| fill_json(items, depth + 1));
+                .map_or_else(filler, |items| fill_json(items, name, words, depth + 1));
             Value::Array(vec![item; wanted])
         }
         "object" => Value::Object(
-            required_members(schema, None, depth + 1)
+            members(schema, None, words, depth + 1)
                 .into_iter()
                 .collect(),
         ),
@@ -203,7 +313,7 @@ fn fill_json(schema: &Value, depth: usize) -> Value {
                 Some("uuid") => "00000000-0000-4000-8000-000000000000".to_owned(),
                 Some("date-time") => "2026-01-01T00:00:00Z".to_owned(),
                 Some("date") => "2026-01-01".to_owned(),
-                _ => "jsspector".to_owned(),
+                _ => text_for(name).to_owned(),
             };
             if let Some(minimum) = object.get("minLength").and_then(Value::as_u64) {
                 while (text.len() as u64) < minimum.min(256) {
@@ -215,37 +325,116 @@ fn fill_json(schema: &Value, depth: usize) -> Value {
     }
 }
 
-/// The required members of an object schema, each filled, in declaration order, except `skip`.
-fn required_members(schema: &Value, skip: Option<&str>, depth: usize) -> Vec<(String, Value)> {
+/// The members of an object schema that a call needs, each filled, except `skip`: the required ones
+/// in declaration order, and of the optional ones those that decide which way the code goes. That is
+/// a closed list of which the code before the dangerous call names a value, and a flag for a call that
+/// only pretends, which is often on by itself.
+fn members(
+    schema: &Value,
+    skip: Option<&str>,
+    words: &[String],
+    depth: usize,
+) -> Vec<(String, Value)> {
     let properties = schema.get("properties").and_then(Value::as_object);
-    schema
+    let required: Vec<&str> = schema
         .get("required")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .collect();
+    let decides = |name: &str, member: &Value| {
+        closed_list(member).is_some_and(|values| nearest(values, words).is_some())
+            || (only_pretends(name)
+                && member.get("type").and_then(Value::as_str) == Some("boolean"))
+    };
+    let optional = properties
+        .into_iter()
+        .flatten()
+        .filter(|(name, member)| !required.contains(&name.as_str()) && decides(name, member))
+        .map(|(name, _)| name.as_str());
+    required
+        .iter()
+        .copied()
+        .chain(optional)
         .filter(|name| Some(*name) != skip)
         .map(|name| {
             let member = properties.and_then(|properties| properties.get(name));
             (
                 name.to_owned(),
                 member.map_or_else(
-                    || Value::String("jsspector".to_owned()),
-                    |member| fill_json(member, depth),
+                    || Value::String(text_for(name).to_owned()),
+                    |member| fill_json(member, name, words, depth),
                 ),
             )
         })
         .collect()
 }
 
-/// The required arguments other than `tainted`, each with a value its schema accepts, in the
-/// text form [`Probe::siblings`] carries: a string as itself, anything else as its JSON.
-pub fn fill_siblings(schema: &Value, tainted: &str) -> Vec<(String, String)> {
-    required_members(schema, Some(tainted), 0)
+/// The arguments that a call needs beside `tainted`, each with a value its schema accepts and of
+/// exactly its type, in the form that [`Probe::siblings`] carries.
+pub fn fill_siblings(schema: &Value, tainted: &str, words: &[String]) -> Vec<(String, String)> {
+    members(schema, Some(tainted), words, 0)
         .into_iter()
-        .map(|(name, value)| match value {
-            Value::String(text) => (name, text),
-            other => (name, other.to_string()),
+        .map(|(name, value)| (name, super::payload::json_member(&value)))
+        .collect()
+}
+
+/// The arguments that a tool's own `error` asks for and that `given` lacks, each with a value of its
+/// schema. Many schemas call optional what the code then wants: "Say which goal the report is in
+/// (goal)". Of several that are alternatives, the first.
+pub fn asked_for(
+    error: &str,
+    schema: &Value,
+    given: &[&str],
+    words: &[String],
+) -> Vec<(String, String)> {
+    let plain = |text: &str| -> String {
+        let letters = text.chars().filter(char::is_ascii_alphanumeric);
+        letters.map(|ch| ch.to_ascii_lowercase()).collect()
+    };
+    let lower = error.to_ascii_lowercase();
+    let has = |signs: &[&str]| signs.iter().any(|sign| lower.contains(sign));
+    if !has(&[
+        "requir",
+        "missing",
+        "provide",
+        "need",
+        "specif",
+        "must ",
+        "say which",
+        "expected",
+        "empty",
+        "undefined",
+    ]) {
+        return Vec::new();
+    }
+    let named: Vec<String> = error
+        .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
+        .map(plain)
+        .collect();
+    let properties = schema.get("properties").and_then(Value::as_object);
+    let mut found: Vec<(usize, &String, &Value)> = properties
+        .into_iter()
+        .flatten()
+        .filter(|(name, _)| name.len() > 2 && !given.contains(&name.as_str()))
+        .filter_map(|(name, member)| {
+            let at = named.iter().position(|word| *word == plain(name))?;
+            Some((at, name, member))
+        })
+        .collect();
+    found.sort_by_key(|(at, _, _)| *at);
+    let most = if has(&["either", "one of", " or "]) {
+        1
+    } else {
+        4
+    };
+    found
+        .into_iter()
+        .take(most)
+        .map(|(_, name, member)| {
+            let value = fill_json(member, name, words, 0);
+            (name.clone(), super::payload::json_member(&value))
         })
         .collect()
 }
@@ -316,35 +505,106 @@ fn class_names(class: VulnClass) -> &'static [&'static str] {
     }
 }
 
-/// The tool's text arguments, the likeliest carrier of the payload first: those the source's own
-/// names point at, then the conventional names of the class, then the rest in declaration order.
-fn ranked_text_fields(
-    properties: &serde_json::Map<String, Value>,
-    class: VulnClass,
-    hints: &[String],
-) -> Vec<(usize, String)> {
-    let lower = |name: &str| name.to_ascii_lowercase();
-    let mut ranked: Vec<(usize, usize, String)> = properties
-        .iter()
-        .enumerate()
-        .filter(|(_, (_, schema))| takes_text(schema))
-        .map(|(order, (name, _))| {
-            let key = lower(name);
-            let hinted = hints.iter().position(|hint| lower(hint) == key);
-            let conventional = class_names(class).iter().position(|known| *known == key);
-            let rank = match (hinted, conventional) {
-                (Some(position), _) => position,
-                (None, Some(position)) => 100 + position,
-                (None, None) => 1000 + order,
-            };
-            (rank, order, name.clone())
-        })
-        .collect();
-    ranked.sort();
-    ranked
+/// A place for free text in the arguments of a tool.
+struct Carrier {
+    /// The argument it is in.
+    argument: String,
+    /// The name of the text itself: `path` in `edits[].path`.
+    name: String,
+    within: Option<Within>,
+}
+
+/// The places for free text in a value of `schema`: the value itself, an item of a list, a member of
+/// an object. Each with its name, a whole value that the schema accepts, and where in it the text is.
+fn places(
+    name: &str,
+    schema: &Value,
+    words: &[String],
+    depth: usize,
+) -> Vec<(String, Value, String)> {
+    const DEPTH: usize = 3;
+    const MOST: usize = 12;
+    if takes_text(schema) {
+        let text = Value::String(text_for(name).to_owned());
+        return vec![(name.to_owned(), text, String::new())];
+    }
+    let Some(object) = schema.as_object().filter(|_| depth < DEPTH) else {
+        return Vec::new();
+    };
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = object.get(key).and_then(Value::as_array) {
+            return branches
+                .iter()
+                .map(|branch| places(name, branch, words, depth + 1))
+                .find(|found| !found.is_empty())
+                .unwrap_or_default();
+        }
+    }
+    if let Some(items) = object.get("items") {
+        return places(name, items, words, depth + 1)
+            .into_iter()
+            .map(|(leaf, value, at)| (leaf, Value::Array(vec![value]), format!("/0{at}")))
+            .collect();
+    }
+    let mut out = Vec::new();
+    for (key, member) in object
+        .get("properties")
+        .and_then(Value::as_object)
         .into_iter()
-        .map(|(rank, _, name)| (rank, name))
+        .flatten()
+    {
+        for (leaf, value, at) in places(key, member, words, depth + 1) {
+            let mut whole: serde_json::Map<String, Value> =
+                members(schema, Some(key), words, depth + 1)
+                    .into_iter()
+                    .collect();
+            whole.insert(key.clone(), value);
+            let step = key.replace('~', "~0").replace('/', "~1");
+            out.push((leaf, Value::Object(whole), format!("/{step}{at}")));
+        }
+    }
+    out.truncate(MOST);
+    out
+}
+
+/// Every place for free text in a tool's arguments, in declaration order.
+fn carriers(properties: &serde_json::Map<String, Value>, words: &[String]) -> Vec<Carrier> {
+    properties
+        .iter()
+        .flat_map(|(argument, schema)| {
+            places(argument, schema, words, 0)
+                .into_iter()
+                .map(|(name, value, pointer)| Carrier {
+                    argument: argument.clone(),
+                    name,
+                    within: (!pointer.is_empty()).then_some(Within { value, pointer }),
+                })
+        })
         .collect()
+}
+
+/// How likely the payload rides in `carrier`, best first: a name that the source itself reads, then a
+/// conventional name of the class, then the rest. An argument that is the text itself goes before one
+/// that holds it.
+fn rank(carrier: &Carrier, class: VulnClass, hints: &[String]) -> (usize, bool) {
+    let same = |one: &str, other: &str| {
+        let (one, other) = (one.to_ascii_lowercase(), other.to_ascii_lowercase());
+        // `paths` holds what the code calls `path`.
+        one == other
+            || one.strip_suffix('s') == Some(other.as_str())
+            || other.strip_suffix('s') == Some(one.as_str())
+    };
+    let is = |known: &str| same(known, &carrier.name) || same(known, &carrier.argument);
+    let hinted = hints.iter().position(|hint| is(hint));
+    let conventional = class_names(class)
+        .iter()
+        .position(|known| same(known, &carrier.name));
+    let rank = match (hinted, conventional) {
+        (Some(position), _) => position,
+        (None, Some(position)) => 100 + position,
+        (None, None) => 1000,
+    };
+    (rank, carrier.within.is_some())
 }
 
 /// The concrete probes to try for `probe` against the tools a server lists: one per (tool, argument)
@@ -353,10 +613,27 @@ fn ranked_text_fields(
 pub fn candidates(probe: &Probe, tools: &[McpTool]) -> Result<Vec<Probe>, String> {
     let hints = probe.mcp.clone().unwrap_or_default();
     let named = !probe.path.is_empty();
-    let selected: Vec<&McpTool> = tools
+    let mut selected: Vec<&McpTool> = tools
         .iter()
         .filter(|tool| !named || tool.name == probe.path)
         .collect();
+    if selected.is_empty() {
+        // `vault.status` for the source's `status`, `run_command` for its class `RunCommandTool`.
+        let plain = |name: &str| -> String {
+            name.chars()
+                .filter(char::is_ascii_alphanumeric)
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+        let wanted = plain(&probe.path);
+        let wanted = wanted.strip_suffix("tool").unwrap_or(&wanted);
+        if wanted.len() > 3 {
+            selected = tools
+                .iter()
+                .filter(|tool| plain(&tool.name).contains(wanted))
+                .collect();
+        }
+    }
     if tools.is_empty() {
         return Err("the server lists no tools".to_owned());
     }
@@ -376,34 +653,38 @@ pub fn candidates(probe: &Probe, tools: &[McpTool]) -> Result<Vec<Probe>, String
         Entry::Body(Some(field)) => Some(field.as_str()),
         _ => None,
     };
-    // (rank, tool order, argument order, probe): ranked across every tool, so the likeliest pair is
-    // tried first whichever tool it belongs to.
-    let mut out: Vec<(usize, usize, usize, Probe)> = Vec::new();
-    for (tool_order, tool) in selected.into_iter().enumerate() {
-        let Some(properties) = tool.schema.get("properties").and_then(Value::as_object) else {
-            continue;
-        };
-        let fields: Vec<(usize, String)> = match known {
-            Some(field) if properties.contains_key(field) => vec![(0, field.to_owned())],
-            Some(_) => Vec::new(),
-            None => ranked_text_fields(properties, probe.class, &hints.fields),
-        };
-        for (field_order, (rank, field)) in fields.into_iter().enumerate() {
-            if properties
-                .get(&field)
-                .is_some_and(|schema| !takes_text(schema))
-            {
+    // Ranked across every tool, so the likeliest pair is tried first whichever tool it belongs to.
+    let tried_with = |known: Option<&str>| -> Vec<Probe> {
+        let mut out: Vec<((usize, bool), usize, usize, Probe)> = Vec::new();
+        for (tool_order, tool) in selected.iter().enumerate() {
+            let Some(properties) = tool.schema.get("properties").and_then(Value::as_object) else {
                 continue;
+            };
+            let found = carriers(properties, &hints.words);
+            for (order, carrier) in found.into_iter().enumerate() {
+                if known.is_some_and(|field| carrier.argument != field && carrier.name != field) {
+                    continue;
+                }
+                let mut candidate = probe.clone();
+                let rank = rank(&carrier, probe.class, &hints.fields);
+                candidate.path = tool.name.clone();
+                candidate.siblings = fill_siblings(&tool.schema, &carrier.argument, &hints.words);
+                candidate.entry = Entry::Body(Some(carrier.argument));
+                candidate.mcp = Some(McpHints {
+                    within: carrier.within,
+                    ..hints.clone()
+                });
+                out.push((rank, tool_order, order, candidate));
             }
-            let mut candidate = probe.clone();
-            candidate.path = tool.name.clone();
-            candidate.entry = Entry::Body(Some(field.clone()));
-            candidate.siblings = fill_siblings(&tool.schema, &field);
-            out.push((rank, tool_order, field_order, candidate));
         }
+        out.sort_by_key(|(rank, tool, field, _)| (*rank, *tool, *field));
+        out.into_iter().map(|(_, _, _, probe)| probe).collect()
+    };
+    let mut out = tried_with(known);
+    if out.is_empty() && known.is_some() {
+        // The name is the handler's own for a value that the caller sends under another.
+        out = tried_with(None);
     }
-    out.sort_by_key(|(rank, tool, field, _)| (*rank, *tool, *field));
-    let mut out: Vec<Probe> = out.into_iter().map(|(_, _, _, probe)| probe).collect();
     if out.is_empty() {
         return Err(match known {
             Some(field) => format!(
@@ -481,6 +762,9 @@ pub fn poc_command(transport: &str, path: &str, tool: &str, arguments: &str, por
     )
 }
 
+/// How the reason begins when no command started a server that speaks over its pipes.
+pub const NOT_STARTED: &str = "no command started an MCP server over stdio";
+
 /// What the stdio bridge reported about starting the server: the command that did, or why none did.
 pub fn parse_bridge(stdout: &str) -> Result<Vec<String>, String> {
     let value: Value = serde_json::from_str(stdout.trim())
@@ -507,8 +791,9 @@ pub fn parse_bridge(stdout: &str) -> Result<Vec<String>, String> {
             "the stdio bridge was still `{state}` when the wait for it ended"
         ));
     }
-    // Every trial and how it ended, with the last words of the one that said anything: a missing
-    // module on stderr is what tells a build that did not run from a command that was wrong.
+    // Every trial and how it ended, with the sentence of the first that said why: a missing module on
+    // stderr is what tells a build that did not run from a command that was wrong. The last lines do
+    // not tell: after an uncaught error they are a stack and `Node.js v22.24.0`.
     let trials = value.get("trials").and_then(Value::as_array);
     let tried: Vec<String> = trials
         .into_iter()
@@ -537,17 +822,10 @@ pub fn parse_bridge(stdout: &str) -> Result<Vec<String>, String> {
         .filter_map(|trial| trial.get("stderr").and_then(Value::as_str))
         .map(str::trim)
         .find(|text| !text.is_empty())
-        .map(|text| {
-            let last: Vec<&str> = text.lines().rev().take(2).collect();
-            let joined: String = last.into_iter().rev().collect::<Vec<_>>().join(" / ");
-            format!(
-                " — it said: {}",
-                joined.chars().take(240).collect::<String>()
-            )
-        })
+        .map(|text| format!(" — it said: {}", super::sandbox::telling(text, 400)))
         .unwrap_or_default();
     Err(format!(
-        "no command started an MCP server over stdio ({}){said}",
+        "{NOT_STARTED} ({}){said}",
         if tried.is_empty() {
             "none was tried".to_owned()
         } else {
@@ -589,6 +867,47 @@ pub fn stdio_poc_command(command: &[String], tool: &str, arguments: &str) -> Str
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn what_a_tool_asks_for_in_an_error_is_given() {
+        let schema = serde_json::json!({"type": "object", "required": ["path"], "properties": {
+            "path": {"type": "string"}, "goal": {"type": "string"}, "dry-run": {"type": "boolean"},
+            "model_name": {"type": "string"}, "limit": {"type": "integer", "minimum": 5},
+            "query": {"type": "string"}, "searchTerm": {"type": "string"},
+        }});
+        let asked = |error: &str| -> Vec<String> {
+            super::asked_for(error, &schema, &["path"], &[])
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect()
+        };
+        for (error, names) in [
+            ("Say which goal the note is in (goal).", vec!["goal"]),
+            (
+                "Missing required parameters: modelName, limit",
+                vec!["model_name", "limit"],
+            ),
+            (
+                "Either `search_term` or `query` must be given",
+                vec!["searchTerm"],
+            ),
+            // It has that one, it names none, or it asks for nothing.
+            ("path is required", vec![]),
+            ("cwd is not an existing directory", vec![]),
+            ("no goal was reached", vec![]),
+        ] {
+            assert_eq!(asked(error), names, "{error}");
+        }
+        let given = super::asked_for("limit is required", &schema, &[], &[]);
+        assert_eq!(given.len(), 1);
+        let value: serde_json::Value = serde_json::from_str(
+            given[0]
+                .1
+                .trim_start_matches(|ch: char| !ch.is_ascii_digit()),
+        )
+        .unwrap();
+        assert!(value.as_i64().is_some_and(|value| value >= 5), "{given:?}");
+    }
+
     use super::*;
     use crate::verify::plan::{Method, Probe};
 
@@ -656,18 +975,157 @@ mod tests {
                   "unused":{"type":"string"}}}"#,
         )
         .unwrap();
-        let got = fill_siblings(&schema, "name");
-        let get = |key: &str| got.iter().find(|(k, _)| k == key).map(|(_, v)| v.as_str());
-        assert_eq!(get("mode"), Some("fast"));
-        assert_eq!(get("limit"), Some("5"));
-        assert_eq!(get("url"), Some("http://example.com"));
-        assert_eq!(get("tags"), Some(r#"["jsspector","jsspector"]"#));
-        assert_eq!(get("opts"), Some(r#"{"depth":3}"#));
-        assert_eq!(get("flag"), Some("true"));
-        assert_eq!(get("when"), Some("2026-01-01"));
+        let got = filled(&schema, "name", &[]);
+        let get = |key: &str| got.get(key).map(Value::to_string);
+        let is = |json: &str| Some(json.to_owned());
+        assert_eq!(get("mode"), is(r#""fast""#));
+        assert_eq!(get("limit"), is("5"));
+        assert_eq!(get("url"), is(r#""http://example.com""#));
+        assert_eq!(get("tags"), is(r#"["jsspector","jsspector"]"#));
+        assert_eq!(get("opts"), is(r#"{"depth":3}"#));
+        assert_eq!(get("flag"), is("true"));
+        assert_eq!(get("when"), is(r#""2026-01-01""#));
         // The tainted argument is left to the payload, and an optional one is not invented.
         assert_eq!(get("name"), None);
         assert_eq!(get("unused"), None);
+    }
+
+    /// The arguments beside `tainted`, as the server gets them.
+    fn filled(schema: &Value, tainted: &str, words: &[&str]) -> serde_json::Map<String, Value> {
+        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        fill_siblings(schema, tainted, &words)
+            .into_iter()
+            .map(|(name, value)| {
+                let json = value.trim_start_matches('\u{2}');
+                (name, serde_json::from_str(json).unwrap())
+            })
+            .collect()
+    }
+
+    /// Of a closed list, the value that the code compares before the dangerous call leads there; an
+    /// optional list without such a value is left out.
+    #[test]
+    fn a_closed_list_takes_the_value_that_the_code_names() {
+        let schema = serde_json::json!({"type":"object","required":["action"],"properties":{
+            "action":{"enum":["list","read","write"]},
+            "format":{"enum":["json","text"]},
+            "level":{"enum":["1","2"]},
+            "path":{"type":"string"}}});
+        let got = filled(&schema, "path", &["utf8", "write", "read", "text"]);
+        assert_eq!(
+            Value::Object(got),
+            serde_json::json!({"action":"write","format":"text"})
+        );
+        assert_eq!(
+            Value::Object(filled(&schema, "path", &[])),
+            serde_json::json!({"action":"list"})
+        );
+        // A text that looks like a number stays a text.
+        assert_eq!(
+            Value::Object(filled(&schema, "path", &["2"])),
+            serde_json::json!({"action":"list","level":"2"})
+        );
+    }
+
+    /// `dryRun` is often on by itself, and then nothing happens.
+    #[test]
+    fn a_call_does_not_only_pretend() {
+        let schema = serde_json::json!({"type":"object","required":["force","preview"],"properties":{
+            "force":{"type":"boolean"},"preview":{"type":"boolean"},
+            "dryRun":{"type":"boolean","default":true},"dry_run_report":{"type":"string"},
+            "recursive":{"type":"boolean"},"name":{"type":"string"}}});
+        assert_eq!(
+            Value::Object(filled(&schema, "name", &[])),
+            serde_json::json!({"force":true,"preview":false,"dryRun":false})
+        );
+    }
+
+    #[test]
+    fn a_folder_or_file_that_a_tool_asks_for_exists() {
+        for (name, text) in [
+            ("projectPath", "/app"),
+            ("workspace_dir", "/app"),
+            ("cwd", "/app"),
+            ("root", "/app"),
+            ("folder", "/app"),
+            ("filePath", "/app/package.json"),
+            ("path", "/app/package.json"),
+            ("output_dir", "/tmp/jsspector"),
+            ("outputPath", "/tmp/jsspector"),
+            ("fileName", "jsspector.txt"),
+            ("baseUrl", "http://example.com"),
+            ("userEmail", "jss@example.com"),
+            // Not every project, root or profile is a folder.
+            ("projectId", "jsspector"),
+            ("repository", "jsspector"),
+            ("profile", "jsspector"),
+            ("rootCause", "jsspector"),
+        ] {
+            assert_eq!(text_for(name), text, "{name}");
+        }
+    }
+
+    /// The text can stand in a list or an object: the call then has the rest of what it needs.
+    #[test]
+    fn a_payload_rides_in_a_list_or_an_object() {
+        let tools = [tool(
+            "edit",
+            serde_json::json!({"type":"object","required":["edits"],"properties":{
+                "limit":{"type":"integer"},
+                "edits":{"type":"array","items":{"type":"object","required":["text","path"],
+                    "properties":{"path":{"type":"string"},"text":{"type":"string"},"line":{"type":"integer"}}}},
+                "paths":{"type":"array","items":{"type":"string"}},
+                "scope":{"type":"object","properties":{"dir":{"type":["string","null"]}}}}}),
+        )];
+        let mut base = probe("edit", Entry::Body(None), VulnClass::PathTraversal);
+        base.mcp = Some(McpHints {
+            fields: vec!["paths".to_owned()],
+            ..McpHints::default()
+        });
+        let bodies: Vec<(String, String)> = candidates(&base, &tools)
+            .unwrap()
+            .into_iter()
+            .map(|c| {
+                let Entry::Body(Some(argument)) = c.entry else {
+                    panic!("{:?}", c.entry);
+                };
+                (argument, c.mcp.unwrap().within.unwrap().holding("../x"))
+            })
+            .collect();
+        let expected = [
+            // The source's own name, in one and in several; then the conventional ones of the class.
+            ("edits", r#"[{"path":"../x","text":"jsspector"}]"#),
+            ("paths", r#"["../x"]"#),
+            ("scope", r#"{"dir":"../x"}"#),
+            ("edits", r#"[{"path":"/app/package.json","text":"../x"}]"#),
+        ]
+        .map(|(argument, body)| (argument.to_owned(), body.to_owned()));
+        assert_eq!(bodies, expected);
+    }
+
+    /// The source names the handler's own local where the caller sends another argument.
+    #[test]
+    fn an_argument_that_no_tool_has_is_looked_for_under_other_names() {
+        let tools = [tool(
+            "run",
+            serde_json::json!({"properties":{"command":{"type":"string"},"targets":{"type":"array","items":{"type":"string"}}}}),
+        )];
+        let tried = |field: &str| -> Vec<String> {
+            let probe = probe(
+                "run",
+                Entry::Body(Some(field.to_owned())),
+                VulnClass::CommandInjection,
+            );
+            let found = candidates(&probe, &tools).unwrap();
+            found
+                .into_iter()
+                .map(|c| format!("{:?}", c.entry))
+                .collect()
+        };
+        assert_eq!(tried("command").len(), 1);
+        assert_eq!(tried("targets").len(), 1);
+        assert_eq!(tried("line").len(), 2);
+        assert!(tried("line")[0].contains("command"));
     }
 
     #[test]
@@ -687,7 +1145,7 @@ mod tests {
         .unwrap();
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].entry, Entry::Body(Some("cmd".to_owned())));
-        assert_eq!(found[0].siblings, [("n".to_owned(), "1".to_owned())]);
+        assert_eq!(found[0].siblings, [("n".to_owned(), "\u{2}1".to_owned())]);
     }
 
     #[test]
@@ -703,8 +1161,8 @@ mod tests {
         )];
         let mut base = probe("read_note", Entry::Body(None), VulnClass::PathTraversal);
         base.mcp = Some(McpHints {
-            endpoints: Vec::new(),
             fields: vec!["dir".to_owned()],
+            ..McpHints::default()
         });
         let order: Vec<String> = candidates(&base, &tools)
             .unwrap()
@@ -740,6 +1198,27 @@ mod tests {
         // The `url` of `c` is the conventional carrier of an SSRF payload, so it comes before the
         // unremarkable `q` of `a`; `b` takes no text and is left out.
         assert_eq!(names, ["c", "a"]);
+    }
+
+    #[test]
+    fn a_tool_is_found_under_the_servers_own_spelling() {
+        let schema = || serde_json::json!({"properties":{"path":{"type":"string"}}});
+        let tools = [
+            tool("vault.status", schema()),
+            tool("run_command", schema()),
+            tool("status_all", schema()),
+        ];
+        let tried = |name: &str| -> Vec<String> {
+            candidates(&probe(name, Entry::Body(None), VulnClass::Ssrf), &tools).map_or_else(
+                |_| Vec::new(),
+                |found| found.into_iter().map(|p| p.path).collect(),
+            )
+        };
+        assert_eq!(tried("status"), ["vault.status", "status_all"]);
+        assert_eq!(tried("RunCommandTool"), ["run_command"]);
+        // The exact name goes first and alone; a name too short to mean one tool finds none.
+        assert_eq!(tried("status_all"), ["status_all"]);
+        assert_eq!(tried("run"), Vec::<String>::new());
     }
 
     #[test]

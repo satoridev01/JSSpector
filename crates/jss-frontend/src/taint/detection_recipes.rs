@@ -52,13 +52,17 @@ pub(super) fn apply(model: &mut Model, recipe: &DetectionRecipe) -> Result<(), S
                 args: vec![argument(sink.argument)],
                 confined_by: Vec::new(),
                 enabled_by: Vec::new(),
+                flags: None,
+                serving: None,
                 named: Vec::new(),
+                html_response: false,
                 option_keys: Vec::new(),
                 escalate: None,
                 also: Vec::new(),
                 ignore_kinds: sink.ignore_source_kinds.clone(),
                 cleared_by: Vec::new(),
                 requires: sink.requires_packages.clone(),
+                critical_with: Vec::new(),
                 response: false,
             };
             model.insert_recipe_sink(&sink.locator, resolved)
@@ -96,6 +100,8 @@ fn apply_source(model: &mut Model, source: &SourceCapability) -> Result<(), Stri
                 property: property.clone(),
                 kind: source_kind.clone(),
                 fixed_start: *fixed_start,
+                part: None,
+                needs: None,
             },
             |left, right| {
                 left.object == right.object

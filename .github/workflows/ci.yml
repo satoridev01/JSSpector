@@ -30,6 +30,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+        env:
+          # The runner is thrown away: a test may scan an app on it without Docker.
+          JSS_VERIFY_DISPOSABLE: "1"
       - name: Test the bundled online controller
         run: python3 -m unittest discover -s scripts/online/tests -p 'test_*.py'
 

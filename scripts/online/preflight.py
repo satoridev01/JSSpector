@@ -27,6 +27,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Mapping
 
+from resources import MODEL_QUESTION_S, MODEL_REASONS, ModelPause, model_reason
+
 OK = "ok"
 WARN = "warn"
 FAIL = "fail"
@@ -34,13 +36,13 @@ SKIP = "skip"
 SYMBOLS = {OK: "✓", WARN: "!", FAIL: "✗", SKIP: "–"}
 PROMPT = "Reply with exactly the word OK and nothing else."
 SATORI_CREDENTIALS = Path.home() / ".satori_credentials.yml"
-# satori-v2 prints this text instead of an empty JSON listing, even with --json, when an account
+# satori prints this text instead of an empty JSON listing, even with --json, when an account
 # has nothing in a collection yet (a new account's issues).
 _SATORI_EMPTY = re.compile(r"^No [A-Za-z ]+ found\.?$")
 
 
 def satori_empty_listing(stdout: str) -> bool:
-    """Whether a `satori-v2 --json` listing printed its plain-text "nothing here" answer."""
+    """Whether a `satori --json` listing printed its plain-text "nothing here" answer."""
     return bool(_SATORI_EMPTY.match((stdout or "").strip()))
 
 
@@ -50,7 +52,7 @@ SATORI_ACCOUNT_STATUSES = frozenset({401, 402, 403})
 
 
 def satori_error(stdout: str, stderr: str = "") -> tuple[int | None, str]:
-    """The HTTP status and message satori-v2 reported, or (None, last line) when it gave none.
+    """The HTTP status and message satori reported, or (None, last line) when it gave none.
 
     The CLI prints its JSON error on either stream depending on the command, so both are read.
     """
@@ -73,7 +75,7 @@ def satori_error(stdout: str, stderr: str = "") -> tuple[int | None, str]:
 
 
 def satori_listing_problem(stdout: str) -> str | None:
-    """Why a `satori-v2 --json` listing is unusable, or None when it parses as one."""
+    """Why a `satori --json` listing is unusable, or None when it parses as one."""
     if satori_empty_listing(stdout):
         return None
     text = (stdout or "").strip()
@@ -104,13 +106,17 @@ class Needs:
     github_tokens: tuple[str, ...] = ()
     claude_models: tuple[str, ...] = ()
     claude_environment: Mapping[str, str] | None = None
-    satori_cli: str = "satori-v2"
+    satori_cli: str = "satori"
     satori_profile: str | None = None
     satori_writes: bool = False
+    # A pass of the last day read the issues: that this account can is known, and asking takes minutes.
+    satori_was_listed: bool = False
     evolve: bool = False
     evolve_root: Path | None = None
     evolve_unavailable: str | None = None
     scanner: Path | None = None
+    # The pause that the scanners of this computer share: while it holds, nothing is asked.
+    model_pause: ModelPause | None = None
 
 
 @dataclass
@@ -335,45 +341,53 @@ def claude_command(model: str) -> list[str]:
     ]
 
 
-def check_claude(models: tuple[str, ...], environment, runner: Runner) -> Check:
+def ask_tiny(model: str, environment, runner: Runner) -> str:
+    """One word from `model`, without tools: "" when it answered, else what the call printed, so that
+    `resources.model_reason` can read why."""
+    completed = runner(claude_command(model), input_text=PROMPT, timeout=MODEL_QUESTION_S, env=environment)
+    try:
+        payload = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        payload = {}
+    payload = payload if isinstance(payload, dict) else {}
+    if completed.returncode == 0 and not payload.get("is_error") and str(payload.get("result") or "").strip():
+        return ""
+    said = str(payload.get("result") or _last_line(completed.stderr, completed.stdout)
+               or f"exit {completed.returncode}")[:300]
+    if status := payload.get("api_error_status"):
+        said = f"API Error: {status} {said}"
+    if completed.returncode in (126, 127) or completed.returncode < 0 and not completed.stdout.strip():
+        said = f"claude could not be run (exit {completed.returncode}): {said}"
+    return said
+
+
+def _utc(when: float | None) -> str:
+    return time.strftime("%Y-%m-%dT%H:%MZ", time.gmtime(when))
+
+
+def check_claude(models: tuple[str, ...], environment, runner: Runner, pause: ModelPause | None = None) -> Check:
+    """`model: answers`, `model: <why it cannot be asked> since <UTC>` or `model: off`. It warns and
+    never stops a pass: what needs no model goes on, and what needs one waits."""
     if not models:
-        return Check("Claude", SKIP, "not needed: this pass neither ranks nor fixes with Claude")
-    answered = []
+        return Check("Claude", SKIP, "model: off")
+    record = pause.record() if pause else {}
+    if record and record["until"] > time.time():
+        reason = record["reason"] if record["reason"] in MODEL_REASONS else "limit"
+        return Check("Claude", WARN, f"model: {reason} since {_utc(record['since'])} (paused, not asked)")
     for model in models:
-        started = time.monotonic()
-        completed = runner(
-            claude_command(model), input_text=PROMPT, timeout=120, env=environment
-        )
-        elapsed = time.monotonic() - started
-        try:
-            payload = json.loads(completed.stdout)
-        except json.JSONDecodeError:
-            payload = {}
-        if (
-            completed.returncode == 0
-            and isinstance(payload, dict)
-            and not payload.get("is_error")
-            and str(payload.get("result") or "").strip()
-        ):
-            answered.append(f"{model} answered in {elapsed:.0f}s")
-            continue
-        reason = (
-            (payload.get("result") if isinstance(payload, dict) else None)
-            or _last_line(completed.stderr, completed.stdout)
-            or f"exit {completed.returncode}"
-        )
-        return Check(
-            "Claude",
-            FAIL,
-            f"{model}: {str(reason)[:300]}",
-            "run `claude`, then /login with the account this pass should use "
-            "(API keys in the environment are ignored)",
-        )
-    return Check("Claude", OK, "; ".join(answered))
+        if said := ask_tiny(model, environment, runner):
+            return Check(
+                "Claude",
+                WARN,
+                f"model: {model_reason(said) or 'unanswered'} since {_utc(None)} ({model}: {said})",
+                "run `claude`, then /login with the account this pass should use "
+                "(API keys in the environment are ignored)",
+            )
+    return Check("Claude", OK, "model: answers")
 
 
 # Seconds a Satori listing may take before the preflight calls the service unreachable.
-SATORI_LISTING_TIMEOUT_S = 180
+SATORI_LISTING_TIMEOUT_S = 420
 
 
 def check_satori(needs: Needs, runner: Runner, credentials: Path) -> Check:
@@ -386,7 +400,7 @@ def check_satori(needs: Needs, runner: Runner, credentials: Path) -> Check:
             "Satori",
             FAIL,
             f"{needs.satori_cli} is not installed",
-            "install satori-ci>=2.0.6 from PyPI and alias its satori executable as satori-v2",
+            "install satori-ci>=2.0.6 from PyPI",
         )
     if profile != "default":
         try:
@@ -397,7 +411,7 @@ def check_satori(needs: Needs, runner: Runner, credentials: Path) -> Check:
             return Check(
                 "Satori",
                 FAIL,
-                f"profile {profile} is not in {credentials}; satori-v2 would silently use the "
+                f"profile {profile} is not in {credentials}; satori would silently use the "
                 "default account instead",
                 f"add `{profile}:` with its `token:` to {credentials}, or pass --satori-profile",
             )
@@ -410,10 +424,14 @@ def check_satori(needs: Needs, runner: Runner, credentials: Path) -> Check:
             "Satori",
             FAIL,
             f"{needs.satori_cli} does not support issue import-fix",
-            "upgrade satori-ci to 2.0.6 or newer from PyPI and alias satori as satori-v2",
+            "upgrade satori-ci to 2.0.6 or newer from PyPI",
         )
-    whoami = runner([cli, "whoami"], timeout=45, env=environment)
-    name = re.search(r"^Name:\s*(.+)$", whoami.stdout, re.MULTILINE)
+    # A line that is full for a moment says nothing about the account, and a pass waits for this.
+    for _ in range(3):
+        whoami = runner([cli, "whoami"], timeout=45, env=environment)
+        name = re.search(r"^Name:\s*(.+)$", whoami.stdout, re.MULTILINE)
+        if not re.search(r"timed? ?out", whoami.stdout + whoami.stderr, re.IGNORECASE):
+            break
     if whoami.returncode or name is None:
         return Check(
             "Satori",
@@ -426,7 +444,8 @@ def check_satori(needs: Needs, runner: Runner, credentials: Path) -> Check:
     # The same listings the repository blacklist reads, parsed the way the controller parses them.
     # The issue listing of a large organization has taken over 80s to answer on its own, so a slow
     # answer is given time; only an error or no answer at all fails the check.
-    for collection in ("issues", "advisories"):
+    slow = ""
+    for collection in ("advisories",) if needs.satori_was_listed else ("issues", "advisories"):
         listing = runner(
             [cli, "--json", "--page", "1", "--quantity", "1", collection],
             timeout=SATORI_LISTING_TIMEOUT_S,
@@ -437,14 +456,18 @@ def check_satori(needs: Needs, runner: Runner, credentials: Path) -> Check:
             if listing.returncode
             else satori_listing_problem(listing.stdout)
         )
+        # The account could read them less than a day ago, and the pass reads them beside its work.
+        if problem and needs.satori_was_listed and re.search(r"time(?:d ?out|out)", problem, re.IGNORECASE):
+            slow = f"; the list of {collection} did not come in time now"
+            continue
         if problem:
             return Check(
                 "Satori",
                 FAIL,
                 f"profile {profile} ({account}) cannot list {collection}: {problem}",
-                "check the account's access in the Satori dashboard and the satori-v2 version",
+                "check the account's access in the Satori dashboard and the satori version",
             )
-    detail = f"profile {profile} as {account}; issues and advisories readable"
+    detail = f"profile {profile} as {account}; issues and advisories readable{slow}"
     if needs.satori_writes:
         failure = _satori_write_probe(cli, profile, account, runner, environment)
         if failure is not None:
@@ -517,7 +540,7 @@ def _satori_write_probe(
         WARN,
         f"profile {profile} created probe report {found.group(1)} but could not delete it: "
         f"{delete_error}",
-        f"satori-v2 report {found.group(1)} delete",
+        f"satori report {found.group(1)} delete",
     )
 
 
@@ -581,7 +604,8 @@ def run(
         tools = pool.submit(check_tools, needs, runner)
         docker = pool.submit(check_docker, runner)
         github = pool.submit(check_github, needs.github_tokens, fetch)
-        claude = pool.submit(check_claude, needs.claude_models, needs.claude_environment, runner)
+        claude = pool.submit(check_claude, needs.claude_models, needs.claude_environment, runner,
+                             needs.model_pause)
         satori = pool.submit(check_satori, needs, runner, credentials)
         git = pool.submit(check_git, needs, runner)
         github_check, rejected = github.result()

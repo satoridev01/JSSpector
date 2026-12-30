@@ -2,9 +2,10 @@
 //! security severity). Shared by `scan --format sarif` and `explain`.
 
 use jss_core::{Auth, Finding, Severity, VulnClass};
+use jss_frontend::taint::models::model;
 
 /// Every class, in rule-index order (the SARIF `ruleIndex`).
-pub const CLASSES: [VulnClass; 17] = VulnClass::ALL;
+pub const CLASSES: [VulnClass; 18] = VulnClass::ALL;
 
 /// The documentation of one rule.
 pub struct Rule {
@@ -44,6 +45,7 @@ pub fn rule(class: VulnClass) -> &'static Rule {
         VulnClass::OpenRedirect => &OPEN_REDIRECT,
         VulnClass::UnsafeReflection => &UNSAFE_REFLECTION,
         VulnClass::Redos => &REDOS,
+        VulnClass::BrokenAccessControl => &BROKEN_ACCESS_CONTROL,
     }
 }
 
@@ -99,6 +101,21 @@ pub fn title(f: &Finding) -> String {
         None if !f.function.starts_with('<') => format!("{}()", f.function),
         None => f.file.clone(),
     };
+    if development_server(f) {
+        return format!(
+            "Development server readable by every site: {}",
+            clip(&place, 60)
+        );
+    }
+    if f.class == VulnClass::PrototypePollution && f.source.kind == "dynamic-key" {
+        return format!(
+            "{} candidate in {}: computed key {} reaches {}",
+            rule(f.class).title,
+            clip(&place, 60),
+            clip(&f.source.expr, 48),
+            clip(&f.sink.api, 40)
+        );
+    }
     format!(
         "{} in {}: {} reaches {}",
         rule(f.class).title,
@@ -132,6 +149,19 @@ pub fn entry_label(entry: &str) -> String {
 /// authentication; then what the class lets an attacker do. Where the lines are is in the
 /// excerpt, not here.
 pub fn description(f: &Finding) -> String {
+    if development_server(f) {
+        return DEVELOPMENT_SERVER_DESCRIPTION.to_owned();
+    }
+    if f.class == VulnClass::PrototypePollution && f.source.kind == "dynamic-key" {
+        return format!(
+            "`{}` indexes a plain object whose truthiness check can skip initialization for \
+             inherited keys. The later nested write `{}` can then modify `Object.prototype`. \
+             Whether an attacker can supply that key requires confirmation.\n\n{}",
+            f.source.expr,
+            f.sink.api,
+            rule(f.class).summary
+        );
+    }
     let mut text = format!(
         "Data from `{}` ({}) {}: `{}`.",
         f.source.expr,
@@ -151,14 +181,76 @@ pub fn description(f: &Finding) -> String {
         None => text.push_str(&format!(" It is in `{}`.", f.function)),
     }
     text.push_str("\n\n");
-    text.push_str(rule(f.class).summary);
+    text.push_str(if of_a_browser(f) {
+        BROWSER_SUMMARY
+    } else {
+        rule(f.class).summary
+    });
     text
 }
 
-/// How to fix a finding of `class`, as one paragraph.
-pub fn remediation(class: VulnClass) -> String {
-    rule(class).fix.join(" ")
+/// Whether the request that the server makes is the one of a browser that it drives (`page.goto`,
+/// `page.setContent`).
+fn of_a_browser(f: &Finding) -> bool {
+    let method = f.sink.api.rsplit('.').next().unwrap_or_default();
+    let mut sinks = model().object_sinks(method).iter();
+    f.class == VulnClass::Ssrf && sinks.any(|(_, sink)| sink.class == f.class)
 }
+
+const BROWSER_SUMMARY: &str = "A headless browser on the server opens the address that input \
+     chooses, or shows markup in which input names addresses. It asks for them from inside the \
+     network, so it can be made to call internal services, cloud metadata endpoints \
+     (`169.254.169.254`) or other hosts on the attacker's behalf, and to read local files (`file:`). \
+     A screenshot or a PDF can carry the answer back.";
+const BROWSER_FIX: &str = "Let the browser connect through a proxy that refuses every address that is \
+     not public. A check of the first address is not enough: a browser follows redirects, loads frames \
+     and pictures, and looks up each name again by itself. Give `goto` `http:` and `https:` addresses \
+     only, and compare the host with a list where the sites are known. Write input into markup as \
+     text, with `&`, `<`, `>` and quotes encoded.";
+
+/// One source-to-sink sentence. Structural candidates have no proved attacker input yet.
+pub fn flow_summary(f: &Finding) -> String {
+    if development_server(f) {
+        return "`cors()` lets every website read what the development server answers".to_owned();
+    }
+    if f.class == VulnClass::PrototypePollution && f.source.kind == "dynamic-key" {
+        return format!(
+            "Computed key `{}` can bypass a plain object's truthiness initializer and reach a \
+             nested write; attacker control is unconfirmed",
+            f.source.expr
+        );
+    }
+    format!(
+        "Data from `{}` ({}) {}",
+        f.source.expr,
+        f.source.kind,
+        describe(f.class)
+    )
+}
+
+/// How to fix a finding, as one paragraph.
+pub fn remediation(f: &Finding) -> String {
+    if development_server(f) {
+        return "Remove the middleware, or give `cors` the list of the origins that the app's own \
+                pages are served from."
+            .to_owned();
+    }
+    if of_a_browser(f) {
+        return BROWSER_FIX.to_owned();
+    }
+    rule(f.class).fix.join(" ")
+}
+
+/// `cors()` in a development server's hook: its class speaks of the user's cookies, and there
+/// are none here.
+fn development_server(f: &Finding) -> bool {
+    f.class == VulnClass::CrossOriginAccess
+        && f.sink.api == jss_frontend::taint::DEVELOPMENT_SERVER_CORS
+}
+
+const DEVELOPMENT_SERVER_DESCRIPTION: &str = "`cors()` lets every website that the developer \
+    visits read what this development server answers, the project's files with it. A development \
+    server has no login, so no credentials are needed for it.";
 
 /// `text` on one line, cut to `max` characters (ending in `…` when cut).
 fn clip(text: &str, max: usize) -> String {
@@ -182,7 +274,7 @@ pub fn describe(class: VulnClass) -> &'static str {
         VulnClass::PathTraversal => "is used as a file path without confinement",
         VulnClass::Ssrf => "controls the URL of a server-side request",
         VulnClass::Xss => "is written into the page as HTML",
-        VulnClass::PrototypePollution => "chooses both keys of a nested object write",
+        VulnClass::PrototypePollution => "can choose an inherited key of a nested object write",
         VulnClass::Xxe => "is parsed as XML with external entities resolved",
         VulnClass::MassAssignment => "is written into a model or query as a whole object",
         VulnClass::TemplateInjection => "is compiled as a template",
@@ -194,6 +286,7 @@ pub fn describe(class: VulnClass) -> &'static str {
         VulnClass::OpenRedirect => "chooses where the response redirects",
         VulnClass::UnsafeReflection => "chooses the method that is called",
         VulnClass::Redos => "is compiled as a regular expression",
+        VulnClass::BrokenAccessControl => "names a record that is used without asking whose it is",
     }
 }
 
@@ -228,10 +321,12 @@ static CODE_INJECTION: Rule = Rule {
     summary: "Attacker-controlled data is evaluated as JavaScript (`eval`, `new Function`, \
               `vm.runIn*`, a string passed to `setTimeout`, a renderer's \
               `executeJavaScript`), which runs arbitrary code with the privileges of the \
-              process.",
+              process. The text in a query's `$where` is such code too: it runs in the database, or \
+              in the process itself with a store that lives there.",
     fix: &[
         "Never evaluate input. Parse data with `JSON.parse`, look values up in a map, or \
          dispatch through a fixed table of functions.",
+        "Compare fields instead of `$where`: `find({ id: String(id) })`.",
         "`vm` is not a security boundary: do not use it to run untrusted code.",
     ],
     safe: "an allowlist check that returns or throws before the call, a comparison with a \
@@ -286,13 +381,16 @@ static PATH_TRAVERSAL: Rule = Rule {
     cwe: 22,
     security_severity: "7.5",
     summary: "Attacker-controlled data is used as a file path (`fs.readFile`, `res.sendFile`, \
-              `createReadStream`, archive extraction) without being confined to a directory, so \
+              `createReadStream`, archive extraction, the `layout` among the locals of a \
+              Handlebars page) without being confined to a directory, so \
               `../` sequences or absolute paths read or write files elsewhere on the server.",
     fix: &[
         "Resolve the path against a base directory and check the result stays inside it: \
          `const p = path.resolve(base, input); if (!p.startsWith(base + path.sep)) throw ...`.",
         "Prefer looking files up by an identifier (a database row, a map) over taking paths \
          from the request; with `res.sendFile`, pass the `root` option.",
+        "Pass a page the values it shows, never the whole request (`res.render('page', \
+         req.body)`), or write `layout` yourself behind what the request brings.",
     ],
     safe: "`path.basename`, a `startsWith(base)` check, rejecting `..` (`if \
            (p.includes('..')) return`), the `root` option of `sendFile`/`download`, an \
@@ -346,10 +444,9 @@ static PROTOTYPE_POLLUTION: Rule = Rule {
     title: "Prototype pollution",
     cwe: 1321,
     security_severity: "7.3",
-    summary: "Attacker-controlled data chooses the keys of a nested write (`obj[a][b] = v`, \
-              `_.set(obj, path, v)`, deep merges), so a key of `__proto__` or \
-              `constructor.prototype` changes `Object.prototype` for the whole process: \
-              authorization bypass, denial of service, and code execution through gadgets.",
+    summary: "A nested write through an inherited key such as `__proto__` or \
+              `constructor.prototype` can change `Object.prototype` in the current JavaScript \
+              realm. The impact depends on which consumers later read the polluted property.",
     fix: &[
         "Reject `__proto__`, `constructor` and `prototype` as keys before nested writes, or \
          check `Object.hasOwn` before walking into a key.",
@@ -367,11 +464,12 @@ static XXE: Rule = Rule {
     cwe: 611,
     security_severity: "7.5",
     summary: "Attacker-controlled XML is parsed with external entities resolved (libxmljs \
-              `parseXml(xml, { noent: true })`), so a `<!DOCTYPE>` the attacker writes can pull any \
+              `parseXml(xml, { noent: true })`, libxml2-wasm with `XML_PARSE_NOENT` and a \
+              provider for files), so a `<!DOCTYPE>` the attacker writes can pull any \
               file the server can read (`file:///etc/passwd`, keys, `.env`) into the parsed \
               document, and make the server request internal URLs.",
     fix: &[
-        "Do not enable entity substitution (`noent`) or external DTD loading (`dtdload`) for \
+        "Do not enable entity substitution (`noent`, `XML_PARSE_NOENT`) or external DTD loading (`dtdload`) for \
          untrusted XML; libxml2's defaults leave external entities unresolved.",
         "Reject documents that carry a `<!DOCTYPE>` when the format does not need one, or use a \
          parser that never resolves external entities (`fast-xml-parser`, `@xmldom/xmldom`).",
@@ -429,14 +527,19 @@ static JWT_FORGERY: Rule = Rule {
     security_severity: "9.1",
     summary: "The server trusts a token without checking its signature: `jwt.decode` read as \
               if it verified, the `none` algorithm accepted, or a signing secret written in the \
-              code (or used when the environment does not set one). Anyone can then forge a \
-              token for any user, administrators included.",
+              code (or used when the environment does not set one). Or it checks the signature with \
+              the public half of a private key that is in the repository, or with a version of the \
+              library that lets the token choose its algorithm. Anyone can then forge a token for \
+              any user, administrators included.",
     fix: &[
         "Verify every token with `jwt.verify(token, key, { algorithms: ['HS256'] })` (or the \
          one algorithm the app issues) before trusting its claims; never authorize on \
          `jwt.decode`.",
         "Load the signing key from the environment or a secret store and refuse to start \
-         without it, instead of falling back to a value in the code.",
+         without it, instead of falling back to a value in the code. A private key that was in \
+         the repository stays readable in its history: make a new pair.",
+        "Update a library that lets the token choose: `jsonwebtoken` before 4.2.2, `express-jwt` \
+         before 6 and `jws` before 3.",
     ],
     safe: "a `jwt.verify` call with a pinned algorithm list and a key that is not in the code",
 };
@@ -478,6 +581,25 @@ static UNRESTRICTED_UPLOAD: Rule = Rule {
     ],
     safe: "a stored name the server makes, an extension allowlist, or a directory that is not \
            served",
+};
+
+static BROKEN_ACCESS_CONTROL: Rule = Rule {
+    class: VulnClass::BrokenAccessControl,
+    name: "BrokenAccessControl",
+    title: "Access to another account's records",
+    cwe: 639,
+    security_severity: "8.1",
+    summary: "The route wants a session, takes the id of a record from the request and uses the \
+              record of that id, whoever it belongs to. Anybody with an account reads, changes or \
+              deletes the records of all others by going through the ids.",
+    fix: &[
+        "Look the record up by its id and its owner together (`{ where: { id, userId: \
+         session.user.id } }`), and answer 404 when there is none.",
+        "Where a record is shared, compare its owner or its members with the caller's account \
+         before it is used, on every route: also on those that change or delete it.",
+    ],
+    safe: "an owner in the query, a comparison of the record's owner with the caller, or a check of \
+           rights on the way",
 };
 
 static OPEN_REDIRECT: Rule = Rule {
@@ -557,5 +679,35 @@ mod tests {
         assert_eq!(by_name("jsspector.open-redirect").map(|r| r.cwe), Some(601));
         assert_eq!(by_name("redos").map(|r| r.cwe), Some(1333));
         assert!(by_name("lint").is_none());
+    }
+
+    #[test]
+    fn a_request_of_a_browser_has_a_text_of_its_own() {
+        let folder = tempfile::tempdir().unwrap();
+        let source = "const puppeteer = require('puppeteer');\nconst app = require('express')();\n\
+                      app.get('/a', async (req, res) => {\n  const browser = await puppeteer.launch();\n  \
+                      const page = await browser.newPage();\n  await page.goto(req.query.url);\n});\n\
+                      app.get('/b', async (req, res) => { await fetch(req.query.url); });\n";
+        std::fs::write(folder.path().join("app.js"), source).unwrap();
+        let options = jss_core::DiscoverOptions::default();
+        let files = jss_core::discover(folder.path(), &options).unwrap().files;
+        let pool = jss_frontend::ParsePool::new(None).unwrap();
+        let reports = pool.scan(&files, jss_core::ClassSet::ALL);
+        let found = reports.into_iter().flat_map(|report| report.findings);
+        let texts: Vec<_> = found
+            .map(|finding| {
+                (
+                    finding.sink.api.clone(),
+                    description(&finding),
+                    remediation(&finding),
+                )
+            })
+            .collect();
+        let [(page, browser, proxy), (fetch, request, base)] = texts.as_slice() else {
+            panic!("{texts:?}");
+        };
+        assert_eq!([page.as_str(), fetch], ["page.goto", "fetch"]);
+        assert!(browser.ends_with(BROWSER_SUMMARY) && proxy == BROWSER_FIX);
+        assert!(request.ends_with(SSRF.summary) && *base == SSRF.fix.join(" "));
     }
 }
